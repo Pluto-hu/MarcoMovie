@@ -18,6 +18,7 @@ import 'csp_rule_engines.dart';
 import 'danmu/danmu_prefs.dart';
 import 'danmu/danmu_source_sync.dart';
 import 'desktop_python_bridge.dart';
+import 'favorite_update_service.dart';
 import 'ios_avplayer_controller.dart';
 import 'ios_mpv_profile.dart';
 import 'local_media_proxy.dart';
@@ -192,6 +193,13 @@ class StorageService {
   static const String keySeriesScrapeOverrides = 'series_scrape_overrides_v1';
   static const int maxSeriesScrapeOverrides = 300;
   static const String keyPlayerAlwaysShowClock = 'player_always_show_clock';
+  static const String keySingleClickPlayPause = 'player_single_click_play_pause';
+  static const String keyAutoMountEmbeddedSubtitles =
+      'player_auto_mount_embedded_subtitles';
+  static const String keyFavoriteUpdateCheckEnabled =
+      'favorite_update_check_enabled';
+  static const String keyFavoriteUpdateRecords =
+      'favorite_update_records_v1';
   static const String keyTvUiMode = 'tv_ui_mode';
   static const String keyTvAmbientTheme = 'tv_ambient_theme';
   static const String keyTvAmbientIntensity = 'tv_ambient_intensity';
@@ -857,6 +865,12 @@ class StorageService {
   int get skipOutroSec => (_prefs.getInt(keySkipOutroSec) ?? 0).clamp(0, 600);
   bool get playerAlwaysShowClock =>
       _prefs.getBool(keyPlayerAlwaysShowClock) ?? false;
+  bool get singleClickPlayPause =>
+      _prefs.getBool(keySingleClickPlayPause) ?? true;
+  bool get autoMountEmbeddedSubtitles =>
+      _prefs.getBool(keyAutoMountEmbeddedSubtitles) ?? true;
+  bool get favoriteUpdateCheckEnabled =>
+      _prefs.getBool(keyFavoriteUpdateCheckEnabled) ?? true;
   String get repeatMode => _prefs.getString(keyRepeatMode) ?? 'off';
   String get wallpaperPreset =>
       _prefs.getString(keyWallpaperPreset) ?? 'obsidian';
@@ -2874,6 +2888,15 @@ class StorageService {
   Future<void> setPlayerAlwaysShowClock(bool value) async {
     await _prefs.setBool(keyPlayerAlwaysShowClock, value);
   }
+  Future<void> setSingleClickPlayPause(bool value) async {
+    await _prefs.setBool(keySingleClickPlayPause, value);
+  }
+  Future<void> setAutoMountEmbeddedSubtitles(bool value) async {
+    await _prefs.setBool(keyAutoMountEmbeddedSubtitles, value);
+  }
+  Future<void> setFavoriteUpdateCheckEnabled(bool value) async {
+    await _prefs.setBool(keyFavoriteUpdateCheckEnabled, value);
+  }
   static String _videoSkipKey(String siteKey, String videoId) {
     final s = siteKey.trim();
     final v = videoId.trim();
@@ -4637,6 +4660,86 @@ class StorageService {
     }
   }
 
+  List<FavoriteUpdateRecord> getFavoriteUpdateRecords() {
+    try {
+      final raw = _prefs.getString(keyFavoriteUpdateRecords) ?? '[]';
+      final list = jsonDecode(raw);
+      if (list is! List) return const <FavoriteUpdateRecord>[];
+      return list
+          .whereType<Map>()
+          .map(
+            (m) => FavoriteUpdateRecord.fromJson(Map<String, dynamic>.from(m)),
+          )
+          .where((r) => r.site.isNotEmpty && r.videoId.isNotEmpty)
+          .toList(growable: false);
+    } on Object {
+      return const <FavoriteUpdateRecord>[];
+    }
+  }
+
+  Future<void> saveFavoriteUpdateRecords(
+    List<FavoriteUpdateRecord> records,
+  ) async {
+    await _prefs.setString(
+      keyFavoriteUpdateRecords,
+      jsonEncode(records.map((r) => r.toJson()).toList()),
+    );
+  }
+
+  Future<bool> markFavoriteUpdateRead(String siteKey, String videoId) async {
+    final targetKey = '${siteKey.trim()}\n${videoId.trim()}';
+    if (siteKey.trim().isEmpty || videoId.trim().isEmpty) return false;
+    final current = getFavoriteUpdateRecords();
+    var changed = false;
+    final updated = <FavoriteUpdateRecord>[];
+    for (final r in current) {
+      if (r.key == targetKey && r.hasUnreadUpdate) {
+        final ack = r.latestEpisodeCount > r.knownEpisodeCount
+            ? r.latestEpisodeCount
+            : r.knownEpisodeCount;
+        updated.add(
+          r.copyWith(
+            knownEpisodeCount: ack,
+            dismissedEpisodeCount: ack,
+          ),
+        );
+        changed = true;
+      } else {
+        updated.add(r);
+      }
+    }
+    if (changed) {
+      await saveFavoriteUpdateRecords(updated);
+    }
+    return changed;
+  }
+
+  Future<bool> markAllFavoriteUpdatesRead() async {
+    final current = getFavoriteUpdateRecords();
+    var changed = false;
+    final updated = <FavoriteUpdateRecord>[];
+    for (final r in current) {
+      if (r.hasUnreadUpdate) {
+        final ack = r.latestEpisodeCount > r.knownEpisodeCount
+            ? r.latestEpisodeCount
+            : r.knownEpisodeCount;
+        updated.add(
+          r.copyWith(
+            knownEpisodeCount: ack,
+            dismissedEpisodeCount: ack,
+          ),
+        );
+        changed = true;
+      } else {
+        updated.add(r);
+      }
+    }
+    if (changed) {
+      await saveFavoriteUpdateRecords(updated);
+    }
+    return changed;
+  }
+
   bool isFavorite(
     String siteKey,
     String videoId, {
@@ -4661,6 +4764,15 @@ class StorageService {
       if (existingIdx >= 0) {
         current.removeAt(existingIdx);
         nowFav = false;
+        if (!forPrivate) {
+          final records = getFavoriteUpdateRecords()
+              .where((r) => r.key != targetKey)
+              .toList(growable: false);
+          await _prefs.setString(
+            keyFavoriteUpdateRecords,
+            jsonEncode(records.map((r) => r.toJson()).toList()),
+          );
+        }
       } else {
         current.insert(
           0,

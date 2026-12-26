@@ -379,6 +379,38 @@ struct MarcoGeneralPreferencesPane: View {
             }
           )
         )
+        Toggle(
+          "启动时检查收藏剧集更新（豆瓣 / TMDB）",
+          isOn: Binding(
+            get: { store.settings.favoriteUpdateCheckEnabled },
+            set: { newValue in
+              store.settings.favoriteUpdateCheckEnabled = newValue
+              Task { await store.updateSettings(["favoriteUpdateCheckEnabled": newValue]) }
+            }
+          )
+        )
+        HStack {
+          Button {
+            Task { await store.checkFavoriteUpdates(force: true) }
+          } label: {
+            if store.isCheckingFavoriteUpdates {
+              HStack(spacing: 5) {
+                ProgressView().controlSize(.small)
+                Text("正在检查收藏剧集更新…")
+              }
+            } else {
+              Text("立即检查收藏剧集更新")
+            }
+          }
+          .disabled(store.isCheckingFavoriteUpdates)
+
+          let unread = store.unreadFavoriteUpdates.count
+          if unread > 0 {
+            Text("当前有 \(unread) 部收藏剧集更新未读")
+              .font(.caption)
+              .foregroundStyle(.orange)
+          }
+        }
       }
 
       Section("TMDB 剧集海报刮削") {
@@ -780,6 +812,26 @@ struct MarcoPlaybackPreferencesPane: View {
           Text("单集循环").tag("one")
           Text("列表循环").tag("all")
         }
+        Toggle(
+          "单击画面暂停 / 播放",
+          isOn: Binding(
+            get: { store.settings.singleClickPlayPause },
+            set: { newValue in
+              store.settings.singleClickPlayPause = newValue
+              Task { await store.updateSettings(["singleClickPlayPause": newValue]) }
+            }
+          )
+        )
+        Toggle(
+          "自动挂载内置字幕（中文优先）",
+          isOn: Binding(
+            get: { store.settings.autoMountEmbeddedSubtitles },
+            set: { newValue in
+              store.settings.autoMountEmbeddedSubtitles = newValue
+              Task { await store.updateSettings(["autoMountEmbeddedSubtitles": newValue]) }
+            }
+          )
+        )
         Toggle(
           "播放页常显系统时钟",
           isOn: Binding(

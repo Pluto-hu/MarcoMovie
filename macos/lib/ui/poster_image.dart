@@ -3336,52 +3336,65 @@ class PosterLoader {
     void Function(int, {String? title, String? summary, String? coverUrl})
         upsert,
   ) async {
-    HttpClientRequest? req;
-    try {
-      final uri = Uri.parse(
-        'https://api.bgm.tv/v0/episodes?subject_id=$subjectId&limit=100&offset=0',
-      );
-      req = await _client
-          .getUrl(uri)
-          .timeout(const Duration(milliseconds: 2600));
-      req.headers.set('User-Agent', _desktopChromeUa);
-      req.headers.set('Accept', 'application/json');
-      final resp =
-          await req.close().timeout(const Duration(milliseconds: 2600));
-      if (resp.statusCode >= 200 && resp.statusCode < 300) {
-        final body = await utf8.decoder
-            .bind(resp)
-            .join()
-            .timeout(const Duration(milliseconds: 2600));
-        final decoded = jsonDecode(body);
-        if (decoded is Map && decoded['data'] is List) {
-          final eps = decoded['data'] as List;
-          for (int i = 0; i < eps.length; i++) {
-            final ep = eps[i];
-            if (ep is Map) {
-              final epNum = (ep['ep'] is int && (ep['ep'] as int) > 0)
-                  ? ep['ep'] as int
-                  : ((ep['sort'] is num && (ep['sort'] as num) > 0)
-                      ? (ep['sort'] as num).toInt()
-                      : (i + 1));
-              final nameCn = (ep['name_cn'] ?? '').toString().trim();
-              final name = (ep['name'] ?? '').toString().trim();
-              final desc = (ep['desc'] ?? '').toString().trim();
-              upsert(
-                epNum,
-                title: nameCn.isNotEmpty ? nameCn : name,
-                summary: desc.length >= 8 ? desc : null,
-              );
-            }
-          }
-        }
-      } else {
-        await resp.drain<void>();
-      }
-    } catch (_) {
+    int offset = 0;
+    int pages = 0;
+    while (offset < 400 && pages < 4) {
+      pages++;
+      HttpClientRequest? req;
       try {
-        req?.abort();
-      } catch (_) {}
+        final uri = Uri.parse(
+          'https://api.bgm.tv/v0/episodes?subject_id=$subjectId&type=0&limit=100&offset=$offset',
+        );
+        req = await _client
+            .getUrl(uri)
+            .timeout(const Duration(milliseconds: 7500));
+        req.headers.set('User-Agent', 'MarcoMovie/1.0 (https://github.com)');
+        req.headers.set('Accept', 'application/json');
+        final resp =
+            await req.close().timeout(const Duration(milliseconds: 7500));
+        if (resp.statusCode >= 200 && resp.statusCode < 300) {
+          final body = await utf8.decoder
+              .bind(resp)
+              .join()
+              .timeout(const Duration(milliseconds: 7500));
+          final decoded = jsonDecode(body);
+          if (decoded is Map && decoded['data'] is List) {
+            final eps = decoded['data'] as List;
+            if (eps.isEmpty) break;
+            final total = (decoded['total'] as num?)?.toInt() ?? 0;
+            for (int i = 0; i < eps.length; i++) {
+              final ep = eps[i];
+              if (ep is Map) {
+                final epNum = (ep['ep'] is int && (ep['ep'] as int) > 0)
+                    ? ep['ep'] as int
+                    : ((ep['sort'] is num && (ep['sort'] as num) > 0)
+                        ? (ep['sort'] as num).toInt()
+                        : (offset + i + 1));
+                final nameCn = (ep['name_cn'] ?? '').toString().trim();
+                final name = (ep['name'] ?? '').toString().trim();
+                final desc = (ep['desc'] ?? '').toString().trim();
+                upsert(
+                  epNum,
+                  title: nameCn.isNotEmpty ? nameCn : name,
+                  summary: desc.length >= 8 ? desc : null,
+                );
+              }
+            }
+            offset += eps.length;
+            if (eps.length < 100 || (total > 0 && offset >= total)) break;
+          } else {
+            break;
+          }
+        } else {
+          await resp.drain<void>();
+          break;
+        }
+      } catch (_) {
+        try {
+          req?.abort();
+        } catch (_) {}
+        break;
+      }
     }
   }
 

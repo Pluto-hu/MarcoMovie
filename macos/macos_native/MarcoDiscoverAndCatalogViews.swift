@@ -16,6 +16,220 @@ private enum MarcoHeroSubjectVerticalAlignment: AlignmentID {
   }
 }
 
+// MARK: - Favorite Series New-Episode Push Banner Shelf (Discover Home)
+
+@MainActor
+private struct MarcoFavoriteUpdatesBannerShelf: View {
+  @ObservedObject var store: MarcoAppStore
+  @Environment(\.colorScheme) private var colorScheme
+
+  var body: some View {
+    let updates = store.unreadFavoriteUpdates
+    let isDark = colorScheme == .dark
+    VStack(alignment: .leading, spacing: 14) {
+      HStack(spacing: 10) {
+        HStack(spacing: 7) {
+          Image(systemName: "bell.badge.fill")
+            .font(.system(size: 15, weight: .bold))
+            .foregroundStyle(Color.orange)
+          Text("追更提醒")
+            .font(.system(size: 20, weight: .bold, design: .rounded))
+          Text("\(updates.count) 部有更新")
+            .font(.system(size: 11.5, weight: .bold, design: .rounded))
+            .foregroundStyle(.white)
+            .padding(.horizontal, 8.5)
+            .padding(.vertical, 3)
+            .background(Color.orange, in: Capsule())
+        }
+
+        Spacer()
+
+        Button {
+          Task { await store.checkFavoriteUpdates(force: true) }
+        } label: {
+          HStack(spacing: 5) {
+            if store.isCheckingFavoriteUpdates {
+              ProgressView().controlSize(.mini)
+            } else {
+              Image(systemName: "arrow.clockwise")
+                .font(.system(size: 11, weight: .semibold))
+            }
+            Text("刷新追更")
+              .font(.system(size: 12, weight: .medium))
+          }
+          .padding(.horizontal, 11)
+          .padding(.vertical, 5.5)
+          .background(marcoDiscoverGlassFill(isDark: isDark), in: Capsule())
+          .overlay(Capsule().strokeBorder(marcoDiscoverGlassBorder(isDark: isDark), lineWidth: 0.7))
+        }
+        .buttonStyle(.plain)
+        .disabled(store.isCheckingFavoriteUpdates)
+
+        Button {
+          Task { await store.markAllFavoriteUpdatesRead() }
+        } label: {
+          Text("全部已读")
+            .font(.system(size: 12, weight: .medium))
+            .foregroundStyle(.secondary)
+            .padding(.horizontal, 11)
+            .padding(.vertical, 5.5)
+            .background(marcoDiscoverGlassFill(isDark: isDark), in: Capsule())
+            .overlay(Capsule().strokeBorder(marcoDiscoverGlassBorder(isDark: isDark), lineWidth: 0.7))
+        }
+        .buttonStyle(.plain)
+      }
+      .padding(.horizontal, MarcoCinemaMetrics.horizontalGutter)
+
+      ScrollView(.horizontal, showsIndicators: false) {
+        HStack(spacing: 14) {
+          ForEach(updates) { item in
+            MarcoFavoriteUpdateCard(
+              item: item,
+              onOpen: {
+                let targetVideo = MarcoVideo(
+                  id: item.videoId,
+                  siteKey: item.site,
+                  title: item.title,
+                  poster: item.poster,
+                  remarks: item.latestEpisodeLabel
+                )
+                Task {
+                  await store.markFavoriteUpdateRead(siteKey: item.site, videoId: item.videoId)
+                }
+                store.openDetail(video: targetVideo, resolveCurated: false)
+              },
+              onDismiss: {
+                Task {
+                  await store.markFavoriteUpdateRead(siteKey: item.site, videoId: item.videoId)
+                }
+              }
+            )
+          }
+        }
+        .padding(.horizontal, MarcoCinemaMetrics.horizontalGutter)
+        .padding(.vertical, 4)
+      }
+    }
+  }
+}
+
+@MainActor
+private struct MarcoFavoriteUpdateCard: View {
+  let item: MarcoFavoriteUpdateItem
+  let onOpen: () -> Void
+  let onDismiss: () -> Void
+
+  @Environment(\.colorScheme) private var colorScheme
+  @State private var isHovered = false
+
+  var body: some View {
+    let isDark = colorScheme == .dark
+    HStack(spacing: 12) {
+      MarcoPosterImageView(
+        urlString: item.poster,
+        title: item.title,
+        videoId: item.videoId,
+        siteKey: item.site,
+        cornerRadius: 9
+      )
+      .frame(width: 54, height: 76)
+
+      VStack(alignment: .leading, spacing: 5) {
+        HStack(spacing: 6) {
+          Text(item.title)
+            .font(.system(size: 14, weight: .bold))
+            .foregroundStyle(.primary)
+            .lineLimit(1)
+          Spacer(minLength: 4)
+          Text(item.sourceDisplayName)
+            .font(.system(size: 9.5, weight: .bold))
+            .foregroundStyle(item.source == "tmdb" ? Color.cyan : Color.green)
+            .padding(.horizontal, 6)
+            .padding(.vertical, 2)
+            .background(
+              (item.source == "tmdb" ? Color.cyan : Color.green).opacity(0.14),
+              in: Capsule()
+            )
+        }
+
+        HStack(spacing: 6) {
+          Text(item.latestEpisodeLabel.isEmpty ? "更新至第 \(item.latestEpisodeCount) 集" : item.latestEpisodeLabel)
+            .font(.system(size: 12, weight: .semibold, design: .rounded))
+            .foregroundStyle(Color.orange)
+            .lineLimit(1)
+
+          if item.newEpisodeDelta > 0 {
+            Text("+\(item.newEpisodeDelta)")
+              .font(.system(size: 10.5, weight: .heavy, design: .rounded))
+              .foregroundStyle(.white)
+              .padding(.horizontal, 6)
+              .padding(.vertical, 1.5)
+              .background(Color.orange, in: Capsule())
+          }
+        }
+
+        HStack(spacing: 6) {
+          if !item.latestEpisodeName.isEmpty {
+            Text(item.latestEpisodeName)
+              .font(.system(size: 11))
+              .foregroundStyle(.secondary)
+              .lineLimit(1)
+          } else if !item.latestAirDate.isEmpty {
+            Text("播出：\(item.latestAirDate)")
+              .font(.system(size: 11))
+              .foregroundStyle(.secondary)
+              .lineLimit(1)
+          } else {
+            Text("点击前往播放最新集")
+              .font(.system(size: 11))
+              .foregroundStyle(.secondary)
+              .lineLimit(1)
+          }
+
+          Spacer(minLength: 4)
+
+          Button {
+            onDismiss()
+          } label: {
+            Text("已读")
+              .font(.system(size: 10.5, weight: .semibold))
+              .foregroundStyle(.secondary)
+              .padding(.horizontal, 7)
+              .padding(.vertical, 2.5)
+              .background(Color.primary.opacity(0.08), in: Capsule())
+          }
+          .buttonStyle(.plain)
+          .help("忽略此条更新提醒")
+        }
+      }
+      .frame(maxWidth: .infinity, alignment: .leading)
+    }
+    .padding(11)
+    .frame(width: 312)
+    .background(
+      RoundedRectangle(cornerRadius: 15, style: .continuous)
+        .fill(marcoDiscoverGlassFill(isDark: isDark, hovered: isHovered))
+    )
+    .overlay(
+      RoundedRectangle(cornerRadius: 15, style: .continuous)
+        .strokeBorder(
+          isHovered ? Color.orange.opacity(0.55) : marcoDiscoverGlassBorder(isDark: isDark, hovered: isHovered),
+          lineWidth: isHovered ? 1.15 : 0.8
+        )
+    )
+    .scaleEffect(isHovered ? 1.015 : 1.0)
+    .contentShape(RoundedRectangle(cornerRadius: 15, style: .continuous))
+    .onHover { hovering in
+      withAnimation(.spring(response: 0.22, dampingFraction: 0.8)) {
+        isHovered = hovering
+      }
+    }
+    .onTapGesture {
+      onOpen()
+    }
+  }
+}
+
 // MARK: - Editorial Discover Models
 
 private struct MarcoHeroShowcaseEntry: Identifiable, Equatable {
@@ -582,6 +796,10 @@ struct MarcoDiscoverView: View {
         } else {
           Spacer()
             .frame(height: MarcoCinemaMetrics.topBarClearance)
+        }
+
+        if !store.unreadFavoriteUpdates.isEmpty {
+          MarcoFavoriteUpdatesBannerShelf(store: store)
         }
 
         if store.settings.showContinueWatching && !store.history.isEmpty {
@@ -1321,28 +1539,51 @@ private struct MarcoImmersiveHeroStage: View {
 
     ZStack(alignment: .bottomLeading) {
       // Plane 0: Clean Textless 16:9 w1280 Backdrop (scale 1.08 -> 1.22, +0.36x/-6pt, +0.34y/-6pt, feathered soft mask)
-      MarcoPosterImageView(
-        urlString: current.video.preferredHeroCleanBackdropUrl,
-        headers: current.video.cleanBackdrop.isEmpty && current.video.backdrop.isEmpty ? current.video.posterHeaders : [:],
-        title: current.video.title,
-        year: current.video.year,
-        videoId: current.video.id,
-        siteKey: current.video.siteKey,
-        preferHd: true,
-        isLandscape: true,
-        cornerRadius: 0,
-        alignment: MarcoHeroSubjectVerticalAlignment.framing,
-        smartHeroFraming: true,
-        onDominantColor: { detected in
-          if store.selectedSection == .discover && store.presentedDetailTarget == nil {
-            MarcoAmbientBackdropStore.shared.updateColor(detected)
-          }
-        },
-        onImageAspectKnown: { isPortrait in
-          heroIsPortraitOnly = isPortrait
-        },
-        decodeTier: .hero
-      )
+      // Base instant poster layer ensures zero blank Hero stage whenever a CMS slide's HD landscape backdrop
+      // is still resolving or unavailable (e.g. brand-new 2026 titles whose thumbnail already loaded).
+      ZStack {
+        let hasDirectPoster = !current.video.poster.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        if hasDirectPoster {
+          MarcoPosterImageView(
+            urlString: current.video.poster,
+            headers: current.video.posterHeaders,
+            title: current.video.title,
+            year: current.video.year,
+            videoId: current.video.id,
+            siteKey: current.video.siteKey,
+            preferHd: false,
+            isLandscape: false,
+            cornerRadius: 0,
+            alignment: MarcoHeroSubjectVerticalAlignment.framing,
+            smartHeroFraming: true,
+            decodeTier: .card
+          )
+        }
+
+        MarcoPosterImageView(
+          urlString: current.video.preferredHeroCleanBackdropUrl,
+          headers: current.video.cleanBackdrop.isEmpty && current.video.backdrop.isEmpty ? current.video.posterHeaders : [:],
+          title: current.video.title,
+          year: current.video.year,
+          videoId: current.video.id,
+          siteKey: current.video.siteKey,
+          preferHd: true,
+          isLandscape: true,
+          cornerRadius: 0,
+          alignment: MarcoHeroSubjectVerticalAlignment.framing,
+          smartHeroFraming: true,
+          transparentWhenLoading: hasDirectPoster,
+          onDominantColor: { detected in
+            if store.selectedSection == .discover && store.presentedDetailTarget == nil {
+              MarcoAmbientBackdropStore.shared.updateColor(detected)
+            }
+          },
+          onImageAspectKnown: { isPortrait in
+            heroIsPortraitOnly = isPortrait
+          },
+          decodeTier: .hero
+        )
+      }
       .id(current.id)
       .frame(maxWidth: .infinity)
       .frame(height: heroHeight)
@@ -3272,7 +3513,7 @@ private struct MarcoContinueWatchingCard: View {
           .foregroundStyle(.primary)
           .lineLimit(2)
 
-        Text(item.episode.isEmpty ? "继续播放" : item.episode)
+        Text(item.friendlyEpisodeLabel)
           .font(.system(size: 11.5, weight: .medium))
           .foregroundStyle(Color.cyan)
           .lineLimit(1)
