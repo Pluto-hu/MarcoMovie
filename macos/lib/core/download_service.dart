@@ -529,7 +529,7 @@ class DownloadService extends ChangeNotifier {
   Future<void> init(CmsClient client) async {
     _client = client;
     try {
-      _root = await _resolveRoot();
+      _root = await _resolveRoot(createIfMissing: false);
       final support = await getApplicationSupportDirectory();
       await support.create(recursive: true);
       _indexFile = File(_join(support.path, 'marco_downloads.json'));
@@ -729,14 +729,16 @@ class DownloadService extends ChangeNotifier {
     }
   }
 
-  Future<Directory> _resolveRoot() async {
+  Future<Directory> _resolveRoot({bool createIfMissing = false}) async {
     Directory? base;
     if (!kIsWeb && (Platform.isWindows || Platform.isMacOS || Platform.isLinux)) {
       try {
         base = await getDownloadsDirectory();
         if (base != null) {
           final probe = Directory(_join(base.path, 'Marco Movie'));
-          await probe.create(recursive: true);
+          if (createIfMissing) {
+            await probe.create(recursive: true);
+          }
           return probe;
         }
       } catch (_) {
@@ -745,8 +747,33 @@ class DownloadService extends ChangeNotifier {
     }
     base = await getApplicationDocumentsDirectory();
     final dir = Directory(_join(base.path, 'Marco Movie'));
-    await dir.create(recursive: true);
+    if (createIfMissing) {
+      await dir.create(recursive: true);
+    }
     return dir;
+  }
+
+  /// Lazily ensures the download root directory exists on disk only when a
+  /// download is actually written or the user explicitly opens the folder.
+  Future<Directory?> _ensureRootExists() async {
+    final current = _root;
+    if (current != null) {
+      try {
+        if (!await current.exists()) {
+          await current.create(recursive: true);
+        }
+        return current;
+      } catch (_) {
+        // Fall through to re-resolve (e.g. fall back from Downloads to Documents).
+      }
+    }
+    try {
+      final resolved = await _resolveRoot(createIfMissing: true);
+      _root = resolved;
+      return resolved;
+    } catch (_) {
+      return null;
+    }
   }
 
   // ---------------------------------------------------------------------------
@@ -884,8 +911,10 @@ class DownloadService extends ChangeNotifier {
   }
 
   Future<void> openFolder() async {
-    final path = rootPath;
-    if (path.isEmpty || !canOpenFolder) return;
+    if (!canOpenFolder) return;
+    final ensured = await _ensureRootExists();
+    final path = ensured?.path ?? rootPath;
+    if (path.isEmpty) return;
     try {
       if (Platform.isWindows) {
         await Process.run('explorer', [path]);
@@ -986,6 +1015,10 @@ class DownloadService extends ChangeNotifier {
       final lower = url.toLowerCase();
       if (!lower.startsWith('http://') && !lower.startsWith('https://')) {
         throw const _DownloadError('该剧集不是可下载的视频直链');
+      }
+      final ensuredRoot = await _ensureRootExists();
+      if (ensuredRoot == null) {
+        throw const _DownloadError('无法创建下载目录');
       }
       final dir = _taskDirectory(t);
       await dir.create(recursive: true);

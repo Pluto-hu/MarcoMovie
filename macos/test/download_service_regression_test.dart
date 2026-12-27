@@ -95,6 +95,11 @@ void main() {
     client = CmsClient();
     await service.init(client);
     expect(service.isReady, isTrue);
+    expect(
+      Directory(service.rootPath).existsSync(),
+      isFalse,
+      reason: 'DownloadService.init() must not eagerly create ~/Downloads/Marco Movie before a download starts',
+    );
   });
 
   tearDown(() async {
