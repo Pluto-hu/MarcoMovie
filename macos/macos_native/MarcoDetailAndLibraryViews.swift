@@ -170,6 +170,49 @@ struct MarcoDetailView: View {
     return lines[idx]
   }
 
+  private func shouldSortEpisodesBySeason(
+    _ visible: [(originalIndex: Int, episode: MarcoEpisode)]
+  ) -> Bool {
+    var episodesBySeason: [Int: Set<Int>] = [:]
+    for pair in visible {
+      guard !pair.episode.isSpecial,
+            let num = pair.episode.effectiveEpisodeNumber,
+            num > 0,
+            let season = pair.episode.effectiveSeasonNumber,
+            season > 0 else {
+        continue
+      }
+      episodesBySeason[season, default: []].insert(num)
+    }
+    let seasons = episodesBySeason.keys.sorted()
+    guard seasons.count >= 2 else { return false }
+    for i in 0..<seasons.count {
+      guard let lowSet = episodesBySeason[seasons[i]], !lowSet.isEmpty else { continue }
+      for j in (i + 1)..<seasons.count {
+        guard let highSet = episodesBySeason[seasons[j]], !highSet.isEmpty else { continue }
+        let overlap = lowSet.intersection(highSet).count
+        let smaller = min(lowSet.count, highSet.count)
+        // True multi-season pack: episode numbers reset per season and overlap across seasons
+        if overlap >= 2 && overlap * 2 >= smaller {
+          return true
+        }
+        // New season just started at E01 alongside an earlier full season
+        if overlap == 1 && smaller == 1 && (highSet.min() == 1 || lowSet.min() == 1) {
+          return true
+        }
+        // Clean disjoint season reset (e.g. S01E15..E24 + S02E01..E08)
+        if overlap == 0,
+           let highMax = highSet.max(),
+           let highMin = highSet.min(),
+           let lowMin = lowSet.min(),
+           highMax < lowMin && highMin <= 5 {
+          return true
+        }
+      }
+    }
+    return false
+  }
+
   private var orderedIndexedEpisodes: [(originalIndex: Int, episode: MarcoEpisode)] {
     guard let line = activeLine else { return [] }
     let raw = line.episodes.enumerated().map { (originalIndex: $0.offset, episode: $0.element) }
@@ -179,10 +222,29 @@ struct MarcoDetailView: View {
     guard sortByScrapedEpisode && hasScrapedNumbers else {
       return visible
     }
-    let distinctSeasons = Set(
-      visible.compactMap { $0.episode.effectiveSeasonNumber }.filter { $0 > 0 }
-    )
-    let hasMultiSeasons = distinctSeasons.count >= 2
+    let sortBySeason = shouldSortEpisodesBySeason(visible)
+    var inferredSeasonByOrigIdx: [Int: Int] = [:]
+    if sortBySeason {
+      // Infer missing season tags from nearest sibling in original listing order
+      // so untagged files stay inside their season instead of falling to season 0.
+      var lastSeason: Int? = nil
+      for pair in visible {
+        if !pair.episode.isSpecial, let s = pair.episode.effectiveSeasonNumber, s > 0 {
+          inferredSeasonByOrigIdx[pair.originalIndex] = s
+          lastSeason = s
+        } else if let s = lastSeason {
+          inferredSeasonByOrigIdx[pair.originalIndex] = s
+        }
+      }
+      var nextSeason: Int? = nil
+      for pair in visible.reversed() {
+        if !pair.episode.isSpecial, let s = pair.episode.effectiveSeasonNumber, s > 0 {
+          nextSeason = s
+        } else if inferredSeasonByOrigIdx[pair.originalIndex] == nil, let s = nextSeason {
+          inferredSeasonByOrigIdx[pair.originalIndex] = s
+        }
+      }
+    }
     return visible.sorted { a, b in
       let aSpec = a.episode.isSpecial
       let bSpec = b.episode.isSpecial
@@ -191,9 +253,9 @@ struct MarcoDetailView: View {
       let bNum = b.episode.effectiveEpisodeNumber
       switch (aNum, bNum) {
       case let (na?, nb?):
-        if hasMultiSeasons {
-          let aSeason = a.episode.effectiveSeasonNumber ?? 0
-          let bSeason = b.episode.effectiveSeasonNumber ?? 0
+        if sortBySeason {
+          let aSeason = a.episode.effectiveSeasonNumber ?? inferredSeasonByOrigIdx[a.originalIndex] ?? 0
+          let bSeason = b.episode.effectiveSeasonNumber ?? inferredSeasonByOrigIdx[b.originalIndex] ?? 0
           if aSeason != bSeason { return aSeason < bSeason }
         }
         if na != nb { return na < nb }
@@ -226,21 +288,44 @@ struct MarcoDetailView: View {
 
   private var directedIndexedEpisodes: [(originalIndex: Int, episode: MarcoEpisode)] {
     let ordered = orderedIndexedEpisodes
-    return isDescending ? Array(ordered.reversed()) : ordered
+    guard isDescending else { return ordered }
+    guard sortByScrapedEpisode else { return Array(ordered.reversed()) }
+    // Reverse only regular numbered episodes so specials/unparsed items stay at the tail
+    // instead of jumping ahead of the latest episode in descending mode.
+    let numbered = ordered.filter { !$0.episode.isSpecial && $0.episode.effectiveEpisodeNumber != nil }
+    let trailing = ordered.filter { $0.episode.isSpecial || $0.episode.effectiveEpisodeNumber == nil }
+    guard !numbered.isEmpty else { return Array(ordered.reversed()) }
+    return Array(numbered.reversed()) + trailing
   }
 
   private var episodeRangeGroups: [(id: Int, label: String, range: Range<Int>)] {
     let directed = directedIndexedEpisodes
     guard directed.count > episodeGroupSize else { return [] }
+    let multiSeason = sortByScrapedEpisode && shouldSortEpisodesBySeason(directed)
     let total = directed.count
     var groups: [(id: Int, label: String, range: Range<Int>)] = []
     var start = 0
     var idx = 0
     while start < total {
       let end = min(start + episodeGroupSize, total)
-      let firstEp = directed[start].episode.effectiveEpisodeNumber ?? (start + 1)
-      let lastEp = directed[end - 1].episode.effectiveEpisodeNumber ?? end
-      let label = "\(firstEp)-\(lastEp)"
+      let slice = directed[start..<end]
+      let firstNumbered = slice.first(where: { !$0.episode.isSpecial && $0.episode.effectiveEpisodeNumber != nil })?.episode
+      let lastNumbered = slice.last(where: { !$0.episode.isSpecial && $0.episode.effectiveEpisodeNumber != nil })?.episode
+      let label: String
+      if let first = firstNumbered, let last = lastNumbered,
+         let firstEp = first.effectiveEpisodeNumber, let lastEp = last.effectiveEpisodeNumber {
+        if multiSeason,
+           let fs = first.effectiveSeasonNumber, fs > 0,
+           let ls = last.effectiveSeasonNumber, ls > 0 {
+          label = String(format: "S%02dE%02d-S%02dE%02d", fs, firstEp, ls, lastEp)
+        } else if firstEp == lastEp {
+          label = "第 \(firstEp) 集"
+        } else {
+          label = "第 \(firstEp)-\(lastEp) 集"
+        }
+      } else {
+        label = "特别篇 / 其他"
+      }
       groups.append((id: idx, label: label, range: start..<end))
       start = end
       idx += 1
@@ -305,6 +390,14 @@ struct MarcoDetailView: View {
       focusDetailAmbientPoster()
       warmDetailHeroArtworkIfNeeded()
       triggerTitleEntrance()
+    }
+    .onChange(of: store.settings.episodesDescending) { _, newValue in
+      if isDescending != newValue {
+        isDescending = newValue
+        if selectedEpisodeGroupIndex >= 0 {
+          selectedEpisodeGroupIndex = 0
+        }
+      }
     }
     .onChange(of: target.id) { _, _ in
       selectedEpisodeGroupIndex = 0
@@ -1144,9 +1237,15 @@ struct MarcoDetailView: View {
         .help("切换按文件名识别集号排序 / 按资源原始文件顺序")
 
         Button {
-          isDescending.toggle()
+          let nextDesc = !isDescending
+          isDescending = nextDesc
           if selectedEpisodeGroupIndex >= 0 {
             selectedEpisodeGroupIndex = 0
+          }
+          if store.settings.episodesDescending != nextDesc {
+            Task {
+              await store.updateSettings(["episodesDescending": nextDesc])
+            }
           }
         } label: {
           HStack(spacing: 5) {
@@ -1228,7 +1327,7 @@ struct MarcoDetailView: View {
                   selectedEpisodeGroupIndex = grp.id
                 }
               } label: {
-                Text("第 \(grp.label) 集")
+                Text(grp.label)
                   .font(.system(size: 12, weight: isSelected ? .bold : .medium, design: .rounded))
                   .foregroundStyle(isSelected ? Color.white : Color.secondary)
                   .padding(.horizontal, 13)
@@ -1471,7 +1570,12 @@ struct MarcoDetailView: View {
       selectedLineIndex = matchedIdx
       let epIdx = hist.bestMatchingEpisodeIndex(in: lines[matchedIdx]) ?? hist.index
       if lines[matchedIdx].episodes.count > episodeGroupSize {
-        selectedEpisodeGroupIndex = max(0, epIdx / episodeGroupSize)
+        let directed = directedIndexedEpisodes
+        if let directedPos = directed.firstIndex(where: { $0.originalIndex == epIdx }) {
+          selectedEpisodeGroupIndex = max(0, directedPos / episodeGroupSize)
+        } else {
+          selectedEpisodeGroupIndex = max(0, epIdx / episodeGroupSize)
+        }
       }
       return
     }

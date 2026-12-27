@@ -381,6 +381,64 @@ void main() {
       expect(calibrated.byOriginalIndex[1].resolvedEpisodeNumber, 11);
       expect(calibrated.byOriginalIndex[4].resolvedEpisodeNumber, 182);
     });
+
+    test(
+        'continuous episode numbering with mixed season tags stays sorted by episode number',
+        () {
+      // Simulates Donghua shares (e.g. 沧元图 1..103) where most files carry S03
+      // while a subset carry S02 / S01 / no season prefix.
+      final episodes = <CmsEpisode>[
+        const CmsEpisode(name: 'S03E01.mp4', url: 'u1'),
+        const CmsEpisode(name: 'S03E12.mp4', url: 'u12'),
+        const CmsEpisode(name: 'S02E27.mp4', url: 'u27'),
+        const CmsEpisode(name: '28.mp4', url: 'u28'),
+        const CmsEpisode(name: 'S02E29.mp4', url: 'u29'),
+        const CmsEpisode(name: 'S01E30.mp4', url: 'u30'),
+        const CmsEpisode(name: 'S03E31.mp4', url: 'u31'),
+        const CmsEpisode(name: 'S02E60.mp4', url: 'u60'),
+        const CmsEpisode(name: 'S03E84.mp4', url: 'u84'),
+        const CmsEpisode(name: 'S03E103.mp4', url: 'u103'),
+      ];
+      final res = SeriesScraper.scrapeLineEpisodes(
+        episodes,
+        seriesTitle: '沧元图',
+      );
+      final ordered = res.orderedIndices(sortByScraped: true);
+      final orderedEpNumbers = [
+        for (final idx in ordered) res.byOriginalIndex[idx].resolvedEpisodeNumber,
+      ];
+      expect(orderedEpNumbers, <int>[1, 12, 27, 28, 29, 30, 31, 60, 84, 103]);
+    });
+
+    test(
+        'true multi-season pack with per-season resetting episode numbers sorts by season then episode',
+        () {
+      final episodes = <CmsEpisode>[
+        const CmsEpisode(name: 'S02E02.mp4', url: 's2e2'),
+        const CmsEpisode(name: 'S01E01.mp4', url: 's1e1'),
+        const CmsEpisode(name: '02.mp4', url: 's1e2'),
+        const CmsEpisode(name: 'S01E03.mp4', url: 's1e3'),
+        const CmsEpisode(name: 'S02E01.mp4', url: 's2e1'),
+        const CmsEpisode(name: 'S02E03.mp4', url: 's2e3'),
+      ];
+      final res = SeriesScraper.scrapeLineEpisodes(
+        episodes,
+        seriesTitle: '进击的巨人',
+      );
+      final ordered = res.orderedIndices(sortByScraped: true);
+      final orderedNames = [for (final idx in ordered) episodes[idx].name];
+      expect(
+        orderedNames,
+        <String>[
+          'S01E01.mp4',
+          '02.mp4',
+          'S01E03.mp4',
+          'S02E01.mp4',
+          'S02E02.mp4',
+          'S02E03.mp4',
+        ],
+      );
+    });
   });
 
   group('StorageService SeriesScrapeOverride Persistence & Privacy', () {

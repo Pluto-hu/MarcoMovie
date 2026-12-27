@@ -2710,7 +2710,76 @@ class SeriesScraper {
       }
     }
 
-    // 3. Detect if the source order is scrambled (e.g. lexicographical
+    // 3. Determine whether season numbers represent genuinely separate seasons
+    // with per-season resetting episode numbers (e.g. S01E01..E12 + S02E01..E12),
+    // versus a single continuously numbered show whose files happen to carry
+    // inconsistent season tags (e.g. S03E01..E103 with a few S02/untagged files).
+    final episodesBySeason = <int, Set<int>>{};
+    for (final r in regularInfos) {
+      final s = r.seasonNumber;
+      final e = r.effectiveEpisodeNumber;
+      if (s != null && s > 0 && e != null && e > 0) {
+        (episodesBySeason[s] ??= <int>{}).add(e);
+      }
+    }
+    final sortedSeasons = episodesBySeason.keys.toList()..sort();
+    bool shouldSortBySeason = false;
+    if (sortedSeasons.length >= 2) {
+      outer:
+      for (int i = 0; i < sortedSeasons.length; i++) {
+        final lowSet = episodesBySeason[sortedSeasons[i]]!;
+        if (lowSet.isEmpty) continue;
+        for (int j = i + 1; j < sortedSeasons.length; j++) {
+          final highSet = episodesBySeason[sortedSeasons[j]]!;
+          if (highSet.isEmpty) continue;
+          final overlap = lowSet.intersection(highSet).length;
+          final smaller = math.min(lowSet.length, highSet.length);
+          final lowMin = lowSet.reduce(math.min);
+          final highMin = highSet.reduce(math.min);
+          final highMax = highSet.reduce(math.max);
+          if (overlap >= 2 && overlap * 2 >= smaller) {
+            shouldSortBySeason = true;
+            break outer;
+          }
+          if (overlap == 1 && smaller == 1 && (highMin == 1 || lowMin == 1)) {
+            shouldSortBySeason = true;
+            break outer;
+          }
+          if (overlap == 0 && highMax < lowMin && highMin <= 5) {
+            shouldSortBySeason = true;
+            break outer;
+          }
+        }
+      }
+    }
+
+    final inferredSeasonByOrigIdx = <int, int>{};
+    if (shouldSortBySeason) {
+      int? lastSeason;
+      for (final info in scraped) {
+        if (!info.isSpecial && info.seasonNumber != null && info.seasonNumber! > 0) {
+          inferredSeasonByOrigIdx[info.originalIndex] = info.seasonNumber!;
+          lastSeason = info.seasonNumber!;
+        } else if (lastSeason != null) {
+          inferredSeasonByOrigIdx[info.originalIndex] = lastSeason;
+        }
+      }
+      int? nextSeason;
+      for (int i = scraped.length - 1; i >= 0; i--) {
+        final info = scraped[i];
+        if (!info.isSpecial && info.seasonNumber != null && info.seasonNumber! > 0) {
+          nextSeason = info.seasonNumber!;
+        } else if (!inferredSeasonByOrigIdx.containsKey(info.originalIndex) &&
+            nextSeason != null) {
+          inferredSeasonByOrigIdx[info.originalIndex] = nextSeason;
+        }
+      }
+    }
+
+    int effectiveSortSeason(ScrapedEpisodeInfo info) =>
+        info.seasonNumber ?? inferredSeasonByOrigIdx[info.originalIndex] ?? 0;
+
+    // 4. Detect if the source order is scrambled (e.g. lexicographical
     // `1, 10, 100, 11, 2` or mixed specials in front of Episode 1).
     bool scrambled = false;
     if (regularInfos.length >= 2) {
@@ -2719,9 +2788,9 @@ class SeriesScraper {
       for (int i = 1; i < regularInfos.length; i++) {
         final prev = regularInfos[i - 1];
         final cur = regularInfos[i];
-        final prevKey = (prev.seasonNumber ?? 0) * 100000 +
+        final prevKey = (shouldSortBySeason ? effectiveSortSeason(prev) * 100000 : 0) +
             (prev.effectiveEpisodeNumber ?? 0);
-        final curKey = (cur.seasonNumber ?? 0) * 100000 +
+        final curKey = (shouldSortBySeason ? effectiveSortSeason(cur) * 100000 : 0) +
             (cur.effectiveEpisodeNumber ?? 0);
         if (curKey > prevKey) ascSteps++;
         if (curKey < prevKey) descSteps++;
@@ -2741,16 +2810,10 @@ class SeriesScraper {
       scrambled = true;
     }
 
-    final distinctSeasons = regularInfos
-        .map((r) => r.seasonNumber)
-        .whereType<int>()
-        .where((s) => s > 0)
-        .toSet();
-    final hasMultiSeasons = distinctSeasons.length >= 2;
     final sortedRegular = List<ScrapedEpisodeInfo>.from(regularInfos)
       ..sort((a, b) {
-        if (hasMultiSeasons) {
-          final sCmp = (a.seasonNumber ?? 0).compareTo(b.seasonNumber ?? 0);
+        if (shouldSortBySeason) {
+          final sCmp = effectiveSortSeason(a).compareTo(effectiveSortSeason(b));
           if (sCmp != 0) return sCmp;
         }
         final eCmp = (a.effectiveEpisodeNumber ?? 0)
