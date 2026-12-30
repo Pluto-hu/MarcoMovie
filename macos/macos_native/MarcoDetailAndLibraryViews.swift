@@ -557,7 +557,7 @@ struct MarcoDetailView: View {
         centerScale: centerScale,
         pointerMagnitude: pointerMag
       )
-      .frame(maxWidth: 780, alignment: .leading)
+      .frame(maxWidth: 1040, alignment: .leading)
       .padding(.horizontal, MarcoCinemaMetrics.horizontalGutter)
       .padding(.top, 136)
       .padding(.bottom, 46)
@@ -750,10 +750,12 @@ struct MarcoDetailView: View {
           }
           Text(primaryPlayButtonTitle(history: history))
             .font(.system(size: 14, weight: .bold))
+            .lineLimit(1)
         }
         .foregroundStyle(.black)
-        .padding(.horizontal, 24)
+        .padding(.horizontal, 22)
         .frame(height: 44)
+        .fixedSize(horizontal: true, vertical: false)
         .background(
           canPlayNow ? Color.white : Color.white.opacity(isResolvingLines ? 0.72 : 0.45),
           in: Capsule()
@@ -786,6 +788,18 @@ struct MarcoDetailView: View {
         disabled: effectiveVideo.lines.isEmpty
       ) {
         showBatchDownloadSheet = true
+      }
+
+      if shouldShowManualScrapeButton {
+        MarcoDetailGlassActionPill(
+          symbol: "sparkles",
+          symbolTint: Color(red: 0.36, green: 0.90, blue: 0.72),
+          title: store.isManualScrapingDetail ? "刮削中…" : "刮削",
+          disabled: store.isManualScrapingDetail,
+          isLoading: store.isManualScrapingDetail
+        ) {
+          Task { await store.manualScrapeCurrentDetail() }
+        }
       }
 
       MarcoDetailGlassActionPill(
@@ -823,6 +837,8 @@ struct MarcoDetailView: View {
           )
           .font(.system(size: 10.5, design: .monospaced))
           .foregroundStyle(Color.white.opacity(0.78))
+          .lineLimit(1)
+          .fixedSize(horizontal: true, vertical: false)
 
           if let p = payload, !p.crossSourceResumeFromSite.isEmpty {
             let badge = p.crossSourceMatchLabel.isEmpty ? "跨源" : "跨源·\(p.crossSourceMatchLabel)"
@@ -835,6 +851,64 @@ struct MarcoDetailView: View {
       }
     }
     .padding(.top, 4)
+  }
+
+  private static func isGenericScrapedEpisodeTitle(_ raw: String) -> Bool {
+    let s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+    if s.isEmpty { return true }
+    if MarcoHistoryItem.isGenericEpisodeName(s) { return true }
+    let range = NSRange(s.startIndex..<s.endIndex, in: s)
+    let patterns = [
+      #"^第\s*\d+\s*[集话話回期]$"#,
+      #"^(?i)(?:ep|episode)\s*0*\d+$"#,
+      #"^(?i)s0*\d+e0*\d+$"#,
+    ]
+    for pattern in patterns {
+      if let re = try? NSRegularExpression(pattern: pattern, options: []),
+         re.firstMatch(in: s, range: range) != nil {
+        return true
+      }
+    }
+    return false
+  }
+
+  /// True when the current detail page still has unscraped episodes or missing
+  /// hero/overview/cast metadata.
+  private var hasUnscrapedDetailContent: Bool {
+    let video = effectiveVideo
+    let hasHeroArtwork = !video.cleanBackdrop.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+      || !video.backdrop.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+
+    let eps = activeLine?.episodes ?? []
+    if eps.count > 1 {
+      let regularEps = eps.filter { !$0.isSpecial }
+      let checkEps = regularEps.isEmpty ? eps : regularEps
+      let hasAnyUnscrapedEpisode = checkEps.contains { ep in
+        guard let meta = resolvedEpisodeMeta(for: ep) else { return true }
+        let title = meta.title.trimmingCharacters(in: .whitespacesAndNewlines)
+        let summary = meta.summary.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cover = meta.coverUrl.trimmingCharacters(in: .whitespacesAndNewlines)
+        let hasRealTitle = !Self.isGenericScrapedEpisodeTitle(title)
+        if hasRealTitle { return false }
+        return cover.isEmpty || summary.isEmpty
+      }
+      return hasAnyUnscrapedEpisode || !hasHeroArtwork
+    }
+
+    let missingDesc = video.description.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    let missingCast = store.detailCast.isEmpty
+      && !video.actor.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    return !hasHeroArtwork || missingDesc || missingCast
+  }
+
+  /// Only shown when TMDB credentials are configured & enabled AND the detail
+  /// content is not yet fully scraped (or a manual scrape is currently running).
+  private var shouldShowManualScrapeButton: Bool {
+    guard store.tmdbConfig.enabled && store.tmdbConfig.configured else { return false }
+    guard payload != nil && !store.isLoadingDetail else { return false }
+    if store.isManualScrapingDetail { return true }
+    if store.isLoadingEpisodeMeta { return false }
+    return hasUnscrapedDetailContent
   }
 
   private func triggerCrossSourceSearch() {
@@ -1411,7 +1485,7 @@ struct MarcoDetailView: View {
             .padding(.vertical, 20)
         } else if useCompactEpisodeGrid {
           LazyVGrid(
-            columns: [GridItem(.adaptive(minimum: 128, maximum: 186), spacing: 12)],
+            columns: [GridItem(.adaptive(minimum: 168, maximum: 224), spacing: 12)],
             spacing: 12
           ) {
             ForEach(displayedEpisodes, id: \.originalIndex) { pair in
@@ -1460,7 +1534,7 @@ struct MarcoDetailView: View {
           .padding(.top, 4)
         } else {
           LazyVGrid(
-            columns: [GridItem(.adaptive(minimum: 320, maximum: 460), spacing: 16)],
+            columns: [GridItem(.adaptive(minimum: 384, maximum: 520), spacing: 16)],
             spacing: 16
           ) {
             ForEach(displayedEpisodes, id: \.originalIndex) { pair in
@@ -1629,11 +1703,13 @@ struct MarcoDetailView: View {
       playbackEpisodes = line.episodes
       playbackStartIndex = episodeIndex
     }
+    let calibratedTitle = payload?.scrapeOverride?.title.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+    let effectivePlaybackTitle = calibratedTitle.isEmpty ? effectiveVideo.title : calibratedTitle
     let req = MarcoPlaybackRequest(
       siteKey: effectiveSiteKey,
       siteName: effectiveSiteName,
       videoId: effectiveVideo.id,
-      title: effectiveVideo.title,
+      title: effectivePlaybackTitle,
       poster: effectiveVideo.poster,
       lineName: line.name,
       episodes: playbackEpisodes,
@@ -2121,6 +2197,7 @@ private struct MarcoDetailGlassActionPill: View {
   let symbolTint: Color
   let title: String
   var disabled: Bool = false
+  var isLoading: Bool = false
   let action: () -> Void
 
   @State private var isHovered = false
@@ -2128,15 +2205,23 @@ private struct MarcoDetailGlassActionPill: View {
   var body: some View {
     Button(action: action) {
       HStack(spacing: 6) {
-        Image(systemName: symbol)
-          .font(.system(size: 12, weight: .semibold))
-          .foregroundStyle(symbolTint.opacity(isHovered ? 1.0 : 0.88))
+        if isLoading {
+          ProgressView()
+            .controlSize(.small)
+            .tint(symbolTint)
+        } else {
+          Image(systemName: symbol)
+            .font(.system(size: 12, weight: .semibold))
+            .foregroundStyle(symbolTint.opacity(isHovered ? 1.0 : 0.88))
+        }
         Text(title)
           .font(.system(size: 13, weight: .semibold))
           .foregroundStyle(.white.opacity(isHovered ? 0.96 : 0.88))
+          .lineLimit(1)
       }
       .padding(.horizontal, 15)
       .frame(height: 44)
+      .fixedSize(horizontal: true, vertical: false)
       .background(Color.white.opacity(isHovered ? 0.14 : 0.08), in: Capsule())
       .background(.ultraThinMaterial, in: Capsule())
       .overlay(
@@ -2199,6 +2284,37 @@ private struct MarcoEpisodeRichCard: View {
     return Color.black.opacity(0.68)
   }
 
+  private var episodePrefix: String? {
+    if episode.isSpecial || (episode.needsConfirmation && episodeNumber == nil) {
+      return nil
+    }
+    guard let n = episodeNumber else { return nil }
+    if (episode.effectiveSeasonNumber ?? 0) > 1 {
+      return "S\(String(format: "%02d", episode.effectiveSeasonNumber!))E\(String(format: "%02d", n))"
+    }
+    return "第\(n)集"
+  }
+
+  private var scrapedSubTitle: String? {
+    guard let n = episodeNumber, !episode.isSpecial else { return nil }
+    let realTitle = meta?.title.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+    guard !realTitle.isEmpty else { return nil }
+    if realTitle == "第\(n)集" || realTitle == "第 \(n) 集"
+        || realTitle.lowercased() == "episode \(n)"
+        || realTitle.lowercased() == "ep\(n)"
+        || realTitle.lowercased() == "ep \(n)" {
+      return nil
+    }
+    if realTitle.contains("第\(n)集") || realTitle.contains("第 \(n) 集") {
+      let stripped = realTitle
+        .replacingOccurrences(of: "第 \(n) 集", with: "")
+        .replacingOccurrences(of: "第\(n)集", with: "")
+        .trimmingCharacters(in: CharacterSet(charactersIn: " ·:：-—\t\n"))
+      return stripped.isEmpty ? nil : stripped
+    }
+    return realTitle
+  }
+
   private var displayTitle: String {
     let baseName = episode.name.trimmingCharacters(in: .whitespacesAndNewlines)
     if episode.isSpecial {
@@ -2207,20 +2323,38 @@ private struct MarcoEpisodeRichCard: View {
     if episode.needsConfirmation && episodeNumber == nil {
       return baseName.isEmpty ? episode.originalFileName : baseName
     }
-    let realTitle = meta?.title.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
     if let n = episodeNumber {
       let prefix = (episode.effectiveSeasonNumber ?? 0) > 1
         ? "S\(String(format: "%02d", episode.effectiveSeasonNumber!))E\(String(format: "%02d", n))"
         : "第 \(n) 集"
-      if !realTitle.isEmpty {
-        if realTitle.contains("第\(n)集") || realTitle.contains("第 \(n) 集") {
-          return realTitle
-        }
-        return "\(prefix) · \(realTitle)"
+      if let sub = scrapedSubTitle {
+        return "\(prefix) · \(sub)"
       }
       return prefix
     }
     return baseName.isEmpty ? "第 \(fallbackIndex) 集" : baseName
+  }
+
+  @ViewBuilder
+  private var formattedTitleView: some View {
+    if let prefix = episodePrefix, let sub = scrapedSubTitle {
+      (
+        Text("\(prefix) · ")
+          .font(.system(size: 12, weight: .semibold, design: .rounded))
+          .foregroundStyle(isResumed ? Color.cyan.opacity(0.86) : Color.secondary)
+        + Text(sub)
+          .font(.system(size: 13.5, weight: .bold))
+          .foregroundStyle(isResumed ? Color.cyan : Color.primary)
+      )
+      .lineLimit(1)
+      .truncationMode(.tail)
+    } else {
+      Text(displayTitle)
+        .font(.system(size: 13.5, weight: .bold))
+        .foregroundStyle(isResumed ? Color.cyan : Color.primary)
+        .lineLimit(1)
+        .truncationMode(.tail)
+    }
   }
 
   private var displaySummary: String {
@@ -2248,7 +2382,7 @@ private struct MarcoEpisodeRichCard: View {
   }
 
   var body: some View {
-    HStack(spacing: 14) {
+    HStack(spacing: 12) {
       // 16:9 Episode Still Thumbnail with Numeric Locator Badge
       ZStack(alignment: .topLeading) {
         MarcoPosterImageView(
@@ -2259,7 +2393,7 @@ private struct MarcoEpisodeRichCard: View {
           cornerRadius: 10,
           decodeTier: hasDedicatedStill ? .card : .landscape
         )
-        .frame(width: 140, height: 84)
+        .frame(width: 128, height: 76)
 
         LinearGradient(
           colors: [Color.black.opacity(0.42), Color.clear, Color.black.opacity(0.45)],
@@ -2295,31 +2429,49 @@ private struct MarcoEpisodeRichCard: View {
               .background(Color.cyan, in: Capsule())
           }
         }
-        .padding(7)
+        .padding(6)
 
         if isHovered {
           ZStack {
             Circle()
               .fill(Color.black.opacity(0.62))
-              .frame(width: 34, height: 34)
+              .frame(width: 32, height: 32)
               .overlay(Circle().strokeBorder(Color.white.opacity(0.45), lineWidth: 0.9))
             Image(systemName: "play.fill")
-              .font(.system(size: 12, weight: .bold))
+              .font(.system(size: 11.5, weight: .bold))
               .foregroundStyle(.white)
               .offset(x: 1)
           }
-          .frame(width: 140, height: 84)
+          .frame(width: 128, height: 76)
         }
       }
-      .frame(width: 140, height: 84)
+      .frame(width: 128, height: 76)
 
-      // Text Metadata Block + Single-Episode Scrape + Mini-Window Preview Trigger
-      VStack(alignment: .leading, spacing: 6) {
-        HStack(alignment: .top, spacing: 5) {
-          Text(displayTitle)
-            .font(.system(size: 13.5, weight: .bold))
-            .foregroundStyle(isResumed ? Color.cyan : Color.primary)
-            .lineLimit(1)
+      // Full-Width Title + Synopsis + Footer (Source Tag & Compact Action Buttons)
+      VStack(alignment: .leading, spacing: 5) {
+        formattedTitleView
+          .frame(maxWidth: .infinity, alignment: .leading)
+          .help(displayTitle)
+
+        Text(displaySummary)
+          .font(.system(size: 11.5))
+          .foregroundStyle(.secondary)
+          .lineSpacing(2)
+          .lineLimit(2)
+          .frame(maxWidth: .infinity, alignment: .leading)
+
+        HStack(spacing: 6) {
+          if !episode.cloudProvider.isEmpty {
+            Label(episode.cloudProvider.uppercased(), systemImage: "icloud.fill")
+              .font(.system(size: 10, weight: .semibold))
+              .foregroundStyle(Color.cyan)
+              .lineLimit(1)
+          } else {
+            Text(episode.originalFileName.isEmpty ? episode.name : episode.originalFileName)
+              .font(.system(size: 10.5, weight: .medium))
+              .foregroundStyle(.tertiary)
+              .lineLimit(1)
+          }
 
           Spacer(minLength: 4)
 
@@ -2327,9 +2479,9 @@ private struct MarcoEpisodeRichCard: View {
             onManualScrape()
           } label: {
             Image(systemName: "wand.and.stars")
-              .font(.system(size: 11, weight: .semibold))
+              .font(.system(size: 10.5, weight: .semibold))
               .foregroundStyle(episode.hasManualOverride ? Color.accentColor : Color.secondary)
-              .frame(width: 24, height: 24)
+              .frame(width: 22, height: 22)
               .background(
                 (episode.hasManualOverride ? Color.accentColor.opacity(0.16) : Color.primary.opacity(0.08)),
                 in: Circle()
@@ -2342,9 +2494,9 @@ private struct MarcoEpisodeRichCard: View {
             showMiniPreview.toggle()
           } label: {
             Image(systemName: "rectangle.and.text.magnifyingglass")
-              .font(.system(size: 11.5, weight: .semibold))
+              .font(.system(size: 11, weight: .semibold))
               .foregroundStyle(showMiniPreview ? Color.accentColor : Color.secondary)
-              .frame(width: 24, height: 24)
+              .frame(width: 22, height: 22)
               .background(Color.primary.opacity(0.08), in: Circle())
           }
           .buttonStyle(.plain)
@@ -2369,32 +2521,6 @@ private struct MarcoEpisodeRichCard: View {
                 onDownload()
               }
             )
-          }
-        }
-
-        Text(displaySummary)
-          .font(.system(size: 11.5))
-          .foregroundStyle(.secondary)
-          .lineSpacing(2)
-          .lineLimit(2)
-          .frame(maxWidth: .infinity, alignment: .leading)
-
-        HStack(spacing: 8) {
-          if !episode.cloudProvider.isEmpty {
-            Label(episode.cloudProvider.uppercased(), systemImage: "icloud.fill")
-              .font(.system(size: 10, weight: .semibold))
-              .foregroundStyle(Color.cyan)
-          } else {
-            Text(episode.originalFileName.isEmpty ? episode.name : episode.originalFileName)
-              .font(.system(size: 10.5, weight: .medium))
-              .foregroundStyle(.tertiary)
-              .lineLimit(1)
-          }
-          Spacer()
-          if isHovered {
-            Text("点击播放")
-              .font(.system(size: 10.5, weight: .semibold))
-              .foregroundStyle(Color.cyan)
           }
         }
       }
@@ -2486,10 +2612,33 @@ private struct MarcoEpisodeCompactTile: View {
     return String(format: "%02d", fallbackIndex)
   }
 
+  private var fullDisplayTitle: String {
+    let realTitle = meta?.title.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+    if let n = episodeNumber {
+      if !realTitle.isEmpty && realTitle != "第\(n)集" && realTitle != "第 \(n) 集" {
+        return "第 \(n) 集 · \(realTitle)"
+      }
+      return "第 \(n) 集"
+    }
+    return episode.name.isEmpty ? "第 \(fallbackIndex) 集" : episode.name
+  }
+
+  /// Since the left capsule already shows the episode number badge (`01` / `15`),
+  /// display the scraped episode title directly when available so it isn't crowded out.
   private var displayTitle: String {
     let realTitle = meta?.title.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
     if let n = episodeNumber {
-      if !realTitle.isEmpty { return "第 \(n) 集 · \(realTitle)" }
+      if !realTitle.isEmpty {
+        let stripped = realTitle
+          .replacingOccurrences(of: "第 \(n) 集", with: "")
+          .replacingOccurrences(of: "第\(n)集", with: "")
+          .trimmingCharacters(in: CharacterSet(charactersIn: " ·:：-—\t\n"))
+        if !stripped.isEmpty
+            && stripped.lowercased() != "episode \(n)"
+            && stripped.lowercased() != "ep\(n)" {
+          return stripped
+        }
+      }
       return "第 \(n) 集"
     }
     return episode.name.isEmpty ? "第 \(fallbackIndex) 集" : episode.name
@@ -2497,7 +2646,7 @@ private struct MarcoEpisodeCompactTile: View {
 
   private var displaySummary: String {
     let sum = meta?.summary.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-    return sum.isEmpty ? "\(lineName) · \(displayTitle)" : sum
+    return sum.isEmpty ? "\(lineName) · \(fullDisplayTitle)" : sum
   }
 
   var body: some View {
@@ -2518,6 +2667,8 @@ private struct MarcoEpisodeCompactTile: View {
         .font(.system(size: 12, weight: isResumed ? .semibold : .medium))
         .foregroundStyle(isResumed ? Color.cyan : Color.primary)
         .lineLimit(1)
+        .truncationMode(.tail)
+        .help(fullDisplayTitle)
 
       Spacer(minLength: 2)
 
@@ -2543,7 +2694,7 @@ private struct MarcoEpisodeCompactTile: View {
       .popover(isPresented: $showMiniPreview, arrowEdge: .top) {
         MarcoEpisodeMiniPreviewPopover(
           episodeNumber: episodeNumber ?? fallbackIndex,
-          title: displayTitle,
+          title: fullDisplayTitle,
           summary: displaySummary,
           stillUrl: (meta?.coverUrl.isEmpty == false) ? (meta?.coverUrl ?? fallbackPoster) : fallbackPoster,
           stillHeaders: [:],

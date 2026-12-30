@@ -911,7 +911,26 @@ void main() {
       expect(httpRes.statusCode, 200);
       expect(httpRes.bodyBytes.length, 1024);
 
-      // Report playback progress -> persists history & emits historyUpdated
+      // Active non-paused playback heartbeat persists progress WITHOUT emitting
+      // historyUpdated so SwiftUI doesn't re-layout the whole window every 5s.
+      events.clear();
+      await rpcOk(bridge, 'reportPlaybackProgress', {
+        'sessionId': 'sess_1',
+        'siteKey': 'local_cms',
+        'videoId': '101',
+        'title': '沙丘2 4K',
+        'poster': '$baseUrl/poster.jpg',
+        'lineName': '4K原画',
+        'episodeName': '正片 4K HDR',
+        'episodeIndex': 0,
+        'positionMs': 45000,
+        'durationMs': 360000,
+        'paused': false,
+      });
+      expect(events.any((e) => e['event'] == 'historyUpdated'), isFalse);
+      expect(storage.getWatchHistory().first.position, 45000);
+
+      // Report paused playback progress -> persists history & emits historyUpdated
       events.clear();
       await rpcOk(bridge, 'reportPlaybackProgress', {
         'sessionId': 'sess_1',
@@ -3401,6 +3420,22 @@ http://127.0.0.1:18080/dead.m3u8
       expect(res['headers'], isEmpty);
 
       await rpcOk(bridge, 'releasePlaybackLease', {'sessionId': 'sess_direct_fb_1'});
+    });
+
+    test('scrapeDetailContent fails closed when TMDB API key is not configured',
+        () async {
+      final bridge = await createBridge();
+      final res = await rpcOk(bridge, 'scrapeDetailContent', {
+        'title': '沧元图',
+        'year': '2023',
+        'episodeCount': 26,
+        'maxEpisodeNumber': 26,
+      }) as Map<String, dynamic>;
+
+      expect(res['ok'], isFalse);
+      expect(res['error'], isNotEmpty);
+      expect(res['episodes'], isEmpty);
+      expect(res['cast'], isEmpty);
     });
   });
 }

@@ -222,6 +222,7 @@ final class MarcoPlayerTimelineState: ObservableObject {
   @Published var bitrateKbps: Double = 0
   @Published var isScrubbing: Bool = false
   @Published var scrubTime: Double = 0
+  @Published var sleepTimerLabel: String? = nil
 
   func reset(initialPosition: Double = 0) {
     let clamped = initialPosition.isFinite ? max(0, initialPosition) : 0
@@ -2151,7 +2152,6 @@ final class MarcoPlayerController: ObservableObject {
   @Published var isDanmuPopoverOpen: Bool = false
   @Published private(set) var skipCountdownLabel: String? = nil
   @Published private(set) var skipCountdownRemaining: Int = 0
-  @Published private(set) var sleepTimerLabel: String? = nil
   @Published private(set) var sleepTimerMinutes: Int? = nil
   @Published var sleepAtEndOfEpisode: Bool = false
 
@@ -3199,7 +3199,7 @@ final class MarcoPlayerController: ObservableObject {
     if endOfEpisode {
       sleepAtEndOfEpisode = true
       sleepTimerMinutes = nil
-      sleepTimerLabel = "播完本集暂停"
+      timelineState.sleepTimerLabel = "播完本集暂停"
       flashStatusHint("定时休眠：播完本集自动暂停", durationSeconds: 2.0)
       return
     }
@@ -3207,14 +3207,14 @@ final class MarcoPlayerController: ObservableObject {
     sleepAtEndOfEpisode = false
     guard let mins = minutes, mins > 0 else {
       sleepTimerMinutes = nil
-      sleepTimerLabel = nil
+      timelineState.sleepTimerLabel = nil
       flashStatusHint("已取消定时休眠", durationSeconds: 1.6)
       return
     }
 
     sleepTimerMinutes = mins
     let totalSeconds = mins * 60
-    sleepTimerLabel = "\(MarcoFormatters.duration(Double(totalSeconds))) 后暂停"
+    timelineState.sleepTimerLabel = "\(MarcoFormatters.duration(Double(totalSeconds))) 后暂停"
     flashStatusHint("已设置 \(mins) 分钟后自动暂停", durationSeconds: 2.0)
 
     sleepTimerTask = Task { @MainActor [weak self] in
@@ -3225,9 +3225,9 @@ final class MarcoPlayerController: ObservableObject {
         remaining -= 1
         guard let self = self else { return }
         if remaining > 0 {
-          self.sleepTimerLabel = "\(MarcoFormatters.duration(Double(remaining))) 后暂停"
+          self.timelineState.sleepTimerLabel = "\(MarcoFormatters.duration(Double(remaining))) 后暂停"
         } else {
-          self.sleepTimerLabel = nil
+          self.timelineState.sleepTimerLabel = nil
           self.sleepTimerMinutes = nil
           self.setPaused(true)
           self.flashStatusHint("定时休眠已到，已暂停播放", durationSeconds: 3.0)
@@ -3348,7 +3348,7 @@ final class MarcoPlayerController: ObservableObject {
     sleepTimerTask = nil
     statusHintTask?.cancel()
     statusHintTask = nil
-    sleepTimerLabel = nil
+    timelineState.sleepTimerLabel = nil
     sleepTimerMinutes = nil
     sleepAtEndOfEpisode = false
     onClockDiscontinuity = nil
@@ -3516,7 +3516,7 @@ final class MarcoPlayerController: ObservableObject {
 
     if sleepAtEndOfEpisode {
       sleepAtEndOfEpisode = false
-      sleepTimerLabel = nil
+      timelineState.sleepTimerLabel = nil
       sleepTimerMinutes = nil
       setPaused(true)
       flashStatusHint("定时休眠：已播完本集并暂停", durationSeconds: 3.0)

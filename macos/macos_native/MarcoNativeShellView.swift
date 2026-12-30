@@ -285,32 +285,35 @@ struct MarcoNativeRootView: View {
     let isBlocked = store.activeBlockingNotice != nil
 
     ZStack(alignment: .top) {
-      MarcoCinemaCanvasBackground()
-        .ignoresSafeArea()
-
-      ZStack {
-        if showSplash {
-          MarcoBrandSplashHeader(
-            subtitle: "正在启动纯原生 macOS 空间影院引擎…",
-            showSpinner: true
-          )
-          .frame(maxWidth: .infinity, maxHeight: .infinity)
-        } else {
-          mountedPrimaryTabsLayer(isHiddenByDetail: isShowingDetail)
-        }
-
-        if let detailTarget = store.presentedDetailTarget {
-          MarcoDetailView(store: store, target: detailTarget)
-            .id(detailTarget.id)
-            .zIndex(20)
-        }
-      }
-      .frame(maxWidth: .infinity, maxHeight: .infinity)
-      .ignoresSafeArea(.container, edges: .top)
-      .disabled(isBlocked)
-      .allowsHitTesting(!isBlocked)
-
+      // Unmount heavy browse/detail view hierarchies while the opaque fullscreen
+      // player is active so AppKit never traverses hidden NSScrollViews and
+      // TrackingAreas on every player frame and poster layers free memory.
       if store.activePlaybackRequest == nil {
+        MarcoCinemaCanvasBackground()
+          .ignoresSafeArea()
+
+        ZStack {
+          if showSplash {
+            MarcoBrandSplashHeader(
+              subtitle: "正在启动纯原生 macOS 空间影院引擎…",
+              showSpinner: true
+            )
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+          } else {
+            mountedPrimaryTabsLayer(isHiddenByDetail: isShowingDetail)
+          }
+
+          if let detailTarget = store.presentedDetailTarget {
+            MarcoDetailView(store: store, target: detailTarget)
+              .id(detailTarget.id)
+              .zIndex(20)
+          }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .ignoresSafeArea(.container, edges: .top)
+        .disabled(isBlocked)
+        .allowsHitTesting(!isBlocked)
+
         MarcoCinemaTopBar(
           store: store,
           overImmersiveHero: isImmersiveStageActive,

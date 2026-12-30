@@ -192,6 +192,8 @@ class MacosHeadlessCoreBridge {
 
   Timer? _downloadThrottleTimer;
   bool _downloadEmitPending = false;
+  bool _suppressPeriodicHistoryEvent = false;
+  bool _pendingHistoryEvent = false;
   int _detailEnrichGeneration = 0;
   bool _checkingFavoriteUpdates = false;
   Timer? _autoFavoriteUpdateTimer;
@@ -519,6 +521,11 @@ class MacosHeadlessCoreBridge {
 
   void _onHistoryRevisionChanged() {
     if (_disposed) return;
+    if (_suppressPeriodicHistoryEvent) {
+      _pendingHistoryEvent = true;
+      return;
+    }
+    _pendingHistoryEvent = false;
     emitEvent('historyUpdated', <String, dynamic>{
       'history': _serializeHistory(),
     });
@@ -732,6 +739,8 @@ class MacosHeadlessCoreBridge {
         return _rpcPrefetchHeroArtwork(args);
       case 'fetchEpisodeMetadata':
         return _rpcFetchEpisodeMetadata(args);
+      case 'scrapeDetailContent':
+        return _rpcScrapeDetailContent(args);
       case 'searchScrapeCandidates':
         return _rpcSearchScrapeCandidates(args);
       case 'fetchCandidateEpisodes':
@@ -4207,23 +4216,56 @@ class MacosHeadlessCoreBridge {
                   remoteEpisodeCount = tmdbRes.episodes.length;
                 }
 
-                // Multi-season cumulative episode pack support: when no explicit
-                // season was requested (e.g. files numbered 1..52 across Season 1+2)
-                // and Season 1 has fewer episodes than maxEpisodeNumber, fetch
-                // subsequent regular seasons in parallel and map cumulatively.
-                if (requestedSeason == null &&
-                    maxEpisodeNumber > tmdbRes.episodes.length) {
+                // Multi-season cumulative episode pack support: when files use
+                // continuous numbering across multiple TMDB seasons (e.g. 1..103
+                // while Season 1 has 26 eps), fetch subsequent regular seasons
+                // in parallel and map cumulatively.
+                final shouldFetchCumulative = maxEpisodeNumber >
+                        tmdbRes.episodes.length &&
+                    (requestedSeason == null ||
+                        tmdbRes.selectedSeason == 1 ||
+                        (maxEpisodeNumber >= tmdbRes.episodes.length * 2 &&
+                            tmdbRes.seasons.any((s) => s.seasonNumber == 1)));
+                if (shouldFetchCumulative) {
                   final regularSeasons = tmdbRes.seasons
-                      .where((s) => s.seasonNumber > tmdbRes.selectedSeason && s.episodeCount > 0)
+                      .where((s) => s.seasonNumber > 0 && s.episodeCount > 0)
                       .toList()
                     ..sort((a, b) => a.seasonNumber.compareTo(b.seasonNumber));
                   if (regularSeasons.isNotEmpty) {
-                    var cumulativeBase = tmdbRes.episodes.length;
+                    // When we started on a later season (e.g. S03) for a
+                    // continuously-numbered pack (1..103), remap from Season 1
+                    // cumulatively so every episode number aligns accurately.
+                    final startFromSeasonOne = tmdbRes.selectedSeason > 1;
+                    var cumulativeBase =
+                        startFromSeasonOne ? 0 : tmdbRes.episodes.length;
                     final seasonsToFetch = <({int seasonNumber, int offset})>[];
                     for (final s in regularSeasons) {
+                      if (!startFromSeasonOne &&
+                          s.seasonNumber <= tmdbRes.selectedSeason) {
+                        continue;
+                      }
                       if (cumulativeBase >= maxEpisodeNumber ||
-                          seasonsToFetch.length >= 4) {
+                          seasonsToFetch.length >= 6) {
                         break;
+                      }
+                      if (startFromSeasonOne &&
+                          s.seasonNumber == tmdbRes.selectedSeason) {
+                        for (final ep in tmdbRes.episodes) {
+                          final absNum = cumulativeBase + ep.episodeNumber;
+                          upsertEpisode(
+                            absNum,
+                            title: ep.title,
+                            summary: ep.summary,
+                            coverUrl: ep.coverUrl,
+                            airDate: ep.airDate,
+                            preferIncoming: true,
+                          );
+                          if (absNum > remoteEpisodeCount) {
+                            remoteEpisodeCount = absNum;
+                          }
+                        }
+                        cumulativeBase += s.episodeCount;
+                        continue;
                       }
                       seasonsToFetch.add((
                         seasonNumber: s.seasonNumber,
@@ -4338,13 +4380,18 @@ class MacosHeadlessCoreBridge {
     // Bilibili PGC + paginated Bangumi) when TMDB is unconfigured or leaves
     // Chinese episode titles/summaries blank. NEVER uses Bing image search, and
     // NEVER runs unseasoned Season-1 Baike/Bangumi fallback over Season 2+!
-    final isSpecificLaterSeason =
-        requestedSeason != null && requestedSeason > 1 && tmdbResolved;
+    final isSpecificLaterSeason = requestedSeason != null &&
+        requestedSeason > 1 &&
+        tmdbResolved &&
+        merged.isNotEmpty;
     final needsTextEnrichment = normTitle.isNotEmpty &&
         !isSpecificLaterSeason &&
         (merged.isEmpty ||
             merged.values.any(
-              (v) => v.title.isEmpty || v.summary.isEmpty,
+              (v) =>
+                  v.title.isEmpty ||
+                  _isGenericEpisodeLabel(v.title) ||
+                  v.summary.isEmpty,
             ) ||
             (maxEpisodeNumber > 0 && !merged.containsKey(maxEpisodeNumber)));
     if (needsTextEnrichment) {
@@ -4444,6 +4491,191 @@ class MacosHeadlessCoreBridge {
       'source': catalog['source'] ?? '',
       'episodes': catalog['episodes'] ?? const <Map<String, dynamic>>[],
       'stills': const <String>[],
+    };
+  }
+
+  /// Manually triggers a fresh TMDB-backed scrape of artwork, overview, cast,
+  /// and per-episode titles/stills/summaries for the currently viewed detail
+  /// page (bypasses cached artwork misses via `forceRefresh: true`).
+  Future<Map<String, dynamic>> _rpcScrapeDetailContent(
+    Map<String, dynamic> args,
+  ) async {
+    if (!TmdbArtworkService.currentConfig.isConfigured) {
+      return const <String, dynamic>{
+        'ok': false,
+        'error': '未配置 TMDB API Key',
+        'source': '',
+        'poster': '',
+        'backdrop': '',
+        'landscapePoster': '',
+        'cleanBackdrop': '',
+        'clearLogoPath': '',
+        'clearLogoUrl': '',
+        'clearLogoAspect': 0.0,
+        'overview': '',
+        'tmdbRating': 0.0,
+        'cast': <Map<String, dynamic>>[],
+        'episodes': <Map<String, dynamic>>[],
+      };
+    }
+
+    final title = _str(args, 'title').trim();
+    final year = _str(args, 'year').trim();
+    final actorRaw = _str(args, 'actorRaw').trim();
+    final remarks = _str(args, 'remarks').trim();
+    final tag = _str(args, 'tag').trim();
+    final source = _str(args, 'source').trim();
+    final subjectId = _str(args, 'subjectId').trim();
+    final isPrivate = _bool(args, 'isPrivate', false);
+    final seasonNumber =
+        _optInt(args, 'seasonNumber') ?? _extractSeasonHintFromTitle(title);
+    final episodeCount = _int(args, 'episodeCount', 0).clamp(0, 600);
+    final maxEpisodeNumber = _int(args, 'maxEpisodeNumber', 0).clamp(0, 600);
+    if (title.isEmpty && subjectId.isEmpty) {
+      return const <String, dynamic>{
+        'ok': false,
+        'error': '缺少剧名或条目标识',
+        'source': '',
+        'poster': '',
+        'backdrop': '',
+        'landscapePoster': '',
+        'cleanBackdrop': '',
+        'clearLogoPath': '',
+        'clearLogoUrl': '',
+        'clearLogoAspect': 0.0,
+        'overview': '',
+        'tmdbRating': 0.0,
+        'cast': <Map<String, dynamic>>[],
+        'episodes': <Map<String, dynamic>>[],
+      };
+    }
+
+    final heroSeasonTitle = (seasonNumber != null &&
+            seasonNumber > 0 &&
+            TmdbArtworkService.extractSeasonHint(title) == null)
+        ? '$title 第$seasonNumber季'
+        : title;
+    final preferTv = episodeCount > 1 ||
+        maxEpisodeNumber > 1 ||
+        seasonNumber != null ||
+        TmdbArtworkService.inferPreferTv(heroSeasonTitle, remarks, tag);
+    final isSpecificLaterSeasonHero = seasonNumber != null && seasonNumber >= 2;
+
+    TmdbArtworkMatch? tmdbMatch;
+    StylizedHeroArtwork? heroArtwork;
+    var castPayload = <Map<String, dynamic>>[];
+    var episodesPayload = <Map<String, dynamic>>[];
+    var resolvedSource = '';
+
+    await Future.wait<void>([
+      if (title.isNotEmpty)
+        () async {
+          try {
+            tmdbMatch = await TmdbArtworkService.instance
+                .resolveArtwork(
+                  title,
+                  year: year,
+                  preferTv: preferTv ? true : null,
+                  fetchLandscapePoster: !isSpecificLaterSeasonHero,
+                  forceRefresh: true,
+                )
+                .timeout(const Duration(seconds: 12));
+          } catch (_) {}
+        }(),
+      if (!isPrivate && title.isNotEmpty)
+        () async {
+          try {
+            heroArtwork = await StylizedClearLogoService.instance
+                .resolveHeroArtwork(
+                  title: heroSeasonTitle,
+                  year: year,
+                  preferTv: preferTv,
+                  isPrivate: isPrivate,
+                  tmdbConfig: TmdbArtworkService.currentConfig,
+                )
+                .timeout(const Duration(seconds: 12));
+          } catch (_) {}
+        }(),
+      if (actorRaw.isNotEmpty)
+        () async {
+          try {
+            final members = await CastAvatarService.resolveCast(
+              title: title,
+              actorRaw: actorRaw,
+              year: year,
+            ).timeout(const Duration(seconds: 10));
+            if (members.isNotEmpty) {
+              castPayload = [
+                for (final m in members)
+                  <String, dynamic>{
+                    'name': m.name,
+                    'role': m.role,
+                    'avatarUrl': m.avatarUrl,
+                  },
+              ];
+            }
+          } catch (_) {}
+        }(),
+      if (episodeCount > 0 || maxEpisodeNumber > 0 || subjectId.isNotEmpty)
+        () async {
+          try {
+            final catalog = await _resolveAuthoritativeEpisodeCatalog(
+              source: source,
+              subjectId: subjectId,
+              title: title,
+              year: year,
+              requestedSeason: seasonNumber,
+              hintEpisodeCount: episodeCount,
+              maxEpisodeNumber: maxEpisodeNumber,
+              includeEmptySlots: false,
+            ).timeout(const Duration(seconds: 18));
+            resolvedSource = (catalog['source'] ?? '').toString().trim();
+            final eps = (catalog['episodes'] as List?)
+                    ?.whereType<Map<String, dynamic>>()
+                    .toList() ??
+                const <Map<String, dynamic>>[];
+            if (eps.isNotEmpty) {
+              episodesPayload = eps;
+            }
+          } catch (_) {}
+        }(),
+    ]);
+
+    final allowSeriesBackdrop = !isSpecificLaterSeasonHero ||
+        heroArtwork == null ||
+        !heroArtwork!.hasCleanBackdrop;
+    final poster = tmdbMatch?.posterUrl.trim() ?? '';
+    final backdrop =
+        allowSeriesBackdrop ? (tmdbMatch?.effectiveLandscapeUrl.trim() ?? '') : '';
+    final landscapePoster =
+        allowSeriesBackdrop ? (tmdbMatch?.landscapePosterUrl.trim() ?? '') : '';
+    final cleanBackdrop = heroArtwork?.cleanBackdropUrl.trim() ?? '';
+    final clearLogoPath = heroArtwork?.clearLogoDiskPath.trim() ?? '';
+    final clearLogoUrl = heroArtwork?.clearLogoUrl.trim() ?? '';
+    final clearLogoAspect = heroArtwork?.clearLogoAspectRatio ?? 0.0;
+    final overview = tmdbMatch?.overview.trim() ?? '';
+    final tmdbRating = (tmdbMatch?.voteAverage != null &&
+            tmdbMatch!.voteAverage! > 0)
+        ? double.parse(tmdbMatch!.voteAverage!.toStringAsFixed(1))
+        : 0.0;
+    if (resolvedSource.isEmpty && tmdbMatch != null) {
+      resolvedSource = 'tmdb';
+    }
+
+    return <String, dynamic>{
+      'ok': true,
+      'source': resolvedSource,
+      'poster': poster,
+      'backdrop': backdrop,
+      'landscapePoster': landscapePoster,
+      'cleanBackdrop': cleanBackdrop,
+      'clearLogoPath': clearLogoPath,
+      'clearLogoUrl': clearLogoUrl,
+      'clearLogoAspect': clearLogoAspect,
+      'overview': overview,
+      'tmdbRating': tmdbRating,
+      'cast': castPayload,
+      'episodes': episodesPayload,
     };
   }
 
@@ -5614,6 +5846,9 @@ class MacosHeadlessCoreBridge {
     if (sessionId.isNotEmpty) {
       await _releaseSession(sessionId);
     }
+    if (_pendingHistoryEvent) {
+      _onHistoryRevisionChanged();
+    }
     return const <String, dynamic>{'success': true};
   }
 
@@ -5699,29 +5934,46 @@ class MacosHeadlessCoreBridge {
       final tmdbKey = (ov != null && ov.source == 'tmdb') ? ov.subjectId : '';
       final doubanId = (ov != null && ov.source == 'douban') ? ov.subjectId : '';
       final mediaYear = ov?.matchedYear ?? '';
-      await storage.upsertWatchHistory(
-        WatchHistoryEntry(
-          site: siteKey,
-          id: videoId,
-          title: title,
-          poster: poster,
-          line: lineName,
-          driveKey: driveKey,
-          episode: episodeName,
-          episodeKey: episodeKey,
-          episodeMediaId: episodeMediaId,
-          shareUrl: shareUrl,
-          tmdbKey: tmdbKey,
-          doubanId: doubanId,
-          mediaYear: mediaYear,
-          index: episodeIndex,
-          position: positionMs,
-          duration: durationMs,
-          updated: DateTime.now().millisecondsSinceEpoch,
-        ),
-        immediate: paused,
-        triggerSync: !isPrivateSite,
-      );
+      // Avoid serializing and pushing the full watch history over MethodChannel
+      // on every 5-second background playback tick (which triggers full-window
+      // SwiftUI/AppKit relayouts on the Main Thread). Local persistence and
+      // WebDAV scheduling still run normally; UI history flushes on pause,
+      // finalReport, or lease release.
+      final suppressUiBroadcast = !paused && !finalReport;
+      final prevSuppress = _suppressPeriodicHistoryEvent;
+      if (suppressUiBroadcast) {
+        _suppressPeriodicHistoryEvent = true;
+      }
+      try {
+        await storage.upsertWatchHistory(
+          WatchHistoryEntry(
+            site: siteKey,
+            id: videoId,
+            title: title,
+            poster: poster,
+            line: lineName,
+            driveKey: driveKey,
+            episode: episodeName,
+            episodeKey: episodeKey,
+            episodeMediaId: episodeMediaId,
+            shareUrl: shareUrl,
+            tmdbKey: tmdbKey,
+            doubanId: doubanId,
+            mediaYear: mediaYear,
+            index: episodeIndex,
+            position: positionMs,
+            duration: durationMs,
+            updated: DateTime.now().millisecondsSinceEpoch,
+          ),
+          immediate: paused,
+          triggerSync: !isPrivateSite,
+        );
+      } finally {
+        _suppressPeriodicHistoryEvent = prevSuppress;
+      }
+      if (!suppressUiBroadcast && _pendingHistoryEvent) {
+        _onHistoryRevisionChanged();
+      }
     }
 
     return const <String, dynamic>{'success': true};

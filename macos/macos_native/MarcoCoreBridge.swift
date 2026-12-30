@@ -3701,6 +3701,47 @@ private struct MarcoBridgeEpisodeMetaRes: Decodable {
   let stills: [String]?
 }
 
+private struct MarcoBridgeDetailScrapeRes: Decodable {
+  let ok: Bool
+  let error: String
+  let source: String
+  let poster: String
+  let backdrop: String
+  let landscapePoster: String
+  let cleanBackdrop: String
+  let clearLogoPath: String
+  let clearLogoUrl: String
+  let clearLogoAspect: Double
+  let overview: String
+  let tmdbRating: Double
+  let cast: [MarcoCastMember]
+  let episodes: [MarcoEpisodeMeta]
+
+  enum CodingKeys: String, CodingKey {
+    case ok, error, source, poster, backdrop, landscapePoster, cleanBackdrop
+    case clearLogoPath, clearLogoUrl, clearLogoAspect, overview, tmdbRating
+    case cast, episodes
+  }
+
+  init(from decoder: Decoder) throws {
+    let c = try decoder.container(keyedBy: CodingKeys.self)
+    self.ok = c.decodeBool(.ok)
+    self.error = c.decodeString(.error)
+    self.source = c.decodeString(.source)
+    self.poster = c.decodeString(.poster)
+    self.backdrop = c.decodeString(.backdrop)
+    self.landscapePoster = c.decodeString(.landscapePoster)
+    self.cleanBackdrop = c.decodeString(.cleanBackdrop)
+    self.clearLogoPath = c.decodeString(.clearLogoPath)
+    self.clearLogoUrl = c.decodeString(.clearLogoUrl)
+    self.clearLogoAspect = c.decodeDouble(.clearLogoAspect)
+    self.overview = c.decodeString(.overview)
+    self.tmdbRating = c.decodeDouble(.tmdbRating)
+    self.cast = (try? c.decodeIfPresent([MarcoCastMember].self, forKey: .cast)) ?? []
+    self.episodes = (try? c.decodeIfPresent([MarcoEpisodeMeta].self, forKey: .episodes)) ?? []
+  }
+}
+
 private struct MarcoBridgeTmdbClearCacheRes: Decodable {
   let success: Bool?
   let cacheCount: Int?
@@ -4218,6 +4259,7 @@ final class MarcoAppStore: ObservableObject {
   private var hasStartedStartupWebdavSync = false
   var activePlayerTeardownHandler: (() -> Void)?
   var pendingFinalProgressTask: Task<Void, Never>?
+  private var deferredHistoryWhilePlaying: [MarcoHistoryItem]?
 
   // Global Poster-Adaptive Ambient Glow forwarded to decoupled MarcoAmbientBackdropStore
   // (never @Published here so hover updates never re-diff MarcoAppStore observers!)
@@ -4363,6 +4405,7 @@ final class MarcoAppStore: ObservableObject {
   @Published var detailCast: [MarcoCastMember] = []
   @Published var detailEpisodeMeta: [Int: MarcoEpisodeMeta] = [:]
   @Published var isLoadingEpisodeMeta = false
+  @Published var isManualScrapingDetail = false
 
   var activeDetailVideo: MarcoVideo? {
     detailPayload?.video ?? detailSeedVideo
@@ -4526,7 +4569,11 @@ final class MarcoAppStore: ObservableObject {
          JSONSerialization.isValidJSONObject(raw),
          let data = try? JSONSerialization.data(withJSONObject: raw),
          let decoded = try? JSONDecoder().decode([MarcoHistoryItem].self, from: data) {
-        history = decoded
+        if activePlaybackRequest != nil {
+          deferredHistoryWhilePlaying = decoded
+        } else {
+          history = decoded
+        }
       }
     case "liveProbeProgress":
       if let pid = payload["probeId"] as? String, pid == activeLiveProbeId {
@@ -5279,6 +5326,7 @@ final class MarcoAppStore: ObservableObject {
     activeBlockingNotice = notice
     activeDismissibleNotice = nil
     activePlaybackRequest = nil
+    flushDeferredHistoryIfNeeded()
     presentedDetailTarget = nil
     showOfficialNoticeSheet = false
     showImportConfigSheet = false
@@ -5744,6 +5792,7 @@ final class MarcoAppStore: ObservableObject {
     detailLoadGen += 1
     let gen = detailLoadGen
     isLoadingDetail = true
+    isManualScrapingDetail = false
     detailError = nil
     let shouldResetExisting: Bool = {
       guard let existing = detailPayload else { return true }
@@ -5831,7 +5880,10 @@ final class MarcoAppStore: ObservableObject {
       }
 
       // Fetch cast avatars & per-episode real synopses/stills in parallel without blocking detail display
-      let resolvedTitle = payload.video.title.isEmpty ? target.title : payload.video.title
+      let calibratedTitle = payload.scrapeOverride?.title.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+      let resolvedTitle = !calibratedTitle.isEmpty
+        ? calibratedTitle
+        : (payload.video.title.isEmpty ? target.title : payload.video.title)
       let resolvedYear = payload.video.year
       let maxEpCount = payload.video.lines.map(\.episodes.count).max() ?? 0
       let maxScrapedEpNum = payload.video.lines
@@ -5869,7 +5921,7 @@ final class MarcoAppStore: ObservableObject {
         }
       }
 
-      if !resolvedTitle.isEmpty {
+      if !resolvedTitle.isEmpty || !overrideSubjectId.isEmpty {
         isLoadingEpisodeMeta = true
         Task { @MainActor [weak self] in
           guard let self = self else { return }
@@ -5894,11 +5946,27 @@ final class MarcoAppStore: ObservableObject {
             params: metaParams
           ) {
             guard gen == self.detailLoadGen, self.presentedDetailTarget?.id == target.id else { return }
-            var map: [Int: MarcoEpisodeMeta] = [:]
+            guard !metaRes.episodes.isEmpty else { return }
+            var merged = self.detailEpisodeMeta
             for item in metaRes.episodes where item.episodeNumber > 0 {
-              map[item.episodeNumber] = item
+              if let existing = merged[item.episodeNumber] {
+                let nextTitle = item.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                  ? existing.title : item.title
+                let nextSummary = item.summary.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                  ? existing.summary : item.summary
+                let nextCover = item.coverUrl.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                  ? existing.coverUrl : item.coverUrl
+                merged[item.episodeNumber] = MarcoEpisodeMeta(
+                  episodeNumber: item.episodeNumber,
+                  title: nextTitle,
+                  summary: nextSummary,
+                  coverUrl: nextCover
+                )
+              } else {
+                merged[item.episodeNumber] = item
+              }
             }
-            self.detailEpisodeMeta = map
+            self.detailEpisodeMeta = merged
           }
         }
       }
@@ -5909,6 +5977,198 @@ final class MarcoAppStore: ObservableObject {
     }
     if gen == detailLoadGen {
       isLoadingDetail = false
+    }
+  }
+
+  private static func isGenericEpisodeTitleLabel(_ raw: String) -> Bool {
+    let s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+    if s.isEmpty { return true }
+    if MarcoHistoryItem.isGenericEpisodeName(s) { return true }
+    let range = NSRange(s.startIndex..<s.endIndex, in: s)
+    let patterns = [
+      #"^第\s*\d+\s*[集话話回期]$"#,
+      #"^(?i)(?:ep|episode)\s*0*\d+$"#,
+      #"^(?i)s0*\d+e0*\d+$"#,
+    ]
+    for pattern in patterns {
+      if let re = try? NSRegularExpression(pattern: pattern, options: []),
+         re.firstMatch(in: s, range: range) != nil {
+        return true
+      }
+    }
+    return false
+  }
+
+  /// Manually triggers a fresh TMDB-backed scrape for the currently presented
+  /// detail page (artwork, overview, cast avatars, and episode metadata).
+  func manualScrapeCurrentDetail() async {
+    guard tmdbConfig.enabled && tmdbConfig.configured else { return }
+    guard !isManualScrapingDetail,
+          let target = presentedDetailTarget,
+          let payload = detailPayload else { return }
+
+    let gen = detailLoadGen
+    isManualScrapingDetail = true
+    isLoadingEpisodeMeta = true
+    defer {
+      if gen == detailLoadGen {
+        isManualScrapingDetail = false
+        isLoadingEpisodeMeta = false
+      }
+    }
+
+    let calibratedTitle = payload.scrapeOverride?.title.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+    let resolvedTitle = !calibratedTitle.isEmpty
+      ? calibratedTitle
+      : (payload.video.title.isEmpty ? target.title : payload.video.title)
+    let resolvedYear = payload.video.year
+    let maxEpCount = payload.video.lines.map(\.episodes.count).max() ?? 0
+    let maxScrapedEpNum = payload.video.lines
+      .flatMap(\.episodes)
+      .compactMap(\.effectiveEpisodeNumber)
+      .max() ?? maxEpCount
+    let detectedSeasonNum: Int? = {
+      if let s = payload.scrapeOverride?.seasonNumber, s > 0 { return s }
+      let seasons = payload.video.lines
+        .flatMap(\.episodes)
+        .compactMap(\.effectiveSeasonNumber)
+        .filter { $0 > 0 }
+      guard !seasons.isEmpty else { return nil }
+      var counts: [Int: Int] = [:]
+      for s in seasons { counts[s, default: 0] += 1 }
+      return counts.max(by: { $0.value < $1.value })?.key
+    }()
+
+    var params: [String: Any] = [
+      "title": resolvedTitle,
+      "year": resolvedYear,
+      "actorRaw": payload.video.actor,
+      "remarks": payload.video.remarks,
+      "tag": payload.video.tag,
+      "episodeCount": maxEpCount,
+      "maxEpisodeNumber": maxScrapedEpNum,
+      "source": payload.scrapeOverride?.source ?? "",
+      "subjectId": payload.scrapeOverride?.subjectId ?? "",
+    ]
+    if let s = detectedSeasonNum, s > 0 {
+      params["seasonNumber"] = s
+    }
+
+    do {
+      let res: MarcoBridgeDetailScrapeRes = try await bridge.call(
+        "scrapeDetailContent",
+        params: params
+      )
+      guard gen == detailLoadGen, presentedDetailTarget?.id == target.id else { return }
+      guard res.ok else {
+        let msg = res.error.isEmpty ? "刮削失败" : res.error
+        showToast(msg, isError: true)
+        return
+      }
+
+      var updatedArtwork = false
+      if let cur = detailPayload {
+        let bestLandscape = !res.landscapePoster.isEmpty ? res.landscapePoster : res.backdrop
+        let nextPoster: String? = !res.poster.isEmpty && res.poster != cur.video.poster ? res.poster : nil
+        let nextBackdrop: String? = !bestLandscape.isEmpty && bestLandscape != cur.video.backdrop ? bestLandscape : nil
+        let nextCleanBackdrop: String? = !res.cleanBackdrop.isEmpty && res.cleanBackdrop != cur.video.cleanBackdrop ? res.cleanBackdrop : nil
+        let nextClearLogoPath: String? = !res.clearLogoPath.isEmpty && res.clearLogoPath != cur.video.clearLogoPath ? res.clearLogoPath : nil
+        let nextClearLogoUrl: String? = !res.clearLogoUrl.isEmpty && res.clearLogoUrl != cur.video.clearLogoUrl ? res.clearLogoUrl : nil
+        let nextClearLogoAspect: Double? = (res.clearLogoAspect.isFinite && res.clearLogoAspect > 0 && res.clearLogoAspect != cur.video.clearLogoAspect)
+          ? res.clearLogoAspect
+          : nil
+        let nextDesc: String? = (!res.overview.isEmpty && (cur.video.description.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || res.overview.count > cur.video.description.count))
+          ? res.overview
+          : nil
+
+        if nextPoster != nil || nextBackdrop != nil || nextCleanBackdrop != nil
+            || nextClearLogoPath != nil || nextClearLogoUrl != nil
+            || nextClearLogoAspect != nil || nextDesc != nil {
+          updatedArtwork = true
+          let upgradedVideo = cur.video.replacingArtwork(
+            poster: nextPoster,
+            backdrop: nextBackdrop,
+            cleanBackdrop: nextCleanBackdrop,
+            clearLogoPath: nextClearLogoPath,
+            clearLogoUrl: nextClearLogoUrl,
+            clearLogoAspect: nextClearLogoAspect,
+            description: nextDesc
+          )
+          detailPayload = MarcoDetailPayload(
+            siteKey: cur.siteKey,
+            siteName: cur.siteName,
+            video: upgradedVideo,
+            isFavorite: cur.isFavorite,
+            history: cur.history,
+            crossSourceResumeFromSite: cur.crossSourceResumeFromSite,
+            crossSourceMatchLabel: cur.crossSourceMatchLabel,
+            skipIntroSec: cur.skipIntroSec,
+            skipOutroSec: cur.skipOutroSec,
+            scrapeOverride: cur.scrapeOverride,
+            recommendedLineIndex: cur.recommendedLineIndex
+          )
+          detailSeedVideo = upgradedVideo
+          let ambientUrl = upgradedVideo.preferredHeroCleanBackdropUrl.isEmpty
+            ? upgradedVideo.poster
+            : upgradedVideo.preferredHeroCleanBackdropUrl
+          if !ambientUrl.isEmpty {
+            MarcoAmbientBackdropStore.shared.focusPoster(
+              siteKey: cur.siteKey.isEmpty ? target.siteKey : cur.siteKey,
+              videoId: upgradedVideo.id.isEmpty ? target.videoId : upgradedVideo.id,
+              title: resolvedTitle,
+              rawUrl: ambientUrl
+            )
+          }
+        }
+      }
+
+      var updatedCast = false
+      if !res.cast.isEmpty {
+        detailCast = res.cast
+        updatedCast = true
+      }
+
+      var merged = detailEpisodeMeta
+      var scrapedEpCount = 0
+      for item in res.episodes where item.episodeNumber > 0 {
+        let inTitle = item.title.trimmingCharacters(in: .whitespacesAndNewlines)
+        let inSummary = item.summary.trimmingCharacters(in: .whitespacesAndNewlines)
+        let inCover = item.coverUrl.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !inTitle.isEmpty || !inSummary.isEmpty || !inCover.isEmpty {
+          scrapedEpCount += 1
+        }
+        if let existing = merged[item.episodeNumber] {
+          let exTitle = existing.title.trimmingCharacters(in: .whitespacesAndNewlines)
+          let preferIncomingTitle = !inTitle.isEmpty && (Self.isGenericEpisodeTitleLabel(exTitle) || !Self.isGenericEpisodeTitleLabel(inTitle))
+          let nextTitle = preferIncomingTitle ? inTitle : exTitle
+          let nextSummary = !inSummary.isEmpty ? inSummary : existing.summary
+          let nextCover = !inCover.isEmpty ? inCover : existing.coverUrl
+          merged[item.episodeNumber] = MarcoEpisodeMeta(
+            episodeNumber: item.episodeNumber,
+            title: nextTitle,
+            summary: nextSummary,
+            coverUrl: nextCover
+          )
+        } else {
+          merged[item.episodeNumber] = item
+        }
+      }
+      if !res.episodes.isEmpty {
+        detailEpisodeMeta = merged
+      }
+
+      if scrapedEpCount > 0 && updatedArtwork {
+        showToast("刮削完成：已更新海报与 \(scrapedEpCount) 集信息")
+      } else if scrapedEpCount > 0 {
+        showToast("刮削完成：已获取 \(scrapedEpCount) 集信息")
+      } else if updatedArtwork || updatedCast {
+        showToast("刮削完成：已更新影片信息")
+      } else {
+        showToast("未刮削到更多信息，可尝试「剧集校准」手动匹配", isError: true)
+      }
+    } catch {
+      guard gen == detailLoadGen, presentedDetailTarget?.id == target.id else { return }
+      showToast("刮削失败：\(error.localizedDescription)", isError: true)
     }
   }
 
@@ -6063,6 +6323,14 @@ final class MarcoAppStore: ObservableObject {
     activePlayerTeardownHandler = nil
     teardown?()
     activePlaybackRequest = nil
+    flushDeferredHistoryIfNeeded()
+  }
+
+  private func flushDeferredHistoryIfNeeded() {
+    if let pending = deferredHistoryWhilePlaying {
+      deferredHistoryWhilePlaying = nil
+      history = pending
+    }
   }
 
   func awaitPendingFinalProgressFlush() async {
@@ -7431,6 +7699,8 @@ final class MarcoAppStore: ObservableObject {
       )
       showToast("已保存剧集刮削校准")
       if let target = presentedDetailTarget, target.videoId == videoId {
+        detailEpisodeMeta = [:]
+        detailCast = []
         await loadDetail(for: target)
       }
     } catch {
@@ -7447,6 +7717,8 @@ final class MarcoAppStore: ObservableObject {
       showToast("已恢复默认刮削配置")
       if let target = presentedDetailTarget,
          target.videoId == videoId && (target.siteKey == siteKey || siteKey.isEmpty) {
+        detailEpisodeMeta = [:]
+        detailCast = []
         await loadDetail(for: target)
       }
     } catch {

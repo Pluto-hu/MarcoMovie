@@ -816,23 +816,50 @@ private struct MarcoPlayerLoadingStatusPillView: View {
 }
 
 @MainActor
-private struct MarcoPlayerSkipTimeMenuView: View {
+private struct MarcoPlayerSleepTimerPillView: View {
   @ObservedObject var timeline: MarcoPlayerTimelineState
+
+  var body: some View {
+    if let sleepLabel = timeline.sleepTimerLabel, !sleepLabel.isEmpty {
+      Text("定时：\(sleepLabel)")
+        .font(.system(size: 10.5, weight: .semibold, design: .rounded).monospacedDigit())
+        .foregroundStyle(Color.white.opacity(0.94))
+        .shadow(color: Color.black.opacity(0.55), radius: 2, y: 1)
+        .lineLimit(1)
+        .padding(.horizontal, 7)
+        .padding(.vertical, 2.5)
+        .background {
+          Capsule()
+            .fill(Color.black.opacity(0.36))
+            .overlay(Capsule().fill(Color.purple.opacity(0.26)))
+        }
+        .overlay(
+          Capsule()
+            .stroke(Color.purple.opacity(0.46), lineWidth: 0.75)
+        )
+    }
+  }
+}
+
+/// Intentionally does NOT observe `MarcoPlayerTimelineState` (which ticks during
+/// playback): any reactive `@Published` update inside a macOS SwiftUI `Menu`
+/// rebuilds the backing `NSMenu` and immediately collapses expanded submenus
+/// while the video is playing. Live position/duration are read imperatively on click.
+@MainActor
+private struct MarcoPlayerSkipTimeMenuView: View {
   let onSetIntro: @MainActor () -> Void
   let onSetOutro: @MainActor () -> Void
   let onClear: @MainActor () -> Void
 
   var body: some View {
     Menu("片头 / 片尾跳过") {
-      Button("将当前位置设为片头（\(MarcoFormatters.duration(timeline.position))）") {
+      Button("将当前播放位置设为片头") {
         onSetIntro()
       }
-      .disabled(timeline.duration <= 0)
 
-      Button("将剩余时长设为片尾（\(MarcoFormatters.duration(max(0, timeline.duration - timeline.position)))）") {
+      Button("将当前剩余时长设为片尾") {
         onSetOutro()
       }
-      .disabled(timeline.duration <= 0 || timeline.position >= timeline.duration)
 
       Divider()
 
@@ -854,6 +881,7 @@ private struct MarcoQuickDanmuPopoverView: View {
   @ObservedObject var store: MarcoAppStore
   @ObservedObject var engine: MarcoDanmakuEngine
   let defaultSearchKeyword: String
+  let preferDefaultSearchKeyword: Bool
   let selectedCandidateId: String
   let onApplySettings: @MainActor (MarcoDanmuSettings, Bool) -> Void
   let onSelectCandidate: @MainActor (MarcoDanmuCandidate) -> Void
@@ -1260,7 +1288,13 @@ private struct MarcoQuickDanmuPopoverView: View {
     .frame(width: 318)
     .onAppear {
       if manualSearchKeyword.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-        let initial = engine.matchedTitle.isEmpty ? defaultSearchKeyword : engine.matchedTitle
+        let preferred = defaultSearchKeyword.trimmingCharacters(in: .whitespacesAndNewlines)
+        let initial: String
+        if preferDefaultSearchKeyword && !preferred.isEmpty {
+          initial = preferred
+        } else {
+          initial = engine.matchedTitle.isEmpty ? preferred : engine.matchedTitle
+        }
         manualSearchKeyword = initial.trimmingCharacters(in: .whitespacesAndNewlines)
       }
     }
@@ -1791,7 +1825,23 @@ struct MarcoNativePlayerView: View {
     if request.isLive, let ch = currentLiveChannel, !ch.name.isEmpty {
       return ch.name
     }
+    let calibrated = request.scrapeOverride?.title.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+    if !calibrated.isEmpty {
+      return calibrated
+    }
     return request.title.isEmpty ? "正在播放" : request.title
+  }
+
+  private var calibratedDanmuSearchKeyword: (keyword: String, isCalibrated: Bool) {
+    let overrideDanmu = request.scrapeOverride?.danmuAnimeTitle.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+    if !overrideDanmu.isEmpty {
+      return (overrideDanmu, true)
+    }
+    let overrideTitle = request.scrapeOverride?.title.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+    if !overrideTitle.isEmpty {
+      return (overrideTitle, true)
+    }
+    return (currentDisplayTitle, false)
   }
 
   private var currentEpisodeDisplayName: String {
@@ -2120,7 +2170,7 @@ struct MarcoNativePlayerView: View {
       .sheet(isPresented: $showOnlineSubtitleSheet) {
         MarcoOnlineSubtitleSheet(
           store: store,
-          initialTitle: request.title,
+          initialTitle: currentDisplayTitle,
           episodeHint: currentEpisodeDisplayName,
           onMountStagedSubtitle: { staged in
             guard !didTeardown else { return }
@@ -2596,10 +2646,12 @@ struct MarcoNativePlayerView: View {
           .buttonStyle(.plain)
           .help("弹幕外观、偏移与片源匹配设置")
           .popover(isPresented: $controller.isDanmuPopoverOpen, arrowEdge: .bottom) {
+            let danmuSearch = calibratedDanmuSearchKeyword
             MarcoQuickDanmuPopoverView(
               store: store,
               engine: danmakuEngine,
-              defaultSearchKeyword: currentDisplayTitle,
+              defaultSearchKeyword: danmuSearch.keyword,
+              preferDefaultSearchKeyword: danmuSearch.isCalibrated,
               selectedCandidateId: selectedDanmuCandidateId,
               onApplySettings: { updated, immediate in
                 applyDanmuSettings(updated, immediateSave: immediate)
@@ -2881,14 +2933,7 @@ struct MarcoNativePlayerView: View {
         )
       }
 
-      if let sleepLabel = controller.sleepTimerLabel, !sleepLabel.isEmpty {
-        specPill(
-          "定时：\(sleepLabel)",
-          accentTint: Color.purple.opacity(0.26),
-          accentBorder: Color.purple.opacity(0.46),
-          textColor: Color.white.opacity(0.94)
-        )
-      }
+      MarcoPlayerSleepTimerPillView(timeline: controller.timelineState)
     }
   }
 
@@ -3281,8 +3326,11 @@ struct MarcoNativePlayerView: View {
     Menu {
       if !isCurrentLive {
         MarcoPlayerSkipTimeMenuView(
-          timeline: controller.timelineState,
           onSetIntro: {
+            guard controller.duration > 0 else {
+              controller.flashStatusHint("等待视频时长加载完成后再设置")
+              return
+            }
             let intro = max(0, Int(controller.position.rounded()))
             Task {
               await store.setVideoSkip(
@@ -3295,7 +3343,13 @@ struct MarcoNativePlayerView: View {
             controller.flashStatusHint("已设片头跳过：\(MarcoFormatters.duration(Double(intro)))")
           },
           onSetOutro: {
-            let outro = max(0, Int((controller.duration - controller.position).rounded()))
+            let dur = controller.duration
+            let pos = controller.position
+            guard dur > 0, pos < dur else {
+              controller.flashStatusHint("当前位置无法设置片尾跳过")
+              return
+            }
+            let outro = max(0, Int((dur - pos).rounded()))
             Task {
               await store.setVideoSkip(
                 siteKey: request.siteKey,

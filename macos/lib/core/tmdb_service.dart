@@ -3347,11 +3347,36 @@ class TmdbArtworkService {
     }
 
     int targetSeason = initialSeason;
-    if (seasonNumber == null && seasons.isNotEmpty) {
-      final firstRegular = seasons.where((s) => s.seasonNumber > 0).firstOrNull;
-      final preferred = firstRegular?.seasonNumber ?? seasons.first.seasonNumber;
-      if (preferred != initialSeason) {
-        targetSeason = preferred;
+    if (seasons.isNotEmpty) {
+      int? fallbackSeason;
+      if (seasonNumber == null) {
+        final firstRegular =
+            seasons.where((s) => s.seasonNumber > 0).firstOrNull;
+        final preferred =
+            firstRegular?.seasonNumber ?? seasons.first.seasonNumber;
+        if (preferred != initialSeason) {
+          fallbackSeason = preferred;
+        }
+      } else if (!seasonRes.ok) {
+        // Requested season does not exist on TMDB (e.g. files tagged S03 while
+        // TMDB stores all episodes in Season 1). Fall back to the nearest
+        // existing regular season so episode metadata still scrapes cleanly.
+        final regularSeasons = seasons
+            .where((s) => s.seasonNumber > 0)
+            .toList()
+          ..sort((a, b) => a.seasonNumber.compareTo(b.seasonNumber));
+        if (regularSeasons.isNotEmpty) {
+          final nearest = regularSeasons
+                  .where((s) => s.seasonNumber <= initialSeason)
+                  .lastOrNull ??
+              regularSeasons.first;
+          if (nearest.seasonNumber != initialSeason) {
+            fallbackSeason = nearest.seasonNumber;
+          }
+        }
+      }
+      if (fallbackSeason != null) {
+        targetSeason = fallbackSeason;
         final fallbackSeasonUri = _buildApiUri(
           cfg,
           '/tv/$tmdbId/season/$targetSeason',
