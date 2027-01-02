@@ -220,7 +220,6 @@ public enum MarcoModalPresenter {
         let target: UIViewController
         if options.wrapInNavigationController && !(viewController is UINavigationController) {
             let nav = UINavigationController(rootViewController: viewController)
-            MarcoInteractivePopCoordinator.install(on: nav)
             target = nav
         } else {
             target = viewController
@@ -275,7 +274,9 @@ public enum MarcoModalPresenter {
                     sheet.selectedDetentIdentifier = .medium
                 }
                 sheet.prefersGrabberVisible = options.prefersGrabberVisible
-                sheet.preferredCornerRadius = options.preferredCornerRadius
+                if #unavailable(iOS 26.0) {
+                    sheet.preferredCornerRadius = options.preferredCornerRadius
+                }
                 sheet.prefersScrollingExpandsWhenScrolledToEdge = false
             }
             if let delegate = options.presentationDelegate {
@@ -311,7 +312,9 @@ public enum MarcoModalPresenter {
                     sheet.selectedDetentIdentifier = sheetIdentifier(for: initialDetent)
                 }
                 sheet.prefersGrabberVisible = options.prefersGrabberVisible
-                sheet.preferredCornerRadius = options.preferredCornerRadius
+                if #unavailable(iOS 26.0) {
+                    sheet.preferredCornerRadius = options.preferredCornerRadius
+                }
                 sheet.prefersScrollingExpandsWhenScrolledToEdge = options.prefersScrollingExpandsWhenScrolledToEdge
                 if let undimmed = options.largestUndimmedDetent {
                     sheet.largestUndimmedDetentIdentifier = sheetIdentifier(for: undimmed)

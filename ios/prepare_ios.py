@@ -5,9 +5,11 @@
 from __future__ import annotations
 
 import argparse
+import base64
 import hashlib
 import io
 import json
+import math
 import os
 from pathlib import Path
 import plistlib
@@ -104,12 +106,14 @@ BRAND_HORIZONTAL_LIGHT_CANDIDATES = (
 )
 
 IOS_AVATAR_PRESETS_DIR = IOS_DIR / "Sources" / "MarcoMovieIOS" / "Resources" / "avatars"
+BUDDY_ITEMS = range(2, 25)
 AVATAR_PRESET_NAMES: tuple[str, ...] = tuple(f"avatar_punk_{i}" for i in range(1, 9))
 
 RUNNER_DIR = IOS_DIR / "RunnerProject"
 XCODEPROJ_DIR = RUNNER_DIR / "MarcoMovieIOS.xcodeproj"
 XCSCHEMES_DIR = XCODEPROJ_DIR / "xcshareddata" / "xcschemes"
 ASSETS_DIR = RUNNER_DIR / "Assets.xcassets"
+BUDDY_FONT = "MarcoBuddy-Regular.otf"
 
 MPV_XCFRAMEWORKS_VERSION = "v0.6.0"
 MPV_XCFRAMEWORKS_ASSET = f"libmpv-xcframeworks_{MPV_XCFRAMEWORKS_VERSION}_ios-universal-video-default.tar.gz"
@@ -205,8 +209,8 @@ def parse_version_tuple(version_str: str) -> tuple[int, int, int]:
 
 
 def read_ios_edition_version(path: Path = EDITION_VERSIONS_PATH) -> tuple[str, str]:
-    version = "0.9.3"
-    build = "131"
+    version = "0.9.6"
+    build = "133"
     if path.is_file():
         data = json.loads(path.read_text(encoding="utf-8")).get("ios", {})
         version = str(data.get("versionName") or version)
@@ -1879,6 +1883,18 @@ def _patch_ios_catpaw_host(host_path: Path) -> None:
         "            }"
     )
     text = _patch_replace_once(text, dash_record_anchor, dash_record_replacement, "host.cjs dash+xml recordPlayedUrls")
+
+    # 13. Raise staged CatPaw/DRPY bundle size limit from 16 MB -> 64 MB so modern CatPawOpen
+    #     dist/index.js bundles (24 MB+) boot without failing with HTTP 503 bundle_size (Issue #402).
+    bundle_size_anchor = "if (!stat.isFile() || stat.size > 16 * 1024 * 1024) throw Error('bundle_size');"
+    bundle_size_replacement = "if (!stat.isFile() || stat.size > 64 * 1024 * 1024) throw Error('bundle_size');"
+    text = _patch_replace_once(text, bundle_size_anchor, bundle_size_replacement, "host.cjs bundle size cap 64MB")
+
+    # 14. Raise CatPaw worker V8 old-generation heap ceiling from 256 MB -> 384 MB so 24-64 MB
+    #     UTF-8 Chinese bundles have safe Ignition/TwoByteString headroom under --jitless (Issue #402).
+    v8_heap_anchor = "resourceLimits: { maxOldGenerationSizeMb: kind === 'drpy' ? 128 : 256 },"
+    v8_heap_replacement = "resourceLimits: { maxOldGenerationSizeMb: kind === 'drpy' ? 128 : 384 },"
+    text = _patch_replace_once(text, v8_heap_anchor, v8_heap_replacement, "host.cjs catpaw worker heap 384MB")
 
     host_path.write_text(_IOS_CATPAW_PATCH_MARKER + "\n" + text, encoding="utf-8")
 
@@ -6359,6 +6375,158 @@ def resolve_brand_horizontal_light_png(
     )
 
 
+def _plant_paw(x: float, y: float, influence: bytes, palette: bytes) -> tuple[bytes, bytes]:
+    # The sculpt's lateral mask protects the tail and satchel above the ankle,
+    # but it also left some wide toe tips attached to the pelvis. Fade to the
+    # planted ankle over the lower shin. At sole level there is no pelvis motion.
+    if y >= -111:
+        return influence, palette
+    foot = 16 if x < 0 else 17
+    if y <= -136:
+        return bytes((255, 0, 0, 0)), bytes((foot, 0, 0, 0))
+    t = (-111 - y) / 25
+    contact = t*t*(3 - 2*t)
+    keep = [(joint, round(amount * (1 - contact))) for joint, amount in zip(palette, influence)
+            if joint != foot and amount]
+    keep = sorted(keep, key=lambda pair: -pair[1])[:3]
+    used = sum(w for _, w in keep)
+    if used >= 255:
+        return influence, palette
+    keep += [(0, 0)] * (3 - len(keep))
+    return bytes([255-used] + [w for _, w in keep]), bytes([foot] + [j for j, _ in keep])
+
+
+def _bind_ghost_mouth(geometry: bytes, influence: bytes, palette: bytes,
+                      green_linear: float) -> tuple[bytes, bytes, bytes]:
+    """The ghost has no eyebrows. Reuse its vacant channels for a flexible tongue."""
+    if any(w and bone in (22, 23) for w, bone in zip(influence, palette)):
+        raise ValueError("Ghost brow channels must be vacant before binding the tongue")
+    x, y, z = struct.unpack_from("<3f", geometry)
+    if palette[0] == 28:
+        if influence[0] != 255:
+            raise ValueError("Expected a rigid tongue in the source mesh")
+        # Quadratic skin weights along the existing closed surface. Keep the
+        # buried root on 28 and let the middle and tip trail it independently.
+        u = max(0.0, min(1.0, (21.0 - y) / 17.0))
+        root = round(255 * (1 - u)**2)
+        tip = round(255 * u**2)
+        return geometry, bytes((root, 255 - root - tip, tip, 0)), bytes((28, 22, 23, 0))
+    if palette[0] in (1, 2) and z > 35 and -16 < y < 19 and abs(x - 3) < 23:
+        # U is unused on the untextured satin. Store the linear gain needed to
+        # lift the baked contact shadow only when the tongue leaves the chin.
+        fade = min(1.0, (19 - y) / 6, (y + 16) / 7, (23 - abs(x - 3)) / 8)
+        gain = max(0.0, 0.91 / max(green_linear, 0.14) - 1.0) * fade
+        geometry = geometry[:24] + struct.pack("<ff", gain, 0)
+    return geometry, influence, palette
+
+
+def _scenekit_mesh(raw: bytes, *, character: int = 0) -> bytes:
+    """Expand packed sRGB into SceneKit's linear float4 colors at build time."""
+    accessory = raw.startswith(b"MCA1")
+    articulated = accessory or raw.startswith(b"MCM7")
+    animated = articulated or raw.startswith(b"MCM5")
+    rigged = animated or raw.startswith(b"MCM4")
+    if not (rigged or raw.startswith(b"MCM1")) or len(raw) == 4:
+        raise ValueError("Invalid companion asset")
+    colors = [v / 12.92 if v <= 0.04045 else ((v + 0.055) / 1.055) ** 2.4
+              for v in (i / 255 for i in range(256))]
+    header = struct.Struct("<BBHI")
+    rgba = struct.Struct("<4f")
+    weights = struct.Struct("<4f4H")
+    mesh = bytearray(b"MCM3")
+    data = memoryview(raw)
+    offset = 4
+    lid_stage = 11
+    if accessory:
+        # Accessories bind directly to the bare ghost's 30 bones. Only the
+        # body carries a motion library, so mixed items stay frame-accurate.
+        mesh = bytearray(b"MCA2")
+    elif animated:
+        # MCM7 has nine clips (including the full wake and walk), framing
+        # and 18 bind pivots. Each sample adds 12 facial/ear transforms.
+        header_bytes = (3 + 18) * 16 if articulated else 32
+        if len(raw) < header_bytes + 8:
+            raise ValueError("Incomplete companion motion library")
+        length = struct.unpack_from("<I", raw, offset)[0]
+        joints, *samples = struct.unpack_from("<10f" if articulated else "<8f", raw, 8)
+        if joints != (30 if articulated else 18) or any(not n.is_integer() or not 2 <= n <= 240 for n in samples):
+            raise ValueError("Invalid companion motion headers")
+        if length != header_bytes + sum(samples) * (1 + 3*joints) * 16 or length+8 >= len(raw):
+            raise ValueError("Invalid companion motion length")
+        offset = 8 + length
+        if articulated:
+            if not all(math.isfinite(v) for (v,) in struct.iter_unpack("<f", data[8:offset])):
+                raise ValueError("Invalid companion motion values")
+            center, floor = struct.unpack_from("<ff", raw, 48)
+            if not -75 <= center <= 75 or not -200 <= floor < -50:
+                raise ValueError("Invalid companion framing")
+        mesh = bytearray(b"MCM8" if articulated else b"MCM6") + data[4:offset]
+    while offset < len(data):
+        if offset + header.size > len(data):
+            raise ValueError("Incomplete companion batch header")
+        joint, kind, count, indices = header.unpack_from(data, offset)
+        start = offset + header.size
+        lid = animated and not articulated and joint in (11, 12, 13)
+        painted = rigged and not lid
+        end = start + count * (44 if painted else 36)
+        after = end + indices * 2
+        if (joint > 10 and not lid) or kind >= 6 or not count or not indices or indices % 3 or after > len(data):
+            raise ValueError("Invalid companion batch")
+        if lid:
+            if joint != lid_stage or kind != 1 or (joint > 11 and (count, indices) != lid_mesh):
+                raise ValueError("Mismatched eyelid shape keys")
+            lid_mesh = (count, indices)
+            lid_stage += 1
+        if articulated and kind == 3 and (count % 3 or indices != count):
+            raise ValueError("Invalid companion strand layout")
+        if painted and (joint != 10 or kind not in ((0, 2, 3, 4, 5) if articulated else (0, 1, 3))):
+            raise ValueError("Invalid rigged companion batch")
+        if any(index >= count for (index,) in struct.iter_unpack("<H", data[end:after])):
+            raise ValueError("Invalid companion vertex index")
+        mesh.extend(data[offset:start])
+        # SceneKit's skin importer requires separate, tightly packed buffers.
+        # Other attributes can share an interleaved vertex stream.
+        weight_buffer = bytearray()
+        index_buffer = bytearray()
+        fmt = "<32s4B8s" if painted else "<32s4B"
+        planted = animated and not articulated and character in (1, 2, 3, 4, 5, 7)
+        for vertex, (geometry, r, g, b, a, *packed) in enumerate(struct.iter_unpack(fmt, data[start:end])):
+            if painted:
+                influence, palette = packed[0][:4], packed[0][4:]
+                if sum(influence) != 255 or max(palette) > (29 if articulated else 17 if animated else 6):
+                    raise ValueError("Invalid companion bone palette")
+                if character == 1 and articulated and not accessory:
+                    geometry, influence, palette = _bind_ghost_mouth(geometry, influence, palette, colors[g])
+            mesh.extend(geometry)
+            mesh.extend(rgba.pack(colors[r], colors[g], colors[b], a / 255))
+            if painted:
+                if planted:
+                    # All three corners of a fur triangle retain the root's weights.
+                    if kind != 3 or vertex % 3 == 0:
+                        root_xy = struct.unpack_from("<ff", geometry)
+                    influence, palette = _plant_paw(*root_xy, influence, palette)
+                if animated:
+                    weight_buffer.extend(struct.pack("<4f", *(v / 255 for v in influence)))
+                    index_buffer.extend(struct.pack("<4H", *palette))
+                else:
+                    mesh.extend(weights.pack(*(v / 255 for v in influence), *palette))
+            elif joint == 10:
+                # The continuous coat uses its UV slot for compressed controls.
+                # Expand it to a normalized four-bone palette off device.
+                head, arm = struct.unpack_from("<ff", geometry, 24)
+                if not (0 <= head <= 1 and -1 <= arm <= 1 and head + abs(arm) <= 1.00001):
+                    raise ValueError("Invalid companion skin weights")
+                body = max(0.0, 1 - head - abs(arm))
+                mesh.extend(weights.pack(body, head, max(0, -arm), max(0, arm), 0, 1, 2, 3))
+        mesh.extend(weight_buffer)
+        mesh.extend(index_buffer)
+        mesh.extend(data[end:after])
+        offset = after
+    if animated and not articulated and lid_stage != 14:
+        raise ValueError("Incomplete companion eyelids")
+    return bytes(mesh)
+
+
 def generate_ios_xcassets(assets_dir: Path = ASSETS_DIR) -> None:
     app_icon_src = resolve_app_icon_png()
     logo_mark_src = resolve_logo_mark_png()
@@ -6490,8 +6658,8 @@ def generate_ios_xcassets(assets_dir: Path = ASSETS_DIR) -> None:
         {"images": launch_images, "info": {"author": "xcode", "version": 1}},
     )
 
-    # 7. Built-in Punk Little Monster Avatar Presets (avatar_punk_1..8.imageset)
-    for preset_name in AVATAR_PRESET_NAMES:
+    # 7. MarcoBuddy portraits, with persistent avatar IDs (avatar_punk_1..8.imageset)
+    for preset_name in (*AVATAR_PRESET_NAMES, *(f"buddy_item_{i}" for i in BUDDY_ITEMS)):
         src_png = IOS_AVATAR_PRESETS_DIR / f"{preset_name}.png"
         if not src_png.is_file():
             raise FileNotFoundError(f"Missing iOS preset avatar asset: {src_png}")
@@ -6507,6 +6675,33 @@ def generate_ios_xcassets(assets_dir: Path = ASSETS_DIR) -> None:
             avatar_set_dir / "Contents.json",
             {"images": avatar_images, "info": {"author": "xcode", "version": 1}},
         )
+
+    for index in range(3):
+        name = f"marco_coat_{index}"
+        folder = assets_dir / f"{name}.imageset"
+        folder.mkdir(parents=True, exist_ok=True)
+        plate = IOS_AVATAR_PRESETS_DIR.parent / "companions" / f"coat_{index}.png"
+        (folder / plate.name).write_bytes(plate.read_bytes())
+        _write_json(folder / "Contents.json", {
+            "images": [{"filename": plate.name, "idiom": "universal", "scale": "1x"}],
+            "info": {"author": "xcode", "version": 1},
+        })
+
+    # Prebuilt 3D companions are data assets on both toolchains. No model
+    # authoring dependencies are installed on build hosts or on the device.
+    for index in (0, 1, *BUDDY_ITEMS):
+        name = f"marco_companion_{index}"
+        mesh = IOS_AVATAR_PRESETS_DIR.parent / "companions" / f"{name}.mesh"
+        folder = assets_dir / f"{name}.dataset"
+        folder.mkdir(parents=True, exist_ok=True)
+        # The source tree only accepts text resources and PNGs.
+        encoded = mesh.with_suffix(".mesh.b64").read_bytes()
+        raw = zlib.decompress(base64.b64decode(encoded))
+        (folder / mesh.name).write_bytes(_scenekit_mesh(raw, character=index))
+        _write_json(folder / "Contents.json", {
+            "data": [{"filename": mesh.name, "idiom": "universal"}],
+            "info": {"author": "xcode", "version": 1},
+        })
 
 
 def generate_launch_storyboard(runner_dir: Path = RUNNER_DIR) -> Path:
@@ -6573,6 +6768,15 @@ def _pbx_id(tag: str) -> str:
     return hashlib.sha1(f"marco-ios::{tag}".encode("utf-8")).hexdigest()[:24].upper()
 
 
+def _buddy_fitting_test() -> bool:
+    # The device tests use Release too. Never enable fitting on tags, main or local builds.
+    return (
+        os.environ.get("GITHUB_ACTIONS") == "true"
+        and os.environ.get("GITHUB_EVENT_NAME") == "push"
+        and os.environ.get("GITHUB_REF") == "refs/heads/feat/ios-native-buddy-fitting-test"
+    )
+
+
 def generate_info_plist(min_ios: str = DEFAULT_MIN_IOS, runner_dir: Path = RUNNER_DIR) -> Path:
     runner_dir.mkdir(parents=True, exist_ok=True)
     info = {
@@ -6595,6 +6799,7 @@ def generate_info_plist(min_ios: str = DEFAULT_MIN_IOS, runner_dir: Path = RUNNE
         "UIApplicationSupportsIndirectInputEvents": True,
         "UIRequiresFullScreen": False,
         "UILaunchStoryboardName": "LaunchScreen",
+        "UIAppFonts": [BUDDY_FONT],
         "UIBackgroundModes": ["audio"],
         "UIFileSharingEnabled": True,
         "LSSupportsOpeningDocumentsInPlace": True,
@@ -6646,6 +6851,9 @@ def generate_info_plist(min_ios: str = DEFAULT_MIN_IOS, runner_dir: Path = RUNNE
             },
         },
     }
+    if _buddy_fitting_test():
+        info["MarcoBuddyFittingTest"] = True
+        info["MarcoOTATest"] = True
     plist_path = runner_dir / "Info.plist"
     plist_path.write_bytes(plistlib.dumps(info, fmt=plistlib.FMT_XML, sort_keys=False))
     return plist_path
@@ -6765,6 +6973,10 @@ def generate_xcodeproj(
             "sourceTree": "<group>",
         },
     )
+    buddy_font_fref = put(
+        _pbx_id(f"fref:{BUDDY_FONT}"),
+        {"isa": "PBXFileReference", "lastKnownFileType": "file", "path": BUDDY_FONT, "sourceTree": "<group>"},
+    )
     launch_fref = put(
         _pbx_id("fref:LaunchScreen.storyboard"),
         {
@@ -6838,6 +7050,7 @@ def generate_xcodeproj(
     )
 
     assets_bfile = put(_pbx_id("bfile:Assets.xcassets"), {"isa": "PBXBuildFile", "fileRef": assets_fref})
+    buddy_font_bfile = put(_pbx_id(f"bfile:{BUDDY_FONT}"), {"isa": "PBXBuildFile", "fileRef": buddy_font_fref})
     launch_bfile = put(_pbx_id("bfile:LaunchScreen.storyboard"), {"isa": "PBXBuildFile", "fileRef": launch_fref})
     jshost_bfile = put(_pbx_id("bfile:js-host"), {"isa": "PBXBuildFile", "fileRef": jshost_fref})
     catpaw_bfile = put(_pbx_id("bfile:catpaw"), {"isa": "PBXBuildFile", "fileRef": catpaw_fref})
@@ -6845,7 +7058,7 @@ def generate_xcodeproj(
     ui_spec_bfile = put(_pbx_id("bfile:ui-spec"), {"isa": "PBXBuildFile", "fileRef": ui_spec_fref})
     media_badges_bfile = put(_pbx_id("bfile:media_badges"), {"isa": "PBXBuildFile", "fileRef": media_badges_fref})
 
-    app_resource_bfiles = [assets_bfile, launch_bfile, jshost_bfile, catpaw_bfile]
+    app_resource_bfiles = [assets_bfile, buddy_font_bfile, launch_bfile, jshost_bfile, catpaw_bfile]
     if shaders_root.is_dir():
         app_resource_bfiles.append(shaders_bfile)
     if ui_spec_root.is_dir():
@@ -6987,7 +7200,7 @@ def generate_xcodeproj(
         _pbx_id("grp:MarcoMovieIOS"),
         {
             "isa": "PBXGroup",
-            "children": app_frefs + [assets_fref, launch_fref, jshost_fref, catpaw_fref, shaders_fref, ui_spec_fref, media_badges_fref, info_fref],
+            "children": app_frefs + [assets_fref, buddy_font_fref, launch_fref, jshost_fref, catpaw_fref, shaders_fref, ui_spec_fref, media_badges_fref, info_fref],
             "name": "MarcoMovieIOS",
             "sourceTree": "<group>",
         },
@@ -7160,6 +7373,11 @@ def generate_xcodeproj(
     macro_gcc_defs = [f"{m}=1" for m in enabled_macros]
     swift_conds_debug = ["$(inherited)", "DEBUG"] + list(enabled_macros)
     swift_conds_release = ["$(inherited)"] + list(enabled_macros)
+    if _buddy_fitting_test():
+        swift_conds_debug.append("MARCO_BUDDY_FITTING_TEST")
+        swift_conds_debug.append("MARCO_OTA_TEST")
+        swift_conds_release.append("MARCO_BUDDY_FITTING_TEST")
+        swift_conds_release.append("MARCO_OTA_TEST")
 
     include_search_paths = [
         "$(SRCROOT)/../Sources/CQuickJS/include",
@@ -7603,6 +7821,12 @@ def prepare_all(
     copied_shaders = sync_shader_assets()
     copied_ui_spec = sync_ui_spec_assets()
     generate_ios_xcassets()
+    # The two device toolchains and simulator all ship the same OpenType outlines.
+    encoded_font = (IOS_DIR / "Brand" / f"{BUDDY_FONT}.b64").read_bytes()
+    font = base64.b64decode(b"".join(encoded_font.split()), validate=True)
+    if not font.startswith(b"OTTO") or b"MarcoBuddy-Regular" not in font:
+        raise ValueError("Invalid MarcoBuddy wordmark font")
+    (RUNNER_DIR / BUDDY_FONT).write_bytes(font)
     launch_storyboard = generate_launch_storyboard()
     info_plist = generate_info_plist(min_ios=effective_min_ios)
 
@@ -7698,6 +7922,11 @@ def main(argv: list[str] | None = None) -> None:
             + ", ".join(result["embedded_frameworks"])
         )
         return
+
+    if args.light_simulator and os.environ.get("GITHUB_ACTIONS") == "true":
+        # Report Swift compiler and XCTest failures on the check itself, including
+        # when the verbose build log exceeds GitHub's display limit.
+        print(f"::add-matcher::{Path(__file__).resolve().with_name('swift-diagnostics.json')}")
 
     summary = prepare_all(
         min_ios=args.min_ios,

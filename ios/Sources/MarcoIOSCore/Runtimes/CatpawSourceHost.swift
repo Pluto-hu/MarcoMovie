@@ -85,7 +85,8 @@ private final class CatpawTransitionRegistrationBox: @unchecked Sendable {
 /// Entry URL classification, multi-format MD5 parsing/verification, companion URL derivation,
 /// and Basic Auth extraction for CatPaw / CatVodSpiderios and standalone script subscriptions.
 public enum ChecksumSource {
-    public static let maxBundleBytes: Int = 16 * 1024 * 1024
+    public static let maxBundleBytes: Int = 64 * 1024 * 1024
+    public static var maxBundleLimitMB: Int { maxBundleBytes / (1024 * 1024) }
     public static let maxStandaloneScriptBytes: Int = 6 * 1024 * 1024
     public static let companionConfigProbeTimeoutSeconds: TimeInterval = 6.0
     public static let md5MismatchErrorMessage = "脚本 MD5 校验不一致，请稍后重试"
@@ -1763,7 +1764,7 @@ public actor CatpawSourceHost {
             }
             guard let bytes = try? Data(contentsOf: legacyIndex),
                   !bytes.isEmpty,
-                  bytes.count <= 16 * 1024 * 1024,
+                  bytes.count <= ChecksumSource.maxBundleBytes,
                   Self.sha256Hex(bytes) == hash
             else {
                 return false
@@ -1779,7 +1780,7 @@ public actor CatpawSourceHost {
                !fm.fileExists(atPath: targetDrpy.path),
                let drpyBytes = try? Data(contentsOf: legacyDrpy),
                !drpyBytes.isEmpty,
-               drpyBytes.count <= 16 * 1024 * 1024,
+               drpyBytes.count <= ChecksumSource.maxBundleBytes,
                (try? JSONSerialization.jsonObject(with: drpyBytes)) != nil
             {
                 try? drpyBytes.write(to: targetDrpy, options: [.atomic])
@@ -1799,7 +1800,7 @@ public actor CatpawSourceHost {
             }
             guard let drpyBytes = try? Data(contentsOf: legacyDrpy),
                   !drpyBytes.isEmpty,
-                  drpyBytes.count <= 16 * 1024 * 1024,
+                  drpyBytes.count <= ChecksumSource.maxBundleBytes,
                   (try? JSONSerialization.jsonObject(with: drpyBytes)) != nil
             else {
                 return false
@@ -2168,7 +2169,7 @@ public actor CatpawSourceHost {
         guard let authInfo = ChecksumSource.extractBasicAuth(from: urlString) else {
             throw MarcoError.invalidFormat("无效的 CatPaw 服务包地址：\(urlString)")
         }
-        var req = URLRequest(url: authInfo.cleanUrl, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 20)
+        var req = URLRequest(url: authInfo.cleanUrl, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 60)
         req.httpMethod = "GET"
         req.setValue("Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15", forHTTPHeaderField: "User-Agent")
         if let authHeader = authInfo.authorizationHeader {
@@ -2209,7 +2210,7 @@ public actor CatpawSourceHost {
                 if let expectedMd5 = md5Digest {
                     let scriptData = try await fetchBundleSourceData(urlString: siblingScriptUrl, fetcher: fetcher)
                     guard scriptData.count <= ChecksumSource.maxBundleBytes else {
-                        throw MarcoError.invalidFormat("CatPaw 服务包超过 16 MB 限制")
+                        throw MarcoError.invalidFormat("CatPaw 服务包超过 \(ChecksumSource.maxBundleLimitMB) MB 限制")
                     }
                     try ChecksumSource.verifyMd5(data: scriptData, expectedHex: expectedMd5)
                     let text = ConfigDecoder.decodeText(ConfigDecoder.gunzipIfNeeded(scriptData))
@@ -2219,7 +2220,7 @@ public actor CatpawSourceHost {
                 do {
                     let scriptData = try await fetchBundleSourceData(urlString: candidateUrl, fetcher: fetcher)
                     guard scriptData.count <= ChecksumSource.maxBundleBytes else {
-                        throw MarcoError.invalidFormat("CatPaw 服务包超过 16 MB 限制")
+                        throw MarcoError.invalidFormat("CatPaw 服务包超过 \(ChecksumSource.maxBundleLimitMB) MB 限制")
                     }
                     let text = ConfigDecoder.decodeText(ConfigDecoder.gunzipIfNeeded(scriptData))
                     return (text, candidateUrl)
@@ -2272,7 +2273,7 @@ public actor CatpawSourceHost {
                     }
                     let scriptData = try await fetchBundleSourceData(urlString: companionScriptUrl, fetcher: fetcher)
                     guard scriptData.count <= ChecksumSource.maxBundleBytes else {
-                        throw MarcoError.invalidFormat("CatPaw 服务包超过 16 MB 限制")
+                        throw MarcoError.invalidFormat("CatPaw 服务包超过 \(ChecksumSource.maxBundleLimitMB) MB 限制")
                     }
                     try ChecksumSource.verifyMd5(data: scriptData, expectedHex: expectedMd5)
                     scriptText = ConfigDecoder.decodeText(ConfigDecoder.gunzipIfNeeded(scriptData))
@@ -2289,7 +2290,7 @@ public actor CatpawSourceHost {
                 case .scriptBundleOrFile, .standard:
                     let scriptData = try await fetchBundleSourceData(urlString: candidate.url, fetcher: fetcher)
                     guard scriptData.count <= ChecksumSource.maxBundleBytes else {
-                        throw MarcoError.invalidFormat("CatPaw 服务包超过 16 MB 限制")
+                        throw MarcoError.invalidFormat("CatPaw 服务包超过 \(ChecksumSource.maxBundleLimitMB) MB 限制")
                     }
                     let decoded = ConfigDecoder.decodeText(ConfigDecoder.gunzipIfNeeded(scriptData))
                     if ChecksumSource.looksLikeCompanionConfigScript(decoded) {
@@ -2383,8 +2384,8 @@ public actor CatpawSourceHost {
     /// Stages a CatPaw JS bundle at `<rootDirectory>/<sha256>/index.cjs` and returns its 64-hex `bundleHash`.
     public func stageCatpawBundle(code: String) throws -> String {
         let data = Data(code.utf8)
-        guard !data.isEmpty, data.count <= 16 * 1024 * 1024 else {
-            throw MarcoError.invalidFormat("CatPaw 服务包为空或超过 16 MB 限制")
+        guard !data.isEmpty, data.count <= ChecksumSource.maxBundleBytes else {
+            throw MarcoError.invalidFormat("CatPaw 服务包为空或超过 \(ChecksumSource.maxBundleLimitMB) MB 限制")
         }
         let hash = Self.sha256Hex(data)
         let fm = FileManager.default
@@ -2408,8 +2409,8 @@ public actor CatpawSourceHost {
 
     /// Stages a DRPY JSON manifest at `<rootDirectory>/<sha256>/drpy.json` and returns its 64-hex `bundleHash`.
     public func stageDrpyManifest(manifestData: Data) throws -> String {
-        guard !manifestData.isEmpty, manifestData.count <= 16 * 1024 * 1024 else {
-            throw MarcoError.invalidFormat("DRPY 清单为空或超过 16 MB 限制")
+        guard !manifestData.isEmpty, manifestData.count <= ChecksumSource.maxBundleBytes else {
+            throw MarcoError.invalidFormat("DRPY 清单为空或超过 \(ChecksumSource.maxBundleLimitMB) MB 限制")
         }
         let hash = Self.sha256Hex(manifestData)
         let fm = FileManager.default
@@ -2942,6 +2943,8 @@ public actor CatpawSourceHost {
             return "\(base)（服务包初始化失败，请检查配置或网络连通性）"
         case "bundle_exited":
             return "\(base)（服务运行进程意外退出）"
+        case "bundle_size":
+            return "\(base)（服务包体积超过 \(ChecksumSource.maxBundleLimitMB) MB 上限）"
         case "runtime_limit", "runtime_queue_timeout":
             return "\(base)（运行时并发已满，请稍后重试）"
         default:

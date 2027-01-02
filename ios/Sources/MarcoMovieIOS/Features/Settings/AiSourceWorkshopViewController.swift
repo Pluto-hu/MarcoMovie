@@ -334,7 +334,7 @@ public final class AiSourceWorkshopViewController: MarcoBaseSettingsTableControl
         var lastReadError: Error?
         for url in urls {
             do {
-                let data = try Self.readSecurityScopedData(from: url, maxBytes: 32 * 1024 * 1024)
+                let data = try Self.readSecurityScopedData(from: url, maxBytes: Int64(ChecksumSource.maxBundleBytes))
                 guard !data.isEmpty else { continue }
                 let name = url.lastPathComponent.trimmingCharacters(in: .whitespacesAndNewlines)
                 loadedFiles.append(

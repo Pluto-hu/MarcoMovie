@@ -1712,7 +1712,7 @@ private final class QuickSubscriptionImportViewController: UITableViewController
                 Result {
                     try AddResourceLibraryViewController.readSecurityScopedData(
                         from: url,
-                        maxBytes: 32 * 1024 * 1024
+                        maxBytes: ChecksumSource.maxBundleBytes
                     )
                 }
             }.value
@@ -1764,8 +1764,8 @@ private final class QuickSubscriptionImportViewController: UITableViewController
                 if currentName.isEmpty && !stem.isEmpty {
                     self.nameField.text = stem
                 }
-                // Cap UITextView preview to 16 KB so multi-megabyte JSON files never block TextKit layout on MainActor.
-                if text.count <= 16_384 {
+                // Cap UITextView preview to 16 KB so multi-megabyte JSON/JS files never block TextKit layout on MainActor.
+                if text.utf8.count <= 16_384 {
                     self.urlOrRawTextView.text = text
                 } else {
                     self.urlOrRawTextView.text = String(text.prefix(4_096)) + "\n…"
@@ -2564,7 +2564,7 @@ public final class AddResourceLibraryViewController: UIViewController,
                     do {
                         let data = try AddResourceLibraryViewController.readSecurityScopedData(
                             from: url,
-                            maxBytes: 32 * 1024 * 1024
+                            maxBytes: ChecksumSource.maxBundleBytes
                         )
                         let fileName = url.deletingPathExtension().lastPathComponent.trimmingCharacters(in: .whitespacesAndNewlines)
                         docs.append(RawLoadedDocument(url: url, fileName: fileName, ext: ext, data: data))
@@ -2606,7 +2606,10 @@ public final class AddResourceLibraryViewController: UIViewController,
                         continue
                     }
 
-                    if ["py", "js", "cjs", "mjs"].contains(doc.ext) {
+                    if ["py", "js", "cjs", "mjs"].contains(doc.ext)
+                        && !CatpawSourceHost.isBundle(text)
+                        && !ChecksumSource.looksLikeCompanionConfigScript(text)
+                    {
                         let siteObj = try self.synthesizeLocalScriptSiteObject(
                             scriptText: text,
                             fileStem: doc.fileName,

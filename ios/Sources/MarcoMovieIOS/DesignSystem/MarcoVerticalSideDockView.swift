@@ -336,7 +336,6 @@ public final class MarcoVerticalSideDockView: UIView, UIPointerInteractionDelega
     // MARK: - Setup
 
     private func setupHierarchy() {
-        overrideUserInterfaceStyle = .dark
         backgroundColor = .clear
         isOpaque = false
         clipsToBounds = false

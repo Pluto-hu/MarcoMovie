@@ -32,6 +32,13 @@ final class PanSearchSupport {
         "uuss",
         "s_zps",
         "soai",
+        "soaiquanpan",
+        "soaihaiyin",
+        "soaiqupanshe",
+        "soaipansoo",
+        "sokaka",
+        "quanpan",
+        "qupanshe",
         "psfish",
         "psdju",
         "mipan",
@@ -39,6 +46,11 @@ final class PanSearchSupport {
         "qupanso",
         "funletu",
         "quarkpanso",
+        "qkpanso",
+        "alipansou",
+        "yunpansou",
+        "sobaipan",
+        "pan666",
         "hunhepan",
         "eighteight",
         "miaosou",
@@ -51,12 +63,23 @@ final class PanSearchSupport {
         "yingso",
         "yiso",
         "upyun",
+        "upyunso",
         "xiaozhitiao",
         "zhitiao",
         "csp_paper",
         "gitcafe",
         "tgyunpan",
         "tgsou",
+        "tgsearch",
+        "dovx",
+        "panta",
+        "panhu",
+        "panso",
+        "sopan",
+        "aisou",
+        "wandoupan",
+        "baidupansou",
+        "xunleisou",
         "dapanso",
         "jiansou",
         "csp_jso",
@@ -70,65 +93,15 @@ final class PanSearchSupport {
     };
 
     private static final String[] PAN_SEARCH_NAME_TOKENS = {
-        "盘搜",
-        "盤搜",
-        "搜盘",
-        "聚剧",
-        "四盘",
-        "三盘",
-        "双盘",
-        "剧搜",
-        "劇搜",
-        "聚搜",
-        "聚盘搜",
-        "云搜",
-        "雲搜",
-        "易搜",
-        "抠搜",
-        "优汐搜",
-        "夸搜",
-        "米搜",
-        "秒搜",
-        "影搜",
-        "趣盘搜",
-        "趣盤搜",
-        "爱盘搜",
-        "愛盤搜",
-        "大盘搜",
-        "皮卡搜",
-        "简搜",
-        "觅盘",
-        "盘友圈",
-        "纸条",
-        "小纸条",
-        "网盘搜索",
-        "網盤搜索",
-        "夸克搜索",
-        "阿里搜索",
-        "迅雷搜索",
-        "全盘┃综合",
-        "全盘|综合",
-        "盘搜┃综合",
-        "爱盘┃综合",
-        "九七┃综合",
-        "盘她┃夸父",
-        "盘他┃嘟嘟",
-        "抠抠┃搜搜",
-        "优汐┃搜搜",
-        "tg搜索",
-        "tg频道搜索",
-        "tg群组搜索"
+        "盘搜", "盤搜", "搜盘", "聚剧", "四盘", "三盘", "双盘", "剧搜", "劇搜", "聚搜", "聚盘搜", "云搜", "雲搜", "up云搜", "易搜",
+        "抠搜", "优汐搜", "夸搜", "米搜", "秒搜", "影搜", "趣盘搜", "趣盤搜", "爱盘搜", "愛盤搜", "大盘搜", "皮卡搜", "简搜", "觅盘",
+        "盘友圈", "纸条", "小纸条", "海绵盘", "皮皮虾盘", "网盘搜索", "網盤搜索", "夸克搜索", "阿里搜索", "百度搜索", "迅雷搜索", "全盘┃综合",
+        "全盘|综合", "盘搜┃综合", "爱盘┃综合", "九七┃综合", "盘她┃夸父", "盘他┃嘟嘟", "抠抠┃搜搜", "优汐┃搜搜", "搜索|", "搜索｜", "搜索┃",
+        "搜索-", "搜索·", "搜索:", "搜索：", "tg搜索", "tg频道搜索", "tg群组搜索"
     };
 
     private static final String[] PLACEHOLDER_FAILURE_MARKERS = {
-        "网盘解析失败",
-        "網盤解析失敗",
-        "未解析到可播放媒体文件",
-        "未解析到可播放媒體文件",
-        "无效线路",
-        "無效線路",
-        "解析失败",
-        "分享已失效"
+        "网盘解析失败", "網盤解析失敗", "未解析到可播放媒体文件", "未解析到可播放媒體文件", "无效线路", "無效線路", "解析失败", "分享已失效"
     };
 
     interface SiteAvailabilityChecker {
@@ -199,7 +172,10 @@ final class PanSearchSupport {
         for (String tok : PAN_SEARCH_API_TOKENS) {
             if (api.contains(tok) || key.contains(tok)) return true;
         }
-        if (key.equals("jso") || key.endsWith("_jso") || key.equals("paper") || key.endsWith("_paper")) {
+        if (key.equals("jso")
+                || key.endsWith("_jso")
+                || key.equals("paper")
+                || key.endsWith("_paper")) {
             return true;
         }
         for (String tok : PAN_SEARCH_NAME_TOKENS) {
@@ -341,8 +317,7 @@ final class PanSearchSupport {
                 if (colon > 1) {
                     try {
                         depotIdx =
-                                Math.max(
-                                        0, Integer.parseInt(contextSite.key.substring(1, colon)));
+                                Math.max(0, Integer.parseInt(contextSite.key.substring(1, colon)));
                     } catch (NumberFormatException ignored) {
                     }
                 }
@@ -388,7 +363,8 @@ final class PanSearchSupport {
         if (ep == null) return true;
         String url = ep.url == null ? "" : ep.url.trim().toLowerCase(Locale.ROOT);
         String epName = ep.name == null ? "" : ep.name.trim().toLowerCase(Locale.ROOT);
-        String lineName = line == null || line.name == null ? "" : line.name.trim().toLowerCase(Locale.ROOT);
+        String lineName =
+                line == null || line.name == null ? "" : line.name.trim().toLowerCase(Locale.ROOT);
         if (url.isEmpty()
                 || url.equals("https://127.0.0.1/")
                 || url.equals("http://127.0.0.1/")
@@ -467,10 +443,7 @@ final class PanSearchSupport {
      * and bounded recursion depth, stamping {@link Cms.Line#playbackSite} on expanded lines.
      */
     static PushExpansionResult expandTargetsViaPush(
-            Cms.Site sourceSite,
-            Cms.Site pushSite,
-            List<String> targets,
-            DetailFetcher fetcher) {
+            Cms.Site sourceSite, Cms.Site pushSite, List<String> targets, DetailFetcher fetcher) {
         if (pushSite == null
                 || fetcher == null
                 || targets == null
@@ -601,7 +574,9 @@ final class PanSearchSupport {
                 if (line == null || line.episodes.isEmpty()) continue;
                 boolean nativeOnly = true;
                 for (Cms.Episode episode : line.episodes) {
-                    if (episode == null || episode.url == null || !episode.url.startsWith(MobileShareReader.PREFIX)) {
+                    if (episode == null
+                            || episode.url == null
+                            || !episode.url.startsWith(MobileShareReader.PREFIX)) {
                         nativeOnly = false;
                         break;
                     }

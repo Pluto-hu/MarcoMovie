@@ -22,6 +22,7 @@ public final class SystemKeychainStore: KeychainStoreProtocol, @unchecked Sendab
     public let service: String
     private let fallbackDirectory: URL?
     private let forceEncryptedFallback: Bool
+    private let deviceOnly: Bool
     private let fallbackLock = NSLock()
 
     /// `errSecMissingEntitlement` (-34018) and `errSecNotAvailable` (-25291) as portable `OSStatus` literals.
@@ -31,8 +32,10 @@ public final class SystemKeychainStore: KeychainStoreProtocol, @unchecked Sendab
     public init(
         service: String = "com.pilipala.marcomovie",
         fallbackDirectory: URL? = nil,
-        forceEncryptedFallback: Bool = false
+        forceEncryptedFallback: Bool = false,
+        deviceOnly: Bool = false
     ) {
+        self.deviceOnly = deviceOnly
         self.service = service
         self.fallbackDirectory = fallbackDirectory
         self.forceEncryptedFallback = forceEncryptedFallback
@@ -54,7 +57,7 @@ public final class SystemKeychainStore: KeychainStoreProtocol, @unchecked Sendab
         ]
         let attributesToUpdate: [String: Any] = [
             kSecValueData as String: data,
-            kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlock,
+            kSecAttrAccessible as String: deviceOnly ? kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly : kSecAttrAccessibleAfterFirstUnlock,
         ]
         let updateStatus = SecItemUpdate(baseQuery as CFDictionary, attributesToUpdate as CFDictionary)
         if updateStatus == errSecSuccess {
@@ -188,6 +191,7 @@ public final class SystemKeychainStore: KeychainStoreProtocol, @unchecked Sendab
         let generated = SymmetricKey(size: .bits256)
         let raw = generated.withUnsafeBytes { Data($0) }
         try raw.write(to: keyUrl, options: [.atomic])
+        if deviceOnly { try excludeBackup(keyUrl) }
         try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: keyUrl.path)
         return generated
     }
@@ -216,7 +220,15 @@ public final class SystemKeychainStore: KeychainStoreProtocol, @unchecked Sendab
             throw MarcoError.storageError("Failed to seal local keychain vault")
         }
         try combined.write(to: vaultUrl, options: [.atomic])
+        if deviceOnly { try excludeBackup(vaultUrl) }
         try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: vaultUrl.path)
+    }
+
+    private func excludeBackup(_ location: URL) throws {
+        var file = location
+        var values = URLResourceValues()
+        values.isExcludedFromBackup = true
+        try file.setResourceValues(values)
     }
 
     private func setFallbackData(_ data: Data, forAccount account: String) throws {
@@ -1103,6 +1115,15 @@ public final class IOSStorageManager: @unchecked Sendable {
     private var favoritesCache: [FavoriteItem] = []
     private var privateFavoritesCache: [FavoriteItem] = []
     private var historyCache: [WatchHistoryItem] = []
+    private var viewingJournal = ViewingJournal()
+    private let buddyPasses: DevicePasses
+    private let buddyAccount = "MarcoBuddy.v1"
+    private var companionProgress: MascotProgress?
+    private var privateCompanion = MascotProgress()
+    #if MARCO_BUDDY_FITTING_TEST
+    private var fittingItems: [String]?
+    private var privateFittingItems: [String]?
+    #endif
     private var privateHistoryCache: [WatchHistoryItem] = []
     private var searchHistoryCache: [String] = []
     private var privateSearchHistoryCache: [String] = []
@@ -1175,8 +1196,10 @@ public final class IOSStorageManager: @unchecked Sendable {
         documentsDirectory: URL? = nil,
         purgeOrphanedKeychainIfFreshInstall: Bool = false,
         legacyApplicationSupportDir: URL? = nil,
-        legacyKeychain: KeychainStoreProtocol? = nil
+        legacyKeychain: KeychainStoreProtocol? = nil,
+        buddyPasses: DevicePasses? = nil
     ) {
+        self.buddyPasses = buddyPasses ?? (storageDirectory == nil ? .shared : DevicePasses(keychain: InMemoryKeychainStore()))
         let resolvedStorageDir: URL
         if let customDir = storageDirectory {
             resolvedStorageDir = customDir
@@ -1325,6 +1348,14 @@ public final class IOSStorageManager: @unchecked Sendable {
         favoritesCache = readCodable(from: file("favorites.json")) ?? []
         privateFavoritesCache = readCodable(from: file("private_favorites.json")) ?? []
         historyCache = readCodable(from: file("history.json")) ?? []
+        viewingJournal = readCodable(from: file("viewing-journal.json")) ?? ViewingJournal()
+        companionProgress = readCodable(from: file("companion.json"))
+        restoreBuddyBinding()
+        privateCompanion = readCodable(from: file("private_companion.json")) ?? MascotProgress()
+        #if MARCO_BUDDY_FITTING_TEST
+        fittingItems = readCodable(from: file("buddy_fitting_test.json"))
+        privateFittingItems = readCodable(from: file("private_buddy_fitting_test.json"))
+        #endif
         privateHistoryCache = readCodable(from: file("private_history.json")) ?? []
         searchHistoryCache = readCodable(from: file("search_history.json")) ?? []
         privateSearchHistoryCache = readCodable(from: file("private_search_history.json")) ?? []
@@ -2415,6 +2446,98 @@ public final class IOSStorageManager: @unchecked Sendable {
         return sites.first(where: { matchesSiteKey(clean, site: $0) })
     }
 
+    /// Resolves the original playback `CmsSite` for a persisted `WatchHistoryItem` with strict precedence:
+    /// 1. Exact `subscriptionId` + (`key` / `rawKey` / `sourceKey`) + matching `sourceApi`.
+    /// 2. Exact `key` match (tie-broken by `subscriptionId` / `sourceApi`).
+    /// 3. Matching `subscriptionId` + equivalent site key, or matching `sourceApi` + `sourceKey`.
+    /// 4. Generic `resolveSite(matching:in:)`.
+    /// 5. Reconstructed playable `CmsSite` when `item.sourceApi` was persisted on an inactive sub-depot.
+    public func resolveHistorySite(
+        for item: WatchHistoryItem,
+        in sites: [CmsSite],
+        isPrivateFallback: Bool = false
+    ) -> CmsSite? {
+        let cleanSite = item.site.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanSub = item.subscriptionId.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanSrcKey = item.sourceKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanApi = item.sourceApi.trimmingCharacters(in: .whitespacesAndNewlines)
+        let parsedScoped = CmsSite.parseScopedKey(cleanSite)
+        let effectiveSub = !cleanSub.isEmpty ? cleanSub : (parsedScoped?.subscriptionId ?? "")
+
+        func matchesApi(_ site: CmsSite) -> Bool {
+            cleanApi.isEmpty || site.sourceApi == cleanApi || site.api == cleanApi
+        }
+
+        func matchesKey(_ site: CmsSite) -> Bool {
+            if !cleanSite.isEmpty && (site.key == cleanSite || matchesSiteKey(cleanSite, site: site)) {
+                return true
+            }
+            if !cleanSrcKey.isEmpty && (site.sourceKey == cleanSrcKey || site.rawKey == cleanSrcKey) {
+                return true
+            }
+            return false
+        }
+
+        if !effectiveSub.isEmpty {
+            if let exactScoped = sites.first(where: {
+                $0.subscriptionId == effectiveSub && matchesKey($0) && matchesApi($0)
+            }) {
+                return exactScoped
+            }
+            if let subKeyOnly = sites.first(where: {
+                $0.subscriptionId == effectiveSub && matchesKey($0)
+            }) {
+                return subKeyOnly
+            }
+        }
+
+        if !cleanApi.isEmpty {
+            if let apiAndKey = sites.first(where: { matchesApi($0) && matchesKey($0) }) {
+                return apiAndKey
+            }
+        }
+
+        if !cleanSite.isEmpty, let resolved = resolveSite(matching: cleanSite, in: sites) {
+            return resolved
+        }
+        if !cleanSrcKey.isEmpty, let resolved = resolveSite(matching: cleanSrcKey, in: sites) {
+            return resolved
+        }
+
+        if !cleanApi.isEmpty {
+            let lowerApi = cleanApi.lowercased()
+            let inferredType: Int
+            if lowerApi.hasPrefix("csp_")
+                || lowerApi.hasSuffix(".js")
+                || lowerApi.hasSuffix(".py")
+                || lowerApi.contains(".js?")
+                || lowerApi.contains(".py?")
+                || lowerApi.hasPrefix("marco-")
+            {
+                inferredType = 3
+            } else if lowerApi.contains("xml") {
+                inferredType = 0
+            } else {
+                inferredType = 1
+            }
+            let effectiveKey = !cleanSite.isEmpty ? cleanSite : (!cleanSrcKey.isEmpty ? cleanSrcKey : "history_resume")
+            let raw = !cleanSrcKey.isEmpty ? cleanSrcKey : (parsedScoped?.rawKey ?? effectiveKey)
+            return CmsSite(
+                key: effectiveKey,
+                rawKey: raw,
+                originalKey: cleanSrcKey.isEmpty ? nil : cleanSrcKey,
+                originalApi: cleanApi,
+                name: raw,
+                type: inferredType,
+                api: cleanApi,
+                ext: item.sourceExt,
+                isPrivate: isPrivateFallback,
+                subscriptionId: effectiveSub
+            )
+        }
+        return nil
+    }
+
     private static let jsonHexDigits: [Character] = [
         "0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "a", "b", "c", "d", "e", "f",
     ]
@@ -2871,6 +2994,148 @@ public final class IOSStorageManager: @unchecked Sendable {
 
     // MARK: - Watch History & Favorites
 
+    // A separate local file deliberately excluded from WebDAV and settings exports.
+    private func viewingKey(_ item: WatchHistoryItem) -> String {
+        Data(SHA256.hash(data: Data(item.key.utf8))).base64EncodedString()
+    }
+
+    private func pruneViewingJournalLocked() {
+        guard !viewingJournal.isEmpty else { return }
+        let allowed = Set(historyCache.filter { !isPrivateHistoryEntryLocked($0) }.map(viewingKey))
+        if viewingJournal.retain(allowed) {
+            writeCodableAtomically(viewingJournal, to: file("viewing-journal.json"))
+        }
+    }
+
+    public func visibleViewingJournal(for config: CmsConfig) -> ViewingJournal {
+        lock.lock()
+        defer { lock.unlock() }
+        guard !isPrivateSpaceActive else { return ViewingJournal() }
+        var snapshot = viewingJournal
+        snapshot.retain(Set(visiblePublicWatchHistory(for: config).map(viewingKey)))
+        return snapshot
+    }
+
+    // The old journal has per-work time but no per-episode evidence. Import
+    // visible time once, before appending the first new playback sample.
+    private func publicCompanionLocked(config: CmsConfig) -> MascotProgress {
+        if let companionProgress { return companionProgress }
+        let journal = visibleViewingJournal(for: config)
+        let total = journal.dailyDurations(from: 20000101, through: 22001231).values.reduce(0, +)
+        let initial = MascotProgress(milliseconds: total)
+        companionProgress = initial
+        writeCodableAtomically(initial, to: file("companion.json"))
+        return initial
+    }
+
+    private func saveBuddyBinding(_ progress: MascotProgress) throws {
+        guard let starter = progress.starter else { return }
+        let data = try JSONEncoder().encode(MascotProgress.Binding(starter: starter, bonus: progress.bonus))
+        try buddyPasses.keychain.setData(data, forAccount: buddyAccount)
+    }
+
+    private func restoreBuddyBinding() {
+        do {
+            if let bytes = try buddyPasses.keychain.data(forAccount: buddyAccount) {
+                let binding = try JSONDecoder().decode(MascotProgress.Binding.self, from: bytes)
+                var current = companionProgress ?? MascotProgress()
+                current.restore(binding)
+                companionProgress = current
+            } else if let existing = companionProgress {
+                try saveBuddyBinding(existing)
+            }
+        } catch { /* Never replace an unreadable device record with a fresh draw. */ }
+    }
+
+    public func redeemBuddy(_ code: String, id: String, config: CmsConfig) throws -> MascotProgress {
+        lock.lock()
+        defer { lock.unlock() }
+        guard !isPrivateSpaceActive else { throw MarcoError.invalidFormat("请在普通空间兑换") }
+        try buddyPasses.validateBuddy(code)
+        restoreBuddyBinding()
+        var updated = publicCompanionLocked(config: config)
+        try updated.grant(id)
+        try saveBuddyBinding(updated)
+        companionProgress = updated
+        writeCodableAtomically(updated, to: file("companion.json"))
+        return updated
+    }
+
+    public func mascotProgress(config: CmsConfig) -> MascotProgress {
+        lock.lock()
+        defer { lock.unlock() }
+        let inPrivateSpace = isPrivateSpaceActive
+        let progress = inPrivateSpace
+            ? (companionProgress ?? MascotProgress()).snapshot(privateChoice: privateCompanion)
+            : publicCompanionLocked(config: config).snapshot()
+        #if MARCO_BUDDY_FITTING_TEST
+        return progress.fittingPreview(wearing: inPrivateSpace ? privateFittingItems : fittingItems)
+        #else
+        return progress
+        #endif
+    }
+
+    public func drawMascot(config: CmsConfig, inPrivateSpace: Bool) -> String? {
+        lock.lock()
+        defer { lock.unlock() }
+        guard isPrivateSpaceActive == inPrivateSpace else { return nil }
+        var progress = publicCompanionLocked(config: config)
+        guard progress.starter == nil, let id = progress.drawStarter() else { return nil }
+        do {
+            if try buddyPasses.keychain.data(forAccount: buddyAccount) != nil {
+                restoreBuddyBinding()
+                return nil
+            }
+            try saveBuddyBinding(progress)
+        } catch { return nil }
+        companionProgress = progress
+        writeCodableAtomically(progress, to: file("companion.json"))
+        return id
+    }
+
+    public func chooseMascot(_ id: String, config: CmsConfig, inPrivateSpace: Bool) -> Bool {
+        changeWardrobe(config: config, inPrivateSpace: inPrivateSpace) { $0.choose(id) }
+    }
+
+    public func equipBuddy(_ ids: [String], config: CmsConfig, inPrivateSpace: Bool) -> Bool {
+        changeWardrobe(config: config, inPrivateSpace: inPrivateSpace) { $0.equip(ids) }
+    }
+
+    private func changeWardrobe(config: CmsConfig, inPrivateSpace: Bool,
+                                change: (inout MascotProgress) -> Bool) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        guard isPrivateSpaceActive == inPrivateSpace else { return false }
+        var progress = mascotProgress(config: config)
+        guard change(&progress) else { return false }
+        #if MARCO_BUDDY_FITTING_TEST
+        // Test outfits must not overwrite an earned outfit or enter the device binding.
+        if inPrivateSpace { privateFittingItems = progress.equipped } else { fittingItems = progress.equipped }
+        let name = inPrivateSpace ? "private_buddy_fitting_test.json" : "buddy_fitting_test.json"
+        writeCodableAtomically(progress.equipped, to: file(name))
+        #else
+        if inPrivateSpace { privateCompanion = progress } else { companionProgress = progress }
+        writeCodableAtomically(progress, to: file(inPrivateSpace ? "private_companion.json" : "companion.json"))
+        #endif
+        return true
+    }
+
+    public func recordViewing(_ item: WatchHistoryItem, credits: ViewingCredits, milliseconds: Int,
+                              ending: Date, config: CmsConfig) {
+        lock.lock()
+        defer { lock.unlock() }
+        guard !isPrivateSpaceActive, isHistoryConfirmedPublic(item, config: config),
+              let saved = historyCache.first(where: { $0.key == item.key }),
+              isHistoryConfirmedPublic(saved, config: config) else { return }
+        guard (1...60_000).contains(milliseconds), !credits.workID.isEmpty, ending.timeIntervalSince1970.isFinite else { return }
+        var progress = publicCompanionLocked(config: config)
+        progress.record(milliseconds: milliseconds)
+        companionProgress = progress
+        writeCodableAtomically(progress, to: file("companion.json"))
+        viewingJournal.append(key: viewingKey(saved), credits: credits, milliseconds: milliseconds, ending: ending)
+        writeCodableAtomically(viewingJournal, to: file("viewing-journal.json"))
+    }
+
     public func publicWatchHistory() -> [WatchHistoryItem] {
         lock.lock()
         defer { lock.unlock() }
@@ -2913,6 +3178,7 @@ public final class IOSStorageManager: @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
         historyCache = Array(items.prefix(CmsParser.maxHistoryEntries))
+        pruneViewingJournalLocked()
         mutationVersionCounter &+= 1
         writeCodableAtomically(historyCache, to: file("history.json"))
     }
@@ -2959,8 +3225,8 @@ public final class IOSStorageManager: @unchecked Sendable {
         if let prevDel = tombstonesCache["hist:\(item.key)"], normalized.updated <= prevDel {
             normalized.updated = prevDel + 1
         }
-        if let prevExisting = historyCache.first(where: { $0.key == item.key }),
-           normalized.updated <= prevExisting.updated
+        let prevExisting = historyCache.first(where: { $0.key == item.key })
+        if let prevExisting, normalized.updated <= prevExisting.updated
         {
             normalized.updated = prevExisting.updated + 1
         }
@@ -2987,14 +3253,21 @@ public final class IOSStorageManager: @unchecked Sendable {
             }
         }
 
+        let atCapacity = historyCache.count >= CmsParser.maxHistoryEntries
         historyCache = CmsParser.upsertHistory(historyCache, entry: normalized)
+        if atCapacity && prevExisting == nil { pruneViewingJournalLocked() }
         tombstonesCache.removeValue(forKey: "hist:\(normalized.key)")
         mutationVersionCounter &+= 1
         writeCodableAtomically(historyCache, to: file("history.json"))
         writeCodableAtomically(tombstonesCache, to: file("tombstones.json"))
     }
 
-    public func removeWatchHistory(site: String, id: String, nowMs: Int64 = Int64(Date().timeIntervalSince1970 * 1000)) {
+    public func removeWatchHistory(
+        site: String,
+        id: String,
+        nowMs: Int64 = Int64(Date().timeIntervalSince1970 * 1000),
+        pruneViewingJournal: Bool = true
+    ) {
         let isPrivActive = isPrivateSpaceActive
         lock.lock()
         defer { lock.unlock() }
@@ -3021,9 +3294,18 @@ public final class IOSStorageManager: @unchecked Sendable {
 
         let existingTs = historyCache.first(where: { $0.key == targetKey })?.updated ?? 0
         historyCache.removeAll { $0.key == targetKey }
+        if pruneViewingJournal {
+            pruneViewingJournalLocked()
+        }
         recordTombstoneLocked(key: "hist:\(targetKey)", timestampMs: max(nowMs, existingTs + 1))
         mutationVersionCounter &+= 1
         writeCodableAtomically(historyCache, to: file("history.json"))
+    }
+
+    public func pruneViewingJournal() {
+        lock.lock()
+        defer { lock.unlock() }
+        pruneViewingJournalLocked()
     }
 
     public func clearWatchHistory(nowMs: Int64 = Int64(Date().timeIntervalSince1970 * 1000)) {
@@ -3047,8 +3329,103 @@ public final class IOSStorageManager: @unchecked Sendable {
         }
         boundTombstonesLocked()
         historyCache = []
+        pruneViewingJournalLocked()
         mutationVersionCounter &+= 1
         writeCodableAtomically(historyCache, to: file("history.json"))
+        writeCodableAtomically(tombstonesCache, to: file("tombstones.json"))
+    }
+
+    public func isFavoriteConfirmedPublic(_ item: FavoriteItem, config: CmsConfig) -> Bool {
+        lock.lock()
+        let knownPrivSubs = knownPrivateSubscriptionIdsCache
+        let knownPrivSites = knownPrivateSiteKeysCache
+        lock.unlock()
+        return isFavoriteConfirmedPublic(
+            item,
+            config: config,
+            knownPrivSubs: knownPrivSubs,
+            knownPrivSites: knownPrivSites
+        )
+    }
+
+    private func isFavoriteConfirmedPublic(
+        _ item: FavoriteItem,
+        config: CmsConfig,
+        knownPrivSubs: Set<String>,
+        knownPrivSites: Set<String>
+    ) -> Bool {
+        let syntheticHist = WatchHistoryItem(site: item.site, id: item.id, title: item.title)
+        return isHistoryConfirmedPublic(
+            syntheticHist,
+            config: config,
+            knownPrivSubs: knownPrivSubs,
+            knownPrivSites: knownPrivSites
+        )
+    }
+
+    public func visiblePublicFavorites(for config: CmsConfig) -> [FavoriteItem] {
+        lock.lock()
+        let raw = favoritesCache
+        let knownPrivSubs = knownPrivateSubscriptionIdsCache
+        let knownPrivSites = knownPrivateSiteKeysCache
+        lock.unlock()
+        var seen = Set<String>()
+        return raw.filter { item in
+            guard isFavoriteConfirmedPublic(
+                item,
+                config: config,
+                knownPrivSubs: knownPrivSubs,
+                knownPrivSites: knownPrivSites
+            ) else { return false }
+            return seen.insert(item.key).inserted
+        }
+    }
+
+    /// Persists a user-reordered public favorites list with strictly decreasing monotonic `updated` and
+    /// `"add:<key>"` tombstone timestamps so WebDAV sync preserves the exact dragged order across devices,
+    /// while fail-closed preserving any unconfirmed/hidden entries untouched.
+    public func reorderPublicFavorites(
+        _ reordered: [FavoriteItem],
+        config: CmsConfig,
+        nowMs: Int64 = Int64(Date().timeIntervalSince1970 * 1000)
+    ) {
+        lock.lock()
+        defer { lock.unlock() }
+        let knownPrivSubs = knownPrivateSubscriptionIdsCache
+        let knownPrivSites = knownPrivateSiteKeysCache
+
+        var seen = Set<String>()
+        let deduped = reordered.filter { seen.insert($0.key).inserted }
+        guard !deduped.isEmpty else { return }
+
+        let maxFavTs = favoritesCache.map(\.updated).max() ?? 0
+        let maxAddTs = deduped.compactMap { tombstonesCache["add:\($0.key)"] }.max() ?? 0
+        let topTs = max(nowMs, max(maxFavTs, maxAddTs) + Int64(deduped.count))
+
+        var stamped: [FavoriteItem] = []
+        stamped.reserveCapacity(deduped.count)
+        for (idx, var fav) in deduped.enumerated() {
+            let ts = topTs - Int64(idx)
+            fav.updated = ts
+            tombstonesCache["add:\(fav.key)"] = ts
+            tombstonesCache.removeValue(forKey: "fav:\(fav.key)")
+            stamped.append(fav)
+        }
+
+        let hiddenFavs = favoritesCache.filter { item in
+            guard !seen.contains(item.key) else { return false }
+            return !isFavoriteConfirmedPublic(
+                item,
+                config: config,
+                knownPrivSubs: knownPrivSubs,
+                knownPrivSites: knownPrivSites
+            )
+        }
+
+        favoritesCache = Array((stamped + hiddenFavs).prefix(CmsParser.maxFavoriteEntries))
+        boundTombstonesLocked()
+        mutationVersionCounter &+= 1
+        writeCodableAtomically(favoritesCache, to: file("favorites.json"))
         writeCodableAtomically(tombstonesCache, to: file("tombstones.json"))
     }
 
@@ -3069,13 +3446,16 @@ public final class IOSStorageManager: @unchecked Sendable {
     public func privateFavorites() -> [FavoriteItem] {
         lock.lock()
         defer { lock.unlock() }
-        return privateFavoritesCache
+        var seen = Set<String>()
+        return privateFavoritesCache.filter { seen.insert($0.key).inserted }
     }
 
     public func savePrivateFavorites(_ items: [FavoriteItem]) {
         lock.lock()
         defer { lock.unlock() }
-        privateFavoritesCache = Array(items.prefix(CmsParser.maxFavoriteEntries))
+        var seen = Set<String>()
+        let deduped = items.filter { seen.insert($0.key).inserted }
+        privateFavoritesCache = Array(deduped.prefix(CmsParser.maxFavoriteEntries))
         writeCodableAtomically(privateFavoritesCache, to: file("private_favorites.json"))
     }
 
@@ -4756,6 +5136,28 @@ public final class IOSStorageManager: @unchecked Sendable {
         }
     }
 
+    public func libraryCollectionLayoutMode() -> Int {
+        PlaybackPreferences.clampLibraryCollectionLayoutMode(preferences().libraryCollectionLayoutMode)
+    }
+
+    public func setLibraryCollectionLayoutMode(_ mode: Int) {
+        let clamped = PlaybackPreferences.clampLibraryCollectionLayoutMode(mode)
+        updatePreferences { prefs in
+            prefs.libraryCollectionLayoutMode = clamped
+        }
+    }
+
+    public func favoritesStackSpreadPermille() -> Int {
+        PlaybackPreferences.clampFavoritesStackSpreadPermille(preferences().favoritesStackSpreadPermille)
+    }
+
+    public func setFavoritesStackSpreadPermille(_ permille: Int) {
+        let clamped = PlaybackPreferences.clampFavoritesStackSpreadPermille(permille)
+        updatePreferences { prefs in
+            prefs.favoritesStackSpreadPermille = clamped
+        }
+    }
+
     public func mdblistApiMirror() -> String {
         preferences().mdblistApiMirror.trimmingCharacters(in: .whitespacesAndNewlines)
     }
@@ -4845,6 +5247,35 @@ public final class IOSStorageManager: @unchecked Sendable {
         persistPrivacyMetaLocked()
     }
 
+    private func mountedMediaOrderFile(isPrivate: Bool) -> URL {
+        file(isPrivate ? "private_mounted_media_order.json" : "mounted_media_order.json")
+    }
+
+    private func pruneMountedMediaOrderLocked(removing stableId: String) {
+        for isPriv in [false, true] {
+            let url = mountedMediaOrderFile(isPrivate: isPriv)
+            guard let existing = readCodable(from: url) as [String]?, existing.contains(stableId) else {
+                continue
+            }
+            let filtered = existing.filter { $0 != stableId }
+            writeCodableAtomically(filtered, to: url)
+        }
+    }
+
+    public func mountedMediaLibraryOrder(isPrivate: Bool) -> [String] {
+        lock.lock()
+        defer { lock.unlock() }
+        return readCodable(from: mountedMediaOrderFile(isPrivate: isPrivate)) ?? []
+    }
+
+    public func saveMountedMediaLibraryOrder(_ ids: [String], isPrivate: Bool) {
+        lock.lock()
+        defer { lock.unlock() }
+        var seen = Set<String>()
+        let deduped = ids.filter { !$0.isEmpty && seen.insert($0).inserted }
+        writeCodableAtomically(deduped, to: mountedMediaOrderFile(isPrivate: isPrivate))
+    }
+
     public func deleteEmbyAccount(key: String) {
         lock.lock()
         defer { lock.unlock() }
@@ -4852,6 +5283,7 @@ public final class IOSStorageManager: @unchecked Sendable {
         guard !cleanKey.isEmpty else { return }
         embyAccountsCache.removeAll { $0.key == cleanKey }
         try? deleteCachedKeychain(forAccount: "emby_token_\(cleanKey)")
+        pruneMountedMediaOrderLocked(removing: "emby:\(cleanKey)")
         syncMetadataTrackersLocked()
         bumpConfigVersionLocked()
         writeCodableAtomically(embyAccountsCache, to: file("emby_accounts.json"))
@@ -4913,6 +5345,7 @@ public final class IOSStorageManager: @unchecked Sendable {
                 try? deleteCachedKeychain(forAccount: Self.alistPasswordKeychainAccount(forAccountId: acc.key))
             }
         }
+        pruneMountedMediaOrderLocked(removing: "media:\(kind.rawValue):\(cleanKey)")
         syncMetadataTrackersLocked()
         bumpConfigVersionLocked()
         writeCodableAtomically(mediaLibraryAccountsCache, to: file("media_library_accounts.json"))
@@ -5360,6 +5793,7 @@ public final class IOSStorageManager: @unchecked Sendable {
         let previousSubs = subscriptionsCache
         subscriptionsCache = outcome.subscriptions
         historyCache = Array(outcome.watchHistory.prefix(CmsParser.maxHistoryEntries))
+        pruneViewingJournalLocked()
         favoritesCache = Array(outcome.favorites.prefix(CmsParser.maxFavoriteEntries))
         tombstonesCache = outcome.tombstones
         embyAccountsCache = outcome.embyAccounts
@@ -5909,6 +6343,7 @@ public final class IOSStorageManager: @unchecked Sendable {
         let incomingPublicHist = decoded.watchHistory.filter { !privateCfg.isPrivateSiteKey($0.site) }
         let incomingPublicFavs = decoded.favorites.filter { !privateCfg.isPrivateSiteKey($0.site) }
         historyCache = Array((incomingPublicHist + retainedPrivateHist).prefix(CmsParser.maxHistoryEntries))
+        pruneViewingJournalLocked()
         favoritesCache = Array((incomingPublicFavs + retainedPrivateFavs).prefix(CmsParser.maxFavoriteEntries))
         searchHistoryCache = Array(decoded.searchHistory.prefix(24))
         var mergedPrefs = decoded.preferences
@@ -5930,6 +6365,8 @@ public final class IOSStorageManager: @unchecked Sendable {
         mergedPrefs.mdblistApiMirror = preferencesCache.mdblistApiMirror
         mergedPrefs.omdbApiMirror = preferencesCache.omdbApiMirror
         mergedPrefs.traktApiMirror = preferencesCache.traktApiMirror
+        mergedPrefs.libraryCollectionLayoutMode = preferencesCache.libraryCollectionLayoutMode
+        mergedPrefs.favoritesStackSpreadPermille = preferencesCache.favoritesStackSpreadPermille
         preferencesCache = mergedPrefs
         bumpConfigVersionLocked()
         persistAllFilesLocked()
@@ -6291,6 +6728,14 @@ public final class IOSStorageManager: @unchecked Sendable {
         favoritesCache = []
         privateFavoritesCache = []
         historyCache = []
+        viewingJournal = ViewingJournal()
+        companionProgress = nil
+        restoreBuddyBinding()
+        privateCompanion = MascotProgress()
+        #if MARCO_BUDDY_FITTING_TEST
+        fittingItems = nil
+        privateFittingItems = nil
+        #endif
         privateHistoryCache = []
         searchHistoryCache = []
         privateSearchHistoryCache = []

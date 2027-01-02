@@ -812,6 +812,134 @@ public final class TmdbNetworkCoordinator: @unchecked Sendable {
         return "\(imageBase)\(normalizedPath)\(querySuffix)"
     }
 
+    /// Resolves either a TMDB `/file_path.jpg` relative path or a full HTTPS artwork URL
+    /// into a mirror-normalized URL without prepending `image.tmdb.org/t/p/...` onto external URLs.
+    public func resolveImageFilePathUrl(
+        _ filePath: String,
+        preferredSize: TmdbImageSize,
+        storage: IOSStorageManager = .shared
+    ) -> String {
+        let trimmed = filePath.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return "" }
+        let lower = trimmed.lowercased()
+        if lower.hasPrefix("https://") || lower.hasPrefix("http://") {
+            return normalizeTmdbImageUrl(trimmed, preferredSize: preferredSize, storage: storage)
+        }
+        let normalizedPath = trimmed.hasPrefix("/") ? trimmed : "/\(trimmed)"
+        let rawUrl = "\(Self.officialImageBaseUrl)/t/p/\(preferredSize.rawValue)\(normalizedPath)"
+        return normalizeTmdbImageUrl(rawUrl, preferredSize: preferredSize, storage: storage)
+    }
+
+    /// Built-in TMDB reverse-proxy route preset selectable out of the box in Settings.
+    public struct BuiltInReverseProxyPreset: Equatable, Sendable {
+        public let id: String
+        public let title: String
+        public let subtitle: String
+        public let apiMirror: String
+        public let imageMirror: String
+
+        public init(
+            id: String,
+            title: String,
+            subtitle: String,
+            apiMirror: String,
+            imageMirror: String
+        ) {
+            self.id = id
+            self.title = title
+            self.subtitle = subtitle
+            self.apiMirror = apiMirror
+            self.imageMirror = imageMirror
+        }
+    }
+
+    /// Out-of-the-box built-in TMDB reverse-proxy & dual-stack edge presets.
+    /// Preset 0 (`""`/`""`) activates the built-in smart dual-stack reverse-proxy engine (`api.tmdb.org` +
+    /// `media.themoviedb.org` 301-following + domestic DoH Direct-IP + keyless Cinemeta/Metahub artwork)
+    /// while preserving `hasCustomApiMirror() == false` semantics.
+    public static let builtInReverseProxyPresets: [BuiltInReverseProxyPreset] = [
+        BuiltInReverseProxyPreset(
+            id: "builtin_smart_dual_stack",
+            title: "内置智能双栈反代（默认推荐 · 自动 DoH 穿透）",
+            subtitle: "自动竞速 api.tmdb.org / media.themoviedb.org 加速边缘、国内 DoH 直连 IP 与免 Key 高清图库",
+            apiMirror: "",
+            imageMirror: ""
+        ),
+        BuiltInReverseProxyPreset(
+            id: "builtin_official_edge",
+            title: "内置官方加速镜像（api.tmdb.org + media.themoviedb.org）",
+            subtitle: "全程优先直走 TMDB 备用边缘 CDN，异常时自动回退内置 DoH 直连穿透",
+            apiMirror: "https://api.tmdb.org",
+            imageMirror: "https://media.themoviedb.org"
+        ),
+    ]
+
+    public static func builtInApiMirrorDisplayLabel(for rawMirror: String) -> String {
+        let trimmed = rawMirror.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty {
+            return "内置双栈反代已启用（api.tmdb.org + DoH）"
+        }
+        if trimmed.lowercased() == "https://api.tmdb.org" {
+            return "内置加速镜像（https://api.tmdb.org）"
+        }
+        return trimmed
+    }
+
+    public static func builtInImageMirrorDisplayLabel(for rawMirror: String) -> String {
+        let trimmed = rawMirror.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty {
+            return "内置双栈图床反代已启用（media.themoviedb.org + DoH）"
+        }
+        if trimmed.lowercased() == "https://media.themoviedb.org" {
+            return "内置加速图床（https://media.themoviedb.org）"
+        }
+        return trimmed
+    }
+
+    public static func isBuiltInOfficialEdgeApiMirror(_ rawMirror: String) -> Bool {
+        rawMirror.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "https://\(officialApiBackupHost)"
+    }
+
+    /// Ready-to-deploy single-domain Cloudflare Worker script proxying both `/3/*` (`api.themoviedb.org`,
+    /// with optional server-side `env.TMDB_API_KEY` injection) and `/t/p/*` (`image.tmdb.org` with edge cache).
+    public static let cloudflareWorkerReverseProxyScript: String = """
+    export default {
+      async fetch(request, env) {
+        if (request.method === "OPTIONS") {
+          return new Response(null, {
+            status: 204,
+            headers: {
+              "Access-Control-Allow-Origin": "*",
+              "Access-Control-Allow-Methods": "GET, HEAD, OPTIONS",
+              "Access-Control-Allow-Headers": "Authorization, Content-Type, Accept"
+            }
+          });
+        }
+        const incoming = new URL(request.url);
+        const isImage = incoming.pathname.startsWith("/t/p/");
+        const upstreamBase = isImage ? "https://image.tmdb.org" : "https://api.themoviedb.org";
+        const upstream = new URL(incoming.pathname + incoming.search, upstreamBase);
+        if (!isImage && env && env.TMDB_API_KEY && !upstream.searchParams.has("api_key")) {
+          upstream.searchParams.set("api_key", env.TMDB_API_KEY);
+        }
+        const headers = new Headers();
+        headers.set("Accept", request.headers.get("Accept") || (isImage ? "image/*,*/*;q=0.8" : "application/json"));
+        headers.set("Accept-Language", request.headers.get("Accept-Language") || "zh-CN,zh;q=0.9,en;q=0.8");
+        headers.set("User-Agent", "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15");
+        const auth = request.headers.get("Authorization");
+        if (auth && !isImage) headers.set("Authorization", auth);
+        const resp = await fetch(upstream.toString(), {
+          method: request.method === "HEAD" ? "HEAD" : "GET",
+          headers,
+          cf: isImage ? { cacheEverything: true, cacheTtl: 604800 } : { cacheTtl: 300 }
+        });
+        const outHeaders = new Headers(resp.headers);
+        outHeaders.set("Access-Control-Allow-Origin", "*");
+        return new Response(resp.body, { status: resp.status, headers: outHeaders });
+      }
+    };
+    """
+
     /// Rewrites an `api.themoviedb.org` URL onto the configured custom `tmdbApiMirror` when set.
     public func rewriteApiUrl(_ rawUrl: String, storage: IOSStorageManager = .shared) -> URL? {
         let trimmed = rawUrl.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1175,6 +1303,7 @@ public final class TmdbNetworkCoordinator: @unchecked Sendable {
                 req.setValue("Bearer \(trimmedBearer)", forHTTPHeaderField: "Authorization")
             }
 
+            var shouldFailOverToBuiltInApi = false
             do {
                 let (data, resp) = try await Self.performTimedRequest(
                     req,
@@ -1192,15 +1321,20 @@ public final class TmdbNetworkCoordinator: @unchecked Sendable {
                     }
                     if (500...599).contains(http.statusCode) {
                         noteTransportFailureEvent()
+                        shouldFailOverToBuiltInApi = true
                     }
                 }
-                return nil
             } catch is CancellationError {
                 return nil
             } catch {
                 if !Task.isCancelled {
                     noteTransportFailureEvent()
+                    if Self.isFallbackEligibleError(error) || allowDohFallbackWithCustomProtocol {
+                        shouldFailOverToBuiltInApi = true
+                    }
                 }
+            }
+            if !shouldFailOverToBuiltInApi {
                 return nil
             }
         }
@@ -1524,6 +1658,7 @@ public final class TmdbNetworkCoordinator: @unchecked Sendable {
         let mirrorBase = effectiveImageBaseUrl(storage: storage).lowercased()
         let isUsingCustomMirror = customMirror && normalized.lowercased().hasPrefix(mirrorBase)
         let isOfficialImageHost = host == TmdbHostKind.image.officialHost
+        var officialFailoverImageUrl: URL?
 
         if isUsingCustomMirror {
             let mirrorTimeout = clampedOverride ?? Self.customMirrorTimeoutSeconds
@@ -1535,6 +1670,7 @@ public final class TmdbNetworkCoordinator: @unchecked Sendable {
             req.httpMethod = "GET"
             req.setValue(Self.desktopUserAgent, forHTTPHeaderField: "User-Agent")
             req.setValue("image/png,image/webp,image/*;q=0.8", forHTTPHeaderField: "Accept")
+            var shouldFailOverToBuiltInImage = false
             do {
                 let (data, resp) = try await Self.performTimedRequest(
                     req,
@@ -1543,15 +1679,18 @@ public final class TmdbNetworkCoordinator: @unchecked Sendable {
                 )
                 if let http = resp as? HTTPURLResponse {
                     if (200...299).contains(http.statusCode), !data.isEmpty {
-                        recordSuccess(for: .image)
-                        return (data, resp)
-                    }
-                    if Self.isReachableHttpClientStatus(http.statusCode) {
+                        if !Self.looksLikeHtmlOrJsonProxyError(data: data, response: http) {
+                            recordSuccess(for: .image)
+                            return (data, resp)
+                        }
+                        noteTransportFailureEvent()
+                        shouldFailOverToBuiltInImage = true
+                    } else if Self.isReachableHttpClientStatus(http.statusCode) {
                         recordReachableHttpResponse(for: .image)
                         return nil
-                    }
-                    if (500...599).contains(http.statusCode) {
+                    } else if (500...599).contains(http.statusCode) {
                         noteTransportFailureEvent()
+                        shouldFailOverToBuiltInImage = true
                     }
                 }
             } catch is CancellationError {
@@ -1559,13 +1698,23 @@ public final class TmdbNetworkCoordinator: @unchecked Sendable {
             } catch {
                 if !Task.isCancelled {
                     noteTransportFailureEvent()
+                    if Self.isFallbackEligibleError(error) || allowDohFallbackWithCustomProtocol {
+                        shouldFailOverToBuiltInImage = true
+                    }
                 }
+            }
+            if shouldFailOverToBuiltInImage,
+               let tpRange = url.path.range(of: "/t/p/")
+            {
+                let suffix = String(url.path[tpRange.lowerBound...])
+                officialFailoverImageUrl = URL(string: "\(Self.officialImageBaseUrl)\(suffix)")
+            }
+            if officialFailoverImageUrl == nil {
                 return nil
             }
-            return nil
         }
 
-        if isOfficialImageHost {
+        if let targetOfficialUrl = isOfficialImageHost ? url : officialFailoverImageUrl {
             guard canAttemptDirect(host: .image) else {
                 return nil
             }
@@ -1580,7 +1729,7 @@ public final class TmdbNetworkCoordinator: @unchecked Sendable {
             let probeTimeout = clampedOverride.map { min(baseProbeTimeout, $0) } ?? baseProbeTimeout
             let directStart = CFAbsoluteTimeGetCurrent()
             var req = URLRequest(
-                url: url,
+                url: targetOfficialUrl,
                 cachePolicy: .reloadIgnoringLocalCacheData,
                 timeoutInterval: probeTimeout
             )
@@ -1589,12 +1738,12 @@ public final class TmdbNetworkCoordinator: @unchecked Sendable {
             req.setValue("image/png,image/webp,image/*;q=0.8", forHTTPHeaderField: "Accept")
 
             let canUseDoh = shouldAttemptDohFallback(for: session)
-            let backupImageUrl = Self.makeBackupImageUrl(from: url)
+            let backupImageUrl = Self.makeBackupImageUrl(from: targetOfficialUrl)
             // When user configured ONLY a unified TMDB API mirror (leaving image mirror blank),
             // also probe `<apiMirror>/t/p/<size>/<file>` during fallback so single-domain proxies work seamlessly.
             let unifiedApiMirrorImageUrl: URL? = (!customMirror && hasCustomApiMirror(storage: storage))
                 ? Self.makeUnifiedMirrorImageUrl(
-                    from: url,
+                    from: targetOfficialUrl,
                     preferredSize: preferredSize,
                     apiMirrorBase: effectiveApiBaseUrl(storage: storage)
                 )
@@ -2512,6 +2661,15 @@ public final class TmdbNetworkCoordinator: @unchecked Sendable {
             session: session,
             overrideTimeoutSeconds: searchTimeout
         ), !Task.isCancelled else {
+            if !Task.isCancelled && !Self.hasCustomProtocolClasses(session) {
+                return await fetchKeylessCinemetaImagesData(
+                    queryTitle: queryTitle,
+                    year: year,
+                    includePosters: includePosters,
+                    session: session,
+                    deadline: deadline
+                )
+            }
             return nil
         }
 
@@ -2521,6 +2679,15 @@ public final class TmdbNetworkCoordinator: @unchecked Sendable {
             year: year,
             preferAnime: preferAnime
         ) else {
+            if !Task.isCancelled && !Self.hasCustomProtocolClasses(session) {
+                return await fetchKeylessCinemetaImagesData(
+                    queryTitle: queryTitle,
+                    year: year,
+                    includePosters: includePosters,
+                    session: session,
+                    deadline: deadline
+                )
+            }
             return nil
         }
 
@@ -2718,6 +2885,222 @@ public final class TmdbNetworkCoordinator: @unchecked Sendable {
             synthesized["_marco_matched_title"] = match.matchedTitle
         }
         return try? JSONSerialization.data(withJSONObject: synthesized)
+    }
+
+    /// Synthesizes a TMDB-compatible `/images` JSON payload from Cinemeta (`v3-cinemeta.strem.io`)
+    /// catalog responses + Metahub (`images.metahub.space`) transparent ClearLogo / clean backdrop / poster CDN.
+    public static func synthesizeKeylessCinemetaImagesData(
+        catalogPayloads: [(mediaType: String, data: Data)],
+        queryTitle: String,
+        year: String?,
+        includePosters: Bool
+    ) -> Data? {
+        let trimmedQuery = queryTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedQuery.isEmpty else { return nil }
+        let targetYear = extractFourDigitYear(year)
+
+        struct Candidate {
+            let imdbId: String
+            let mediaType: String
+            let name: String
+            let logoUrl: String
+            let backgroundUrl: String
+            let posterUrl: String
+            let score: Int
+        }
+
+        var best: Candidate?
+        for (catType, data) in catalogPayloads {
+            guard let root = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+                  let metas = root["metas"] as? [[String: Any]]
+            else {
+                continue
+            }
+            let mappedType = (catType == "series" || catType == "tv") ? "tv" : "movie"
+            for meta in metas.prefix(12) {
+                let imdbId = ((meta["imdb_id"] as? String) ?? (meta["id"] as? String) ?? "")
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                guard imdbId.hasPrefix("tt"), imdbId.count >= 6 else { continue }
+                let name = ((meta["name"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !name.isEmpty else { continue }
+
+                var score = CuratedDiscoveryService.titleMatchScore(
+                    targetTitle: trimmedQuery,
+                    candidateTitle: name
+                )
+                guard score >= 60 else { continue }
+
+                let rawYearStr = ((meta["releaseInfo"] as? String) ?? (meta["year"] as? String) ?? "")
+                if let tYear = targetYear, let candYear = extractFourDigitYear(rawYearStr) {
+                    if candYear == tYear {
+                        score += 25
+                    } else if abs(candYear - tYear) <= 1 {
+                        score += 8
+                    } else {
+                        score -= 25
+                    }
+                }
+                guard score >= 60 else { continue }
+
+                let rawLogo = ((meta["logo"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                let logoUrl = rawLogo.lowercased().hasPrefix("https://")
+                    ? rawLogo
+                    : "https://images.metahub.space/logo/medium/\(imdbId)/img"
+                let rawBg = ((meta["background"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                let bgUrl = rawBg.lowercased().hasPrefix("https://")
+                    ? rawBg
+                    : "https://images.metahub.space/background/medium/\(imdbId)/img"
+                let rawPoster = ((meta["poster"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                let posterUrl = rawPoster.lowercased().hasPrefix("https://")
+                    ? rawPoster
+                    : "https://images.metahub.space/poster/medium/\(imdbId)/img"
+
+                if best == nil || score > best!.score {
+                    best = Candidate(
+                        imdbId: imdbId,
+                        mediaType: mappedType,
+                        name: name,
+                        logoUrl: logoUrl,
+                        backgroundUrl: bgUrl,
+                        posterUrl: posterUrl,
+                        score: score
+                    )
+                }
+            }
+        }
+
+        guard let winner = best else { return nil }
+        let numericId = Int(winner.imdbId.dropFirst(2)) ?? 0
+        let logos: [[String: Any]] = [[
+            "file_path": winner.logoUrl,
+            "iso_639_1": "en",
+            "width": 800,
+            "height": 310,
+            "aspect_ratio": 2.58,
+            "vote_average": 7.5,
+            "vote_count": 20,
+        ]]
+        let backdrops: [[String: Any]] = includePosters ? [[
+            "file_path": winner.backgroundUrl,
+            "iso_639_1": NSNull(),
+            "width": 1920,
+            "height": 1080,
+            "aspect_ratio": 1.778,
+            "vote_average": 7.5,
+            "vote_count": 20,
+        ]] : []
+        let posters: [[String: Any]] = includePosters ? [[
+            "file_path": winner.posterUrl,
+            "iso_639_1": "en",
+            "width": 600,
+            "height": 900,
+            "aspect_ratio": 0.667,
+            "vote_average": 7.2,
+            "vote_count": 15,
+        ]] : []
+
+        let synthesized: [String: Any] = [
+            "id": numericId,
+            "logos": logos,
+            "posters": posters,
+            "backdrops": backdrops,
+            "_marco_media_type": winner.mediaType,
+            "_marco_original_language": "en",
+            "_marco_origin_country": ["US"],
+            "_marco_original_title": winner.name,
+            "_marco_matched_title": winner.name,
+        ]
+        return try? JSONSerialization.data(withJSONObject: synthesized)
+    }
+
+    private func fetchKeylessCinemetaImagesData(
+        queryTitle: String,
+        year: String?,
+        includePosters: Bool,
+        session: URLSession,
+        deadline: CFAbsoluteTime?
+    ) async -> Data? {
+        guard !Task.isCancelled else { return nil }
+        let rem = Self.remainingTimeoutSeconds(until: deadline)
+        if let rem = rem, rem <= 0.15 { return nil }
+        let perReqTimeout = min(rem ?? 3.0, 3.0)
+
+        var candidateQueries: [String] = []
+        let trimmed = queryTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmed.isEmpty {
+            candidateQueries.append(trimmed)
+        }
+        if let doubanMeta = StylizedTitleLogoService.cachedDoubanFastMetadata(title: trimmed, year: year) {
+            let orig = doubanMeta.originalTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !orig.isEmpty && !candidateQueries.contains(where: { $0.caseInsensitiveCompare(orig) == .orderedSame }) {
+                candidateQueries.insert(orig, at: 0)
+            }
+            for aka in doubanMeta.akaTitles {
+                let cleanAka = aka.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !cleanAka.isEmpty,
+                   cleanAka.unicodeScalars.contains(where: { $0.isASCII && CharacterSet.letters.contains($0) }),
+                   !candidateQueries.contains(where: { $0.caseInsensitiveCompare(cleanAka) == .orderedSame })
+                {
+                    candidateQueries.append(cleanAka)
+                    break
+                }
+            }
+        }
+
+        let pathAllowed = CharacterSet.urlPathAllowed.subtracting(CharacterSet(charactersIn: "/?#"))
+        for q in candidateQueries.prefix(2) {
+            guard !Task.isCancelled,
+                  let encoded = q.addingPercentEncoding(withAllowedCharacters: pathAllowed),
+                  !encoded.isEmpty
+            else { continue }
+
+            let payloads: [(mediaType: String, data: Data)] = await withTaskGroup(of: (String, Data)?.self) { group in
+                for catType in ["movie", "series"] {
+                    guard let url = URL(string: "https://v3-cinemeta.strem.io/catalog/\(catType)/top/search=\(encoded).json") else {
+                        continue
+                    }
+                    group.addTask {
+                        var req = URLRequest(
+                            url: url,
+                            cachePolicy: .reloadIgnoringLocalCacheData,
+                            timeoutInterval: perReqTimeout
+                        )
+                        req.httpMethod = "GET"
+                        req.setValue(Self.desktopUserAgent, forHTTPHeaderField: "User-Agent")
+                        req.setValue("application/json", forHTTPHeaderField: "Accept")
+                        guard let (data, resp) = try? await Self.performTimedRequest(
+                            req,
+                            session: session,
+                            timeoutSeconds: perReqTimeout
+                        ),
+                              let http = resp as? HTTPURLResponse,
+                              (200...299).contains(http.statusCode),
+                              !data.isEmpty
+                        else {
+                            return nil
+                        }
+                        return (catType, data)
+                    }
+                }
+                var collected: [(String, Data)] = []
+                for await item in group {
+                    if let item = item {
+                        collected.append(item)
+                    }
+                }
+                return collected
+            }
+
+            if let data = Self.synthesizeKeylessCinemetaImagesData(
+                catalogPayloads: payloads,
+                queryTitle: q,
+                year: year,
+                includePosters: includePosters
+            ) {
+                return data
+            }
+        }
+        return nil
     }
 
     private func fetchReadOnlyWebHtml(
@@ -2967,7 +3350,9 @@ public final class TmdbNetworkCoordinator: @unchecked Sendable {
         from html: String,
         title: String,
         year: String? = nil,
-        preferAnime: Bool = false
+        originalTitle: String? = nil,
+        preferAnime: Bool = false,
+        requireTitleMatch: Bool = false
     ) -> ReadOnlyWebSearchMatch? {
         guard !html.isEmpty else { return nil }
         let fullRange = NSRange(html.startIndex..., in: html)
@@ -2975,6 +3360,8 @@ public final class TmdbNetworkCoordinator: @unchecked Sendable {
         guard !matches.isEmpty else { return nil }
 
         let targetYear = extractFourDigitYear(year)
+        let trimmedOrigTarget = originalTitle?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let targetTitles = trimmedOrigTarget.isEmpty ? [title] : [title, trimmedOrigTarget]
         var cardOrder: [String] = []
         var candidatesByKey: [String: (mediaType: String, id: Int, snippets: [String])] = [:]
 
@@ -3056,14 +3443,19 @@ public final class TmdbNetworkCoordinator: @unchecked Sendable {
             }
 
             var titleScore = 0
-            for candTitle in candidateTitles {
-                let s = CuratedDiscoveryService.titleMatchScore(
-                    targetTitle: title,
-                    candidateTitle: candTitle
-                )
-                if s > titleScore {
-                    titleScore = s
+            for targetT in targetTitles {
+                for candTitle in candidateTitles {
+                    let s = CuratedDiscoveryService.titleMatchScore(
+                        targetTitle: targetT,
+                        candidateTitle: candTitle
+                    )
+                    if s > titleScore {
+                        titleScore = s
+                    }
                 }
+            }
+            if requireTitleMatch && titleScore < 60 {
+                continue
             }
 
             var candYear: Int?
@@ -3892,9 +4284,7 @@ public final class TmdbNetworkCoordinator: @unchecked Sendable {
             return nil
         }
 
-        let normalizedPath = filePath.hasPrefix("/") ? filePath : "/\(filePath)"
-        let rawHeroUrl = "\(Self.officialImageBaseUrl)/t/p/\(preferredImageSize.rawValue)\(normalizedPath)"
-        let normalizedUrl = normalizeTmdbImageUrl(rawHeroUrl, preferredSize: preferredImageSize, storage: storage)
+        let normalizedUrl = resolveImageFilePathUrl(filePath, preferredSize: preferredImageSize, storage: storage)
         return normalizedUrl.isEmpty ? nil : normalizedUrl
     }
 
@@ -3962,6 +4352,7 @@ public final class TmdbNetworkCoordinator: @unchecked Sendable {
     private static let tmdbFastMetaLock = NSLock()
     private static var tmdbFastMetaCache: [String: (result: TmdbFastMetadataResult?, storedAt: Date)] = [:]
     private static let tmdbFastMetaTtlSeconds: TimeInterval = 3600
+    private static let tmdbFastMetaNegativeTtlSeconds: TimeInterval = 15
 
     public static func clearTmdbFastMetadataCache() {
         tmdbFastMetaLock.lock()
@@ -4075,13 +4466,16 @@ public final class TmdbNetworkCoordinator: @unchecked Sendable {
         from searchData: Data,
         title: String,
         year: String? = nil,
+        originalTitle: String? = nil,
         preferAnime: Bool = false
     ) -> TmdbFastMetadataResult? {
         guard let match = pickBestMultiSearchMatch(
             from: searchData,
             title: title,
             year: year,
-            preferAnime: preferAnime
+            originalTitle: originalTitle,
+            preferAnime: preferAnime,
+            requireTitleMatch: true
         ) else {
             return nil
         }
@@ -4351,7 +4745,9 @@ public final class TmdbNetworkCoordinator: @unchecked Sendable {
                 from: searchHtml,
                 title: query,
                 year: year,
-                preferAnime: preferAnime
+                originalTitle: originalTitle,
+                preferAnime: preferAnime,
+                requireTitleMatch: true
             )
         }
 
@@ -4412,14 +4808,18 @@ public final class TmdbNetworkCoordinator: @unchecked Sendable {
         guard !primaryQuery.isEmpty else { return nil }
 
         let normYear = year?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        let cacheKey = "\(CuratedDiscoveryService.normalizeMatchKey(primaryQuery))|\(normYear)"
+        let normOrig = CuratedDiscoveryService.normalizeMatchKey(originalTitle ?? "")
+        let cacheKey = "\(primaryQuery.lowercased())|\(normOrig)|\(normYear)"
         if !cacheKey.isEmpty {
             let now = Date()
             Self.tmdbFastMetaLock.lock()
             let cached = Self.tmdbFastMetaCache[cacheKey]
             Self.tmdbFastMetaLock.unlock()
-            if let cached = cached, now.timeIntervalSince(cached.storedAt) < Self.tmdbFastMetaTtlSeconds {
-                return cached.result
+            if let cached = cached {
+                let ttl = cached.result != nil ? Self.tmdbFastMetaTtlSeconds : Self.tmdbFastMetaNegativeTtlSeconds
+                if now.timeIntervalSince(cached.storedAt) < ttl {
+                    return cached.result
+                }
             }
         }
 
@@ -4451,7 +4851,13 @@ public final class TmdbNetworkCoordinator: @unchecked Sendable {
             ) else {
                 return nil
             }
-            return Self.parseTmdbFastMetadata(from: data, title: q, year: year, preferAnime: preferAnime)
+            return Self.parseTmdbFastMetadata(
+                from: data,
+                title: q,
+                year: year,
+                originalTitle: originalTitle,
+                preferAnime: preferAnime
+            )
         }
 
         var resolved: TmdbFastMetadataResult?
@@ -4479,7 +4885,7 @@ public final class TmdbNetworkCoordinator: @unchecked Sendable {
             )
         }
 
-        if !cacheKey.isEmpty {
+        if !cacheKey.isEmpty && !Task.isCancelled {
             Self.tmdbFastMetaLock.lock()
             if Self.tmdbFastMetaCache.count > 512 {
                 Self.tmdbFastMetaCache.removeAll()
@@ -4563,7 +4969,8 @@ public final class TmdbNetworkCoordinator: @unchecked Sendable {
             let lowerPath = trimmedPath.lowercased()
             guard !lowerPath.hasSuffix(".svg") else { continue }
 
-            let normalizedPath = trimmedPath.hasPrefix("/") ? trimmedPath : "/\(trimmedPath)"
+            let isExternalUrl = lowerPath.hasPrefix("https://") || lowerPath.hasPrefix("http://")
+            let normalizedPath = isExternalUrl ? trimmedPath : (trimmedPath.hasPrefix("/") ? trimmedPath : "/\(trimmedPath)")
             guard seen.insert(normalizedPath).inserted else { continue }
 
             let lang = normalizedIso639Language(entry["iso_639_1"])
@@ -4699,7 +5106,9 @@ public final class TmdbNetworkCoordinator: @unchecked Sendable {
         from data: Data,
         title: String,
         year: String?,
-        preferAnime: Bool = false
+        originalTitle: String? = nil,
+        preferAnime: Bool = false,
+        requireTitleMatch: Bool = false
     ) -> MultiSearchMatch? {
         guard let decoded = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
               let results = decoded["results"] as? [[String: Any]]
@@ -4708,6 +5117,8 @@ public final class TmdbNetworkCoordinator: @unchecked Sendable {
         }
 
         let targetYear = extractFourDigitYear(year)
+        let trimmedOrigTarget = originalTitle?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let targetTitles = trimmedOrigTarget.isEmpty ? [title] : [title, trimmedOrigTarget]
         var best: (match: MultiSearchMatch, score: Double)?
 
         for (idx, item) in results.enumerated() {
@@ -4729,14 +5140,19 @@ public final class TmdbNetworkCoordinator: @unchecked Sendable {
             ].compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
 
             var titleScore = 0
-            for candTitle in candidateTitles {
-                let score = CuratedDiscoveryService.titleMatchScore(
-                    targetTitle: title,
-                    candidateTitle: candTitle
-                )
-                if score > titleScore {
-                    titleScore = score
+            for targetT in targetTitles {
+                for candTitle in candidateTitles {
+                    let score = CuratedDiscoveryService.titleMatchScore(
+                        targetTitle: targetT,
+                        candidateTitle: candTitle
+                    )
+                    if score > titleScore {
+                        titleScore = score
+                    }
                 }
+            }
+            if requireTitleMatch && titleScore < 60 {
+                continue
             }
 
             let rawDate = (item["release_date"] as? String) ?? (item["first_air_date"] as? String)
@@ -4957,6 +5373,43 @@ public final class TmdbNetworkCoordinator: @unchecked Sendable {
         return false
     }
 
+    private static func looksLikeHtmlOrJsonProxyError(data: Data, response: HTTPURLResponse) -> Bool {
+        if let contentType = response.value(forHTTPHeaderField: "Content-Type")?.lowercased() {
+            if contentType.contains("text/html") || contentType.contains("application/json") || contentType.contains("text/plain") {
+                return true
+            }
+        }
+        if let prefix = String(data: data.prefix(96), encoding: .utf8)?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+        {
+            if prefix.hasPrefix("<!doctype") || prefix.hasPrefix("<html") || prefix.hasPrefix("{") {
+                return true
+            }
+        }
+        return false
+    }
+
+    private func probeBuiltInKeylessCinemetaCatalog(session: URLSession) async -> Bool {
+        guard !Self.hasCustomProtocolClasses(session),
+              let url = URL(string: "https://v3-cinemeta.strem.io/catalog/movie/top/search=Dune.json")
+        else {
+            return false
+        }
+        var req = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 3.0)
+        req.httpMethod = "GET"
+        req.setValue(Self.desktopUserAgent, forHTTPHeaderField: "User-Agent")
+        req.setValue("application/json", forHTTPHeaderField: "Accept")
+        guard let (data, resp) = try? await Self.performTimedRequest(req, session: session, timeoutSeconds: 3.0),
+              let http = resp as? HTTPURLResponse,
+              (200...299).contains(http.statusCode),
+              data.count >= 16
+        else {
+            return false
+        }
+        return true
+    }
+
     /// Runs a non-destructive end-to-end connectivity diagnostic across both the TMDB API/web channel
     /// and the TMDB image CDN channel (evaluating custom mirrors when configured, or direct + DoH +
     /// official backup hosts when using default direct mode).
@@ -4994,6 +5447,9 @@ public final class TmdbNetworkCoordinator: @unchecked Sendable {
                     guard let mirrorUrl = self.rewriteApiUrl(rawUrlString, storage: storage) else {
                         return ProbeResult(ok: false, statusCode: nil, route: "自定义反代", latencyMs: elapsedMs(), message: "API 镜像地址格式无效")
                     }
+                    let mirrorHost = mirrorUrl.host?.lowercased() ?? ""
+                    let isBuiltInApiEdge = (mirrorHost == Self.officialApiBackupHost)
+                    let routeName = isBuiltInApiEdge ? "内置加速镜像 (api.tmdb.org)" : "自定义反代"
                     var req = URLRequest(url: mirrorUrl, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: Self.customMirrorTimeoutSeconds)
                     req.httpMethod = "GET"
                     req.setValue(Self.desktopUserAgent, forHTTPHeaderField: "User-Agent")
@@ -5001,29 +5457,58 @@ public final class TmdbNetworkCoordinator: @unchecked Sendable {
                     if let bearer = bearer {
                         req.setValue("Bearer \(bearer)", forHTTPHeaderField: "Authorization")
                     }
+                    var resolvedHttp: HTTPURLResponse?
+                    var usedDohOnBuiltInEdge = false
                     do {
                         let (_, resp) = try await Self.performTimedRequest(req, session: session, timeoutSeconds: Self.customMirrorTimeoutSeconds)
-                        if let http = resp as? HTTPURLResponse {
-                            let ms = elapsedMs()
-                            if (200...299).contains(http.statusCode) {
-                                self.recordSuccess(for: .api)
-                                return ProbeResult(ok: true, statusCode: http.statusCode, route: "自定义反代", latencyMs: ms, message: "自定义 API 反代连通正常（HTTP \(http.statusCode)）")
-                            }
-                            if http.statusCode == 401 {
-                                let hint = trimmedKey.isEmpty
-                                    ? "API 反代已连通，但上游返回 401：请填写个人 TMDB API Key，或确认反代服务端已自动注入密钥"
-                                    : "API 反代已连通，但 TMDB API Key 无效（HTTP 401）"
-                                return ProbeResult(ok: false, statusCode: http.statusCode, route: "自定义反代", latencyMs: ms, message: hint)
-                            }
-                            if http.statusCode == 404 {
-                                return ProbeResult(ok: false, statusCode: http.statusCode, route: "自定义反代", latencyMs: ms, message: "API 反代返回 HTTP 404，请检查反代是否正确转发 /3/... 路径")
-                            }
-                            return ProbeResult(ok: false, statusCode: http.statusCode, route: "自定义反代", latencyMs: ms, message: "API 反代返回 HTTP \(http.statusCode)")
-                        }
+                        resolvedHttp = resp as? HTTPURLResponse
                     } catch {
-                        return ProbeResult(ok: false, statusCode: nil, route: "自定义反代", latencyMs: elapsedMs(), message: "自定义 API 反代连接超时或无法访问")
+                        if isBuiltInApiEdge,
+                           canUseDoh,
+                           let (_, dohHttp) = await self.fetchViaDohFallback(
+                               request: req,
+                               host: Self.officialApiBackupHost,
+                               connectTimeoutSeconds: Self.dohFallbackTimeoutSeconds
+                           )
+                        {
+                            resolvedHttp = dohHttp
+                            usedDohOnBuiltInEdge = true
+                        } else {
+                            return ProbeResult(ok: false, statusCode: nil, route: routeName, latencyMs: elapsedMs(), message: "自定义 API 反代连接超时或无法访问")
+                        }
                     }
-                    return ProbeResult(ok: false, statusCode: nil, route: "自定义反代", latencyMs: elapsedMs(), message: "自定义 API 反代未返回有效响应")
+                    if let http = resolvedHttp {
+                        let ms = elapsedMs()
+                        let effectiveRoute = usedDohOnBuiltInEdge ? "内置 DoH (api.tmdb.org)" : routeName
+                        if (200...299).contains(http.statusCode) {
+                            self.recordSuccess(for: .api)
+                            return ProbeResult(ok: true, statusCode: http.statusCode, route: effectiveRoute, latencyMs: ms, message: "自定义 API 反代连通正常（HTTP \(http.statusCode)）")
+                        }
+                        if http.statusCode == 401 && isBuiltInApiEdge && trimmedKey.isEmpty && !Self.hasCustomProtocolClasses(session) {
+                            let keylessOk = await self.probeBuiltInKeylessCinemetaCatalog(session: session)
+                            self.recordReachableHttpResponse(for: .api)
+                            if keylessOk {
+                                return ProbeResult(
+                                    ok: true,
+                                    statusCode: 200,
+                                    route: "\(effectiveRoute) + 免 Key 图库",
+                                    latencyMs: elapsedMs(),
+                                    message: "内置加速边缘与免 Key 图库连通正常"
+                                )
+                            }
+                        }
+                        if http.statusCode == 401 {
+                            let hint = trimmedKey.isEmpty
+                                ? "API 反代已连通，但上游返回 401：请填写个人 TMDB API Key，或确认反代服务端已自动注入密钥"
+                                : "API 反代已连通，但 TMDB API Key 无效（HTTP 401）"
+                            return ProbeResult(ok: false, statusCode: http.statusCode, route: effectiveRoute, latencyMs: ms, message: hint)
+                        }
+                        if http.statusCode == 404 {
+                            return ProbeResult(ok: false, statusCode: http.statusCode, route: effectiveRoute, latencyMs: ms, message: "API 反代返回 HTTP 404，请检查反代是否正确转发 /3/... 路径")
+                        }
+                        return ProbeResult(ok: false, statusCode: http.statusCode, route: effectiveRoute, latencyMs: ms, message: "API 反代返回 HTTP \(http.statusCode)")
+                    }
+                    return ProbeResult(ok: false, statusCode: nil, route: routeName, latencyMs: elapsedMs(), message: "自定义 API 反代未返回有效响应")
                 }
 
                 // Official API: race direct vs DoH vs backup api.tmdb.org
@@ -5109,7 +5594,7 @@ public final class TmdbNetworkCoordinator: @unchecked Sendable {
                 return ProbeResult(ok: false, statusCode: nil, route: "官方/DoH", latencyMs: ms, message: "直连与内置 DoH 均超时，建议配置自建 TMDB 反代")
             }
 
-            // Keyless official read-only web mode
+            // Keyless official read-only web mode + built-in dual-stack reverse-proxy & Cinemeta artwork channel
             guard let webUrl = Self.makeOfficialWebUrl(
                 path: "/search",
                 queryItems: [
@@ -5154,15 +5639,71 @@ public final class TmdbNetworkCoordinator: @unchecked Sendable {
                 }
                 return firstSeen
             }
-            let ms = elapsedMs()
             if let webRes = webRes, webRes.ok {
+                let ms = elapsedMs()
                 self.recordSuccess(for: .api)
                 if webRes.route.contains("DoH") && !self.networkCoordinator.isVpnOrProxyActive {
                     self.setPreferFallbackRouteForWebHost(true)
                 }
                 return ProbeResult(ok: true, statusCode: webRes.code, route: webRes.route, latencyMs: ms, message: "免 Key 网页通道连通正常（\(webRes.route)）")
             }
-            return ProbeResult(ok: false, statusCode: webRes?.code, route: "免 Key 网页/DoH", latencyMs: ms, message: "免 Key 网页与 DoH 均受阻，建议填写个人 API Key 与反代")
+
+            // When www.themoviedb.org enforces browser PoW (HTTP 403), verify built-in `api.tmdb.org` edge + keyless Cinemeta catalog
+            if !Self.hasCustomProtocolClasses(session),
+               let edgeUrl = URL(string: "https://\(Self.officialApiBackupHost)/3/configuration")
+            {
+                var edgeReq = URLRequest(url: edgeUrl, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: Self.noVpnDirectProbeTimeoutSeconds)
+                edgeReq.httpMethod = "GET"
+                edgeReq.setValue(Self.desktopUserAgent, forHTTPHeaderField: "User-Agent")
+                edgeReq.setValue("application/json", forHTTPHeaderField: "Accept")
+                let edgeReqCopy = edgeReq
+
+                async let keylessCatalogOk = self.probeBuiltInKeylessCinemetaCatalog(session: session)
+                async let edgeReachableRoute: String? = { [self] in
+                    if let (_, resp) = try? await Self.performTimedRequest(edgeReqCopy, session: session, timeoutSeconds: Self.noVpnDirectProbeTimeoutSeconds),
+                       let http = resp as? HTTPURLResponse,
+                       (200...499).contains(http.statusCode)
+                    {
+                        return "api.tmdb.org 直连"
+                    }
+                    if canUseDoh,
+                       let (_, dohHttp) = await self.fetchViaDohFallback(
+                           request: edgeReqCopy,
+                           host: Self.officialApiBackupHost,
+                           connectTimeoutSeconds: Self.dohFallbackTimeoutSeconds
+                       ),
+                       (200...499).contains(dohHttp.statusCode)
+                    {
+                        return "api.tmdb.org DoH"
+                    }
+                    return nil
+                }()
+
+                let (catalogOk, edgeRoute) = await (keylessCatalogOk, edgeReachableRoute)
+                if catalogOk || edgeRoute != nil {
+                    self.recordReachableHttpResponse(for: .api)
+                    if let edgeRoute = edgeRoute, edgeRoute.contains("DoH"), !self.networkCoordinator.isVpnOrProxyActive {
+                        self.setPreferFallbackRoute(true, for: .api)
+                    }
+                    let combinedRoute: String
+                    if let edgeRoute = edgeRoute, catalogOk {
+                        combinedRoute = "内置双栈反代 (\(edgeRoute)) + 免 Key 图库"
+                    } else if let edgeRoute = edgeRoute {
+                        combinedRoute = "内置双栈反代 (\(edgeRoute))"
+                    } else {
+                        combinedRoute = "内置免 Key 图库"
+                    }
+                    return ProbeResult(
+                        ok: true,
+                        statusCode: 200,
+                        route: combinedRoute,
+                        latencyMs: elapsedMs(),
+                        message: "内置双栈反代与免 Key 图库连通正常（\(combinedRoute)）"
+                    )
+                }
+            }
+
+            return ProbeResult(ok: false, statusCode: webRes?.code, route: "免 Key 网页/DoH", latencyMs: elapsedMs(), message: "免 Key 网页与 DoH 均受阻，建议填写个人 API Key 与反代")
         }()
 
         async let imageProbe: ProbeResult = { [self] in
@@ -5175,27 +5716,46 @@ public final class TmdbNetworkCoordinator: @unchecked Sendable {
             }
 
             if hasCustomImg {
+                let targetHost = targetUrl.host?.lowercased() ?? ""
+                let isBuiltInImgEdge = (targetHost == Self.officialImageBackupHost)
+                let routeName = isBuiltInImgEdge ? "内置加速图床 (media.themoviedb.org)" : "自定义图床反代"
                 var req = URLRequest(url: targetUrl, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: Self.customMirrorTimeoutSeconds)
                 req.httpMethod = "GET"
                 req.setValue(Self.desktopUserAgent, forHTTPHeaderField: "User-Agent")
                 req.setValue("image/png,image/webp,image/*;q=0.8", forHTTPHeaderField: "Accept")
+                var resolvedHttp: HTTPURLResponse?
+                var usedDohOnBuiltInImgEdge = false
                 do {
                     let (_, resp) = try await Self.performTimedRequest(req, session: session, timeoutSeconds: Self.customMirrorTimeoutSeconds)
-                    if let http = resp as? HTTPURLResponse {
-                        let ms = elapsedMs()
-                        if (200...299).contains(http.statusCode) || http.statusCode == 404 {
-                            self.recordReachableHttpResponse(for: .image)
-                            let msg = http.statusCode == 404
-                                ? "图片反代已连通（探针 HTTP 404，TCP/TLS 正常）"
-                                : "图片反代连通正常（HTTP \(http.statusCode)）"
-                            return ProbeResult(ok: true, statusCode: http.statusCode, route: "自定义图床反代", latencyMs: ms, message: msg)
-                        }
-                        return ProbeResult(ok: false, statusCode: http.statusCode, route: "自定义图床反代", latencyMs: ms, message: "图片反代异常（HTTP \(http.statusCode)）")
-                    }
+                    resolvedHttp = resp as? HTTPURLResponse
                 } catch {
-                    return ProbeResult(ok: false, statusCode: nil, route: "自定义图床反代", latencyMs: elapsedMs(), message: "自定义图片反代超时或无法访问")
+                    if isBuiltInImgEdge,
+                       canUseDoh,
+                       let (_, dohHttp) = await self.fetchViaDohFallback(
+                           request: req,
+                           host: Self.officialImageBackupHost,
+                           connectTimeoutSeconds: Self.dohFallbackTimeoutSeconds
+                       )
+                    {
+                        resolvedHttp = dohHttp
+                        usedDohOnBuiltInImgEdge = true
+                    } else {
+                        return ProbeResult(ok: false, statusCode: nil, route: routeName, latencyMs: elapsedMs(), message: "自定义图片反代超时或无法访问")
+                    }
                 }
-                return ProbeResult(ok: false, statusCode: nil, route: "自定义图床反代", latencyMs: elapsedMs(), message: "自定义图片反代未返回有效响应")
+                if let http = resolvedHttp {
+                    let ms = elapsedMs()
+                    let effectiveRoute = usedDohOnBuiltInImgEdge ? "内置 DoH (media.themoviedb.org)" : routeName
+                    if (200...299).contains(http.statusCode) || http.statusCode == 404 {
+                        self.recordReachableHttpResponse(for: .image)
+                        let msg = http.statusCode == 404
+                            ? "图片反代已连通（探针 HTTP 404，TCP/TLS 正常）"
+                            : "图片反代连通正常（HTTP \(http.statusCode)）"
+                        return ProbeResult(ok: true, statusCode: http.statusCode, route: effectiveRoute, latencyMs: ms, message: msg)
+                    }
+                    return ProbeResult(ok: false, statusCode: http.statusCode, route: effectiveRoute, latencyMs: ms, message: "图片反代异常（HTTP \(http.statusCode)）")
+                }
+                return ProbeResult(ok: false, statusCode: nil, route: routeName, latencyMs: elapsedMs(), message: "自定义图片反代未返回有效响应")
             }
 
             var req = URLRequest(url: targetUrl, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: Self.noVpnDirectProbeTimeoutSeconds)
@@ -5383,6 +5943,24 @@ public final class TmdbNetworkCoordinator: @unchecked Sendable {
         return false
     }
 
+    private static func extractRedirectLocation(from response: HTTPURLResponse) -> String? {
+        if let loc = response.value(forHTTPHeaderField: "Location")?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !loc.isEmpty
+        {
+            return loc
+        }
+        for (k, v) in response.allHeaderFields {
+            if let keyStr = k as? String,
+               keyStr.caseInsensitiveCompare("Location") == .orderedSame,
+               let valStr = (v as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !valStr.isEmpty
+            {
+                return valStr
+            }
+        }
+        return nil
+    }
+
     private func fetchViaDohFallback(
         request: URLRequest,
         host: String,
@@ -5390,28 +5968,87 @@ public final class TmdbNetworkCoordinator: @unchecked Sendable {
     ) async -> (Data, HTTPURLResponse)? {
         guard !Task.isCancelled else { return nil }
         let resolver = self.dohResolver
-        // Step 1: DoH resolution has its own independent bounded 1.5s cap (`DohResolver.dohOnlyTotalCapSeconds`).
-        let ips = await resolver.resolveViaDohOnly(host: host)
-        guard !ips.isEmpty, !Task.isCancelled else { return nil }
+        var currentRequest = request
+        var currentHost = host.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !currentHost.isEmpty else { return nil }
 
-        // Step 2: Direct-IP TLS/HTTP fetch gets its full dedicated connect/read timeout budget.
-        let timeoutNs = UInt64(max(0.2, connectTimeoutSeconds) * 1_000_000_000)
-        return await withTaskGroup(of: (Data, HTTPURLResponse)?.self) { group in
-            group.addTask {
-                try? await resolver.fetchOverResolvedIp(
-                    request: request,
-                    ips: ips,
-                    timeoutSeconds: connectTimeoutSeconds
-                )
-            }
-            group.addTask {
-                try? await Task.sleep(nanoseconds: timeoutNs)
-                return nil
-            }
-            defer { group.cancelAll() }
-            guard let first = await group.next() else { return nil }
-            return first
+        var visitedUrls: Set<String> = []
+        if let initialAbs = currentRequest.url?.absoluteString, !initialAbs.isEmpty {
+            visitedUrls.insert(initialAbs)
         }
+
+        // Follow up to 2 HTTP 301/302/303/307/308 redirects across DoH-resolved hosts
+        // (e.g. `media.themoviedb.org/t/p/...` -> 301 `Location: https://image.tmdb.org/t/p/...`).
+        for _ in 0...2 {
+            guard !Task.isCancelled else { return nil }
+            let ips = await resolver.resolveViaDohOnly(host: currentHost)
+            guard !ips.isEmpty, !Task.isCancelled else { return nil }
+
+            let reqSnapshot = currentRequest
+            let timeoutNs = UInt64(max(0.2, connectTimeoutSeconds) * 1_000_000_000)
+            let hopResult: (Data, HTTPURLResponse)? = await withTaskGroup(of: (Data, HTTPURLResponse)?.self) { group in
+                group.addTask {
+                    try? await resolver.fetchOverResolvedIp(
+                        request: reqSnapshot,
+                        ips: ips,
+                        timeoutSeconds: connectTimeoutSeconds
+                    )
+                }
+                group.addTask {
+                    try? await Task.sleep(nanoseconds: timeoutNs)
+                    return nil
+                }
+                defer { group.cancelAll() }
+                guard let first = await group.next() else { return nil }
+                return first
+            }
+
+            guard let (data, http) = hopResult else { return nil }
+            if [301, 302, 303, 307, 308].contains(http.statusCode),
+               let rawLocation = Self.extractRedirectLocation(from: http),
+               let nextUrl = URL(string: rawLocation, relativeTo: currentRequest.url)?.absoluteURL,
+               let nextScheme = nextUrl.scheme?.lowercased(),
+               (nextScheme == "https" || nextScheme == "http"),
+               let nextHost = nextUrl.host?.lowercased(),
+               !nextHost.isEmpty
+            {
+                let currentScheme = currentRequest.url?.scheme?.lowercased() ?? "https"
+                guard !(currentScheme == "https" && nextScheme != "https") else {
+                    return nil
+                }
+                guard visitedUrls.insert(nextUrl.absoluteString).inserted else {
+                    return nil
+                }
+                let originChanged = nextHost != currentHost
+                    || nextScheme != currentScheme
+                    || nextUrl.port != currentRequest.url?.port
+                var sanitizedNextUrl = nextUrl
+                if originChanged {
+                    currentRequest.setValue(nil, forHTTPHeaderField: "Authorization")
+                    currentRequest.setValue(nil, forHTTPHeaderField: "Cookie")
+                    let isOfficialTmdbRedirect = nextHost == "themoviedb.org"
+                        || nextHost.hasSuffix(".themoviedb.org")
+                        || nextHost == "tmdb.org"
+                        || nextHost.hasSuffix(".tmdb.org")
+                    if !isOfficialTmdbRedirect,
+                       var comps = URLComponents(url: nextUrl, resolvingAgainstBaseURL: false),
+                       let items = comps.queryItems,
+                       items.contains(where: { $0.name.caseInsensitiveCompare("api_key") == .orderedSame })
+                    {
+                        let filtered = items.filter { $0.name.caseInsensitiveCompare("api_key") != .orderedSame }
+                        comps.queryItems = filtered.isEmpty ? nil : filtered
+                        if let cleanedUrl = comps.url {
+                            sanitizedNextUrl = cleanedUrl
+                        }
+                    }
+                }
+                currentRequest.url = sanitizedNextUrl
+                currentHost = nextHost
+                continue
+            }
+            return (data, http)
+        }
+        return nil
     }
 
     private static func performTimedRequest(

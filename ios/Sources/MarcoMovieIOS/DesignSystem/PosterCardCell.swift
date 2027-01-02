@@ -404,6 +404,47 @@ public final class PosterCardCell: UICollectionViewCell, UIPointerInteractionDel
         subtitleLabel.text = nil
     }
 
+    /// Updates metadata labels (subtitle, top-right badge, bottom-left rating) in-place without
+    /// cancelling an in-flight poster download or snapping an active touch press transform.
+    public func syncEnrichedModel(_ model: PosterCardModel) {
+        guard currentModelID == model.id else {
+            configure(with: model)
+            return
+        }
+        let prevUrl = (lastConfiguredModel?.posterURL ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let nextUrl = (model.posterURL ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        if prevUrl.isEmpty && !nextUrl.isEmpty {
+            configure(with: model)
+            return
+        }
+        lastConfiguredModel = model
+        titleLabel.text = model.title
+        if let subtitle = model.subtitle?.trimmingCharacters(in: .whitespacesAndNewlines), !subtitle.isEmpty {
+            subtitleLabel.text = subtitle
+            subtitleLabel.isHidden = false
+        } else {
+            subtitleLabel.text = nil
+            subtitleLabel.isHidden = true
+        }
+        if let badge = model.badge?.trimmingCharacters(in: .whitespacesAndNewlines), !badge.isEmpty {
+            badgeLabel.text = badge
+            badgeContainerView.isHidden = false
+        } else {
+            badgeContainerView.isHidden = true
+        }
+        let hasRating: Bool
+        if let rating = model.rating?.trimmingCharacters(in: .whitespacesAndNewlines), !rating.isEmpty {
+            ratingLabel.text = rating
+            ratingContainerView.isHidden = false
+            hasRating = true
+        } else {
+            ratingContainerView.isHidden = true
+            hasRating = false
+        }
+        let hasProgress = !progressTrackView.isHidden && currentProgressFraction > 0.005
+        bottomScrimView.isHidden = !(hasProgress || hasRating)
+    }
+
     public func configure(with model: PosterCardModel) {
         let previousModel = lastConfiguredModel
         let isSameModel = (currentModelID == model.id)

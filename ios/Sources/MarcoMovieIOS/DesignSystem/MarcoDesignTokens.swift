@@ -91,11 +91,13 @@ public enum MarcoColors {
         dark: UIColor(red: 0.043, green: 0.047, blue: 0.063, alpha: 0.84)
     )
 
-    /// Primary solid CTA fill: deep obsidian in Light Mode, pure Apple TV+ white in Dark Mode.
+    /// Primary solid CTA fill: blue in Light Mode, pure Apple TV+ white in Dark Mode.
     public static let primaryActionFill: UIColor = dynamic(
-        light: UIColor(red: 0.078, green: 0.082, blue: 0.106, alpha: 1.0),
+        light: UIColor(red: 0.0, green: 0.36, blue: 0.79, alpha: 1.0),
         dark: UIColor(red: 0.988, green: 0.988, blue: 0.996, alpha: 1.0)
     )
+
+    public static let playbackActionFill = UIColor(red: 0.0, green: 0.38, blue: 0.86, alpha: 1)
 
     /// Primary solid CTA foreground contrasting with `primaryActionFill`.
     public static let primaryActionForeground: UIColor = dynamic(
@@ -119,6 +121,12 @@ public enum MarcoColors {
     public static let posterPlaceholderBase: UIColor = dynamic(
         light: UIColor(red: 0.898, green: 0.902, blue: 0.925, alpha: 1.0),
         dark: UIColor(red: 0.102, green: 0.114, blue: 0.149, alpha: 1.0)
+    )
+
+    /// Privacy Space semantic violet accent matching HarmonyOS privacy isolation notice.
+    public static let privacyAccent: UIColor = dynamic(
+        light: UIColor(red: 0.490, green: 0.270, blue: 0.880, alpha: 1.0),
+        dark: UIColor(red: 0.650, green: 0.460, blue: 0.980, alpha: 1.0)
     )
 }
 
@@ -234,6 +242,11 @@ public enum MarcoTypography {
         scaledFont(size: 11.5, weight: .medium, textStyle: .caption1, maximumPointSize: 15)
     }
 
+    /// Emphasized compact caption / action link.
+    public static var captionSemibold: UIFont {
+        scaledFont(size: 12.0, weight: .semibold, textStyle: .caption1, maximumPointSize: 16)
+    }
+
     /// Badge pill text.
     public static var badge: UIFont {
         scaledFont(size: 11.0, weight: .semibold, textStyle: .caption2, maximumPointSize: 14)
@@ -297,6 +310,7 @@ public enum MarcoSymbols {
         "captions.bubble.fill": "text.bubble.fill",
         "tv.and.mediabox": "tv.fill",
         "arrow.triangle.branch": "arrow.branch",
+        "chart.bar.xaxis": "chart.bar",
     ]
 
     /// Creates an SF Symbol image with iOS 15+ hierarchical/palette rendering, iOS 14 fallback,
@@ -587,15 +601,15 @@ public final class MarcoThemeManager {
 
 // MARK: - Adaptive Primary & Secondary Glass CTA Buttons
 
-/// Apple TV+ / Infuse primary action button:
-/// Pure solid white (on dark / hero backdrops) or obsidian (on light canvas), with optional iOS 26 `.prominentGlass()`,
-/// iOS 15+ `UIButton.Configuration`, clean iOS 14 fallback, spring press physics, and iPad `UIPointerInteraction`.
+/// Uses UIKit's prominent glass when available, with a solid color fallback.
 public final class MarcoPrimaryButton: UIButton, UIPointerInteractionDelegate {
     public enum Appearance {
-        /// Adapts cleanly to canvas polarity (obsidian in Light Mode, pure white in Dark Mode).
+        /// Blue on a light canvas and white on a dark canvas.
         case adaptiveSolid
-        /// Pure solid white pill for dark cinema hero overlays (Apple TV+ signature CTA).
+        /// White action over a dark cinema backdrop.
         case heroWhite
+        /// Always distinguish the primary play action from neutral controls on poster artwork.
+        case playback
         /// Uses native iOS 26 `.prominentGlass()` when available, falling back to `adaptiveSolid`.
         case prominentGlass
     }
@@ -609,7 +623,7 @@ public final class MarcoPrimaryButton: UIButton, UIPointerInteractionDelegate {
     public init(
         title: String,
         symbolName: String? = nil,
-        appearance: Appearance = .adaptiveSolid,
+        appearance: Appearance = .prominentGlass,
         isPill: Bool = true
     ) {
         self.appearanceStyle = appearance
@@ -637,6 +651,10 @@ public final class MarcoPrimaryButton: UIButton, UIPointerInteractionDelegate {
         setContentCompressionResistancePriority(.required, for: .horizontal)
         setContentHuggingPriority(.required, for: .horizontal)
         addInteraction(UIPointerInteraction(delegate: self))
+        NotificationCenter.default.addObserver(
+            self, selector: #selector(rebuildAppearance),
+            name: UIAccessibility.reduceTransparencyStatusDidChangeNotification, object: nil
+        )
         rebuildAppearance()
     }
 
@@ -667,16 +685,15 @@ public final class MarcoPrimaryButton: UIButton, UIPointerInteractionDelegate {
         updateHeroElevationShadow()
     }
 
+    private var usesNativeGlass: Bool {
+        appearanceStyle != .adaptiveSolid && MarcoGlassSurfaceView.usesNativeGlass26()
+    }
+
     public override func layoutSubviews() {
         super.layoutSubviews()
+        if usesNativeGlass { return }
         let cornerRadius: CGFloat
         if pillCornerMode {
-            #if compiler(>=6.2)
-            if #available(iOS 26.0, *), appearanceStyle == .prominentGlass {
-                updateHeroElevationShadow()
-                return
-            }
-            #endif
             cornerRadius = bounds.height * 0.5
             layer.cornerRadius = cornerRadius
             layer.cornerCurve = .continuous
@@ -700,7 +717,7 @@ public final class MarcoPrimaryButton: UIButton, UIPointerInteractionDelegate {
     }
 
     private func updateHeroElevationShadow(cornerRadius: CGFloat? = nil) {
-        guard appearanceStyle == .heroWhite, !isInsideGlassContainer else {
+        guard !usesNativeGlass, appearanceStyle == .heroWhite, !isInsideGlassContainer else {
             if layer.shadowOpacity > 0 {
                 layer.shadowOpacity = 0
                 layer.shadowPath = nil
@@ -722,6 +739,7 @@ public final class MarcoPrimaryButton: UIButton, UIPointerInteractionDelegate {
 
     public override var isHighlighted: Bool {
         didSet {
+            if usesNativeGlass { return }
             guard !UIAccessibility.isReduceMotionEnabled else {
                 alpha = isHighlighted ? 0.82 : 1.0
                 return
@@ -751,6 +769,8 @@ public final class MarcoPrimaryButton: UIButton, UIPointerInteractionDelegate {
 
     private func resolvedColors() -> (fill: UIColor, foreground: UIColor) {
         switch appearanceStyle {
+        case .playback:
+            return (MarcoColors.playbackActionFill, .white)
         case .heroWhite:
             return (
                 UIColor.white,
@@ -761,7 +781,7 @@ public final class MarcoPrimaryButton: UIButton, UIPointerInteractionDelegate {
         }
     }
 
-    private func rebuildAppearance() {
+    @objc private func rebuildAppearance() {
         let colors = resolvedColors()
         let symbol = currentSymbolName.flatMap {
             MarcoSymbols.image($0, pointSize: 15, weight: .semibold)
@@ -772,8 +792,10 @@ public final class MarcoPrimaryButton: UIButton, UIPointerInteractionDelegate {
             attrTitle.font = MarcoTypography.bodySemibold
 
             #if compiler(>=6.2)
-            if #available(iOS 26.0, *), appearanceStyle == .prominentGlass {
+            if #available(iOS 26.0, *), usesNativeGlass {
+                updateHeroElevationShadow()
                 var cfg = UIButton.Configuration.prominentGlass()
+                if appearanceStyle == .playback { tintColor = colors.fill }
                 cfg.attributedTitle = attrTitle
                 cfg.titleLineBreakMode = .byTruncatingTail
                 cfg.image = symbol
@@ -845,6 +867,12 @@ public final class MarcoSecondaryGlassButton: UIButton, UIPointerInteractionDele
         case onDarkBackdrop
     }
 
+    /// Keep custom lettering when native glass, fallback styling or Dynamic Type changes.
+    var titleFontProvider: (() -> UIFont)? {
+        didSet { rebuildAppearance() }
+    }
+    private var resolvedTitleFont: UIFont { titleFontProvider?() ?? MarcoTypography.bodySemibold }
+
     private var tone: Tone
     private var currentTitleText: String
     private var currentSymbolName: String?
@@ -882,7 +910,10 @@ public final class MarcoSecondaryGlassButton: UIButton, UIPointerInteractionDele
         setContentCompressionResistancePriority(.required, for: .horizontal)
         setContentHuggingPriority(.required, for: .horizontal)
         addInteraction(UIPointerInteraction(delegate: self))
-        ensureFallbackBlurBackdropIfNeeded()
+        NotificationCenter.default.addObserver(
+            self, selector: #selector(rebuildAppearance),
+            name: UIAccessibility.reduceTransparencyStatusDidChangeNotification, object: nil
+        )
         rebuildAppearance()
     }
 
@@ -902,15 +933,15 @@ public final class MarcoSecondaryGlassButton: UIButton, UIPointerInteractionDele
             return
         }
         if blurBackdropView == nil {
-            let effectView = UIVisualEffectView(effect: UIBlurEffect(style: .systemUltraThinMaterialDark))
-            effectView.overrideUserInterfaceStyle = .dark
-            effectView.backgroundColor = MarcoGlassSurfaceView.fallbackSmokedFillColor
+            let effectView = UIVisualEffectView(effect: nil)
             effectView.isUserInteractionEnabled = false
             effectView.layer.cornerCurve = .continuous
             effectView.clipsToBounds = true
             insertSubview(effectView, at: 0)
             blurBackdropView = effectView
         }
+        blurBackdropView?.effect = MarcoGlassSurfaceView.makeEffect(for: .ultraThin, isInteractive: false)
+        blurBackdropView?.backgroundColor = MarcoGlassSurfaceView.fallbackFill
     }
 
     public func setContent(title: String, symbolName: String? = nil) {
@@ -920,10 +951,8 @@ public final class MarcoSecondaryGlassButton: UIButton, UIPointerInteractionDele
     }
 
     public func setTone(_ newTone: Tone) {
+        guard tone != newTone else { return }
         tone = newTone
-        blurBackdropView?.removeFromSuperview()
-        blurBackdropView = nil
-        ensureFallbackBlurBackdropIfNeeded()
         rebuildAppearance()
     }
 
@@ -932,7 +961,7 @@ public final class MarcoSecondaryGlassButton: UIButton, UIPointerInteractionDele
         if currentTitleText.isEmpty {
             return CGSize(width: max(base.width, 46), height: max(base.height, 46))
         }
-        let textW = ceil((currentTitleText as NSString).size(withAttributes: [.font: MarcoTypography.bodySemibold]).width)
+        let textW = ceil((currentTitleText as NSString).size(withAttributes: [.font: resolvedTitleFont]).width)
         let iconW: CGFloat = currentSymbolName == nil ? 0 : 24
         let insetsW: CGFloat = 30
         let requiredW = max(92, textW + iconW + insetsW + 6)
@@ -956,6 +985,7 @@ public final class MarcoSecondaryGlassButton: UIButton, UIPointerInteractionDele
 
     public override var isHighlighted: Bool {
         didSet {
+            if usesNativeGlass26 { return }
             guard !UIAccessibility.isReduceMotionEnabled else {
                 alpha = isHighlighted ? 0.78 : 1.0
                 return
@@ -978,18 +1008,17 @@ public final class MarcoSecondaryGlassButton: UIButton, UIPointerInteractionDele
 
     public override func traitCollectionDidChange(_ previousTraitCollection: UITraitCollection?) {
         super.traitCollectionDidChange(previousTraitCollection)
-        if previousTraitCollection?.userInterfaceStyle != traitCollection.userInterfaceStyle {
+        if previousTraitCollection?.userInterfaceStyle != traitCollection.userInterfaceStyle ||
+            (titleFontProvider != nil && previousTraitCollection?.preferredContentSizeCategory != traitCollection.preferredContentSizeCategory) {
             rebuildAppearance()
         }
     }
 
-    private func resolvedForeground() -> UIColor {
-        .white
-    }
-
-    private func rebuildAppearance() {
-        overrideUserInterfaceStyle = .dark
-        let foreground = resolvedForeground()
+    @objc private func rebuildAppearance() {
+        let style: UIUserInterfaceStyle = tone == .onDarkBackdrop ? .dark : .unspecified
+        if overrideUserInterfaceStyle != style { overrideUserInterfaceStyle = style }
+        ensureFallbackBlurBackdropIfNeeded()
+        let foreground: UIColor = tone == .onDarkBackdrop ? .white : .label
         let symbol = currentSymbolName.flatMap {
             MarcoSymbols.image($0, pointSize: 15, weight: .semibold)
         }
@@ -999,7 +1028,7 @@ public final class MarcoSecondaryGlassButton: UIButton, UIPointerInteractionDele
             var attrTitle: AttributedString?
             if !isIconOnly {
                 var attr = AttributedString(currentTitleText)
-                attr.font = MarcoTypography.bodySemibold
+                attr.font = resolvedTitleFont
                 attrTitle = attr
             }
 
@@ -1011,12 +1040,11 @@ public final class MarcoSecondaryGlassButton: UIButton, UIPointerInteractionDele
                 cfg.image = symbol
                 cfg.imagePadding = isIconOnly ? 0 : 6
                 cfg.baseForegroundColor = foreground
-                cfg.baseBackgroundColor = MarcoGlassSurfaceView.smokedTintColor
                 cfg.cornerStyle = pillCornerMode ? .capsule : .large
                 cfg.contentInsets = isIconOnly
                     ? NSDirectionalEdgeInsets(top: 11, leading: 11, bottom: 11, trailing: 11)
                     : NSDirectionalEdgeInsets(top: 11, leading: 14, bottom: 11, trailing: 14)
-                self.backgroundColor = MarcoGlassSurfaceView.nativeGlassContentVeilColor
+                self.backgroundColor = .clear
                 self.configuration = cfg
                 self.cornerConfiguration = pillCornerMode
                     ? .capsule()
@@ -1037,13 +1065,13 @@ public final class MarcoSecondaryGlassButton: UIButton, UIPointerInteractionDele
                 ? NSDirectionalEdgeInsets(top: 11, leading: 11, bottom: 11, trailing: 11)
                 : NSDirectionalEdgeInsets(top: 11, leading: 14, bottom: 11, trailing: 14)
             self.configuration = cfg
-            applyHairlineBorder(color: MarcoGlassSurfaceView.fallbackHairlineBorderColor)
+            applyHairlineBorder(color: MarcoColors.elevatedHairline)
             invalidateIntrinsicContentSize()
         } else {
             tintColor = foreground
             setTitleColor(foreground, for: .normal)
             setTitle(isIconOnly ? nil : currentTitleText, for: .normal)
-            titleLabel?.font = MarcoTypography.bodySemibold
+            titleLabel?.font = resolvedTitleFont
             titleLabel?.numberOfLines = 1
             titleLabel?.lineBreakMode = .byTruncatingTail
             setImage(symbol, for: .normal)
@@ -1057,7 +1085,7 @@ public final class MarcoSecondaryGlassButton: UIButton, UIPointerInteractionDele
                 imageEdgeInsets = .zero
                 titleEdgeInsets = .zero
             }
-            applyHairlineBorder(color: MarcoGlassSurfaceView.fallbackHairlineBorderColor)
+            applyHairlineBorder(color: MarcoColors.elevatedHairline)
             invalidateIntrinsicContentSize()
         }
     }
@@ -1068,5 +1096,418 @@ public final class MarcoSecondaryGlassButton: UIButton, UIPointerInteractionDele
     ) -> UIPointerStyle? {
         let preview = UITargetedPreview(view: self)
         return UIPointerStyle(effect: .lift(preview))
+    }
+}
+
+// MARK: - Calibrated Cubic-Bézier, Spring Layout Reflow & Micro-Interaction Primitives
+
+public enum MarcoMotion {
+    /// Crisp launch with smooth deceleration tail: cubic-bezier(0.22, 1.0, 0.36, 1.0).
+    public static let snappyControlPoints = (c1: CGPoint(x: 0.22, y: 1.0), c2: CGPoint(x: 0.36, y: 1.0))
+    /// Fast initial displacement with long settle: cubic-bezier(0.16, 1.0, 0.30, 1.0).
+    public static let expoOutControlPoints = (c1: CGPoint(x: 0.16, y: 1.0), c2: CGPoint(x: 0.30, y: 1.0))
+
+    public static var snappyTimingFunction: CAMediaTimingFunction {
+        CAMediaTimingFunction(controlPoints: 0.22, 1.0, 0.36, 1.0)
+    }
+
+    public static var expoOutTimingFunction: CAMediaTimingFunction {
+        CAMediaTimingFunction(controlPoints: 0.16, 1.0, 0.30, 1.0)
+    }
+
+    /// Physical spring animation for layout reflow (pane resize, sliding thumb, card expansion).
+    public static func animateSpring(
+        duration: TimeInterval = 0.36,
+        dampingRatio: CGFloat = 0.84,
+        animations: @escaping () -> Void,
+        completion: ((Bool) -> Void)? = nil
+    ) {
+        if UIAccessibility.isReduceMotionEnabled {
+            animations()
+            completion?(true)
+            return
+        }
+        let timing = UISpringTimingParameters(dampingRatio: dampingRatio, initialVelocity: CGVector(dx: 0.2, dy: 0.2))
+        let animator = UIViewPropertyAnimator(duration: duration, timingParameters: timing)
+        animator.isUserInteractionEnabled = true
+        animator.addAnimations(animations)
+        if let completion = completion {
+            animator.addCompletion { pos in completion(pos == .end) }
+        }
+        animator.startAnimation()
+    }
+
+    /// Two-control-point cubic-bezier animation respecting Reduce Motion.
+    public static func animateBezier(
+        duration: TimeInterval = 0.28,
+        controlPoint1: CGPoint = CGPoint(x: 0.22, y: 1.0),
+        controlPoint2: CGPoint = CGPoint(x: 0.36, y: 1.0),
+        animations: @escaping () -> Void,
+        completion: ((Bool) -> Void)? = nil
+    ) {
+        if UIAccessibility.isReduceMotionEnabled {
+            animations()
+            completion?(true)
+            return
+        }
+        let animator = UIViewPropertyAnimator(
+            duration: duration,
+            controlPoint1: controlPoint1,
+            controlPoint2: controlPoint2,
+            animations: animations
+        )
+        animator.isUserInteractionEnabled = true
+        if let completion = completion {
+            animator.addCompletion { pos in completion(pos == .end) }
+        }
+        animator.startAnimation()
+    }
+
+    public static func animateBezier(
+        duration: TimeInterval = 0.28,
+        curve: (c1: CGPoint, c2: CGPoint),
+        animations: @escaping () -> Void,
+        completion: ((Bool) -> Void)? = nil
+    ) {
+        animateBezier(
+            duration: duration,
+            controlPoint1: curve.c1,
+            controlPoint2: curve.c2,
+            animations: animations,
+            completion: completion
+        )
+    }
+
+    /// Subtle staggered entrance for hero headers and Bento cards without stealing focus.
+    public static func staggeredEntrance(_ views: [UIView], delayStep: TimeInterval = 0.035) {
+        guard !UIAccessibility.isReduceMotionEnabled else { return }
+        for (idx, view) in views.enumerated() {
+            view.alpha = 0
+            view.transform = CGAffineTransform(translationX: 0, y: 8)
+            DispatchQueue.main.asyncAfter(deadline: .now() + Double(idx) * delayStep) { [weak view] in
+                guard let view = view else { return }
+                animateBezier(duration: 0.30, animations: {
+                    view.alpha = 1
+                    view.transform = .identity
+                })
+            }
+        }
+    }
+}
+
+/// Tabular monospaced rolling number view with pinned unit/percent alignment.
+public final class MarcoRollingNumberView: UIView {
+    public let valueLabel = UILabel()
+    public let suffixLabel = UILabel()
+    private let rowStack = UIStackView()
+    private var currentNumericValue: Double = 0
+    private var hasInitialValue = false
+
+    public init(
+        font: UIFont = MarcoTypography.statNumber,
+        suffixFont: UIFont = MarcoTypography.caption,
+        textColor: UIColor = MarcoColors.primaryText,
+        suffixColor: UIColor = MarcoColors.secondaryText,
+        alignment: UIStackView.Alignment = .lastBaseline
+    ) {
+        super.init(frame: .zero)
+        isUserInteractionEnabled = false
+        valueLabel.font = font
+        valueLabel.textColor = textColor
+        valueLabel.textAlignment = .center
+        valueLabel.setContentCompressionResistancePriority(.required, for: .horizontal)
+        valueLabel.setContentCompressionResistancePriority(.required, for: .vertical)
+        valueLabel.setContentHuggingPriority(.required, for: .vertical)
+
+        suffixLabel.font = suffixFont
+        suffixLabel.textColor = suffixColor
+        suffixLabel.isHidden = true
+        suffixLabel.setContentCompressionResistancePriority(.required, for: .horizontal)
+        suffixLabel.setContentCompressionResistancePriority(.required, for: .vertical)
+        suffixLabel.setContentHuggingPriority(.required, for: .vertical)
+
+        setContentHuggingPriority(.required, for: .vertical)
+        setContentCompressionResistancePriority(.required, for: .vertical)
+
+        rowStack.translatesAutoresizingMaskIntoConstraints = false
+        rowStack.axis = .horizontal
+        rowStack.spacing = 2
+        rowStack.alignment = alignment
+        rowStack.addArrangedSubview(valueLabel)
+        rowStack.addArrangedSubview(suffixLabel)
+        addSubview(rowStack)
+
+        NSLayoutConstraint.activate([
+            rowStack.topAnchor.constraint(equalTo: topAnchor),
+            rowStack.bottomAnchor.constraint(equalTo: bottomAnchor),
+            rowStack.centerXAnchor.constraint(equalTo: centerXAnchor),
+            rowStack.leadingAnchor.constraint(greaterThanOrEqualTo: leadingAnchor),
+            rowStack.trailingAnchor.constraint(lessThanOrEqualTo: trailingAnchor),
+        ])
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    public func setValue(_ integerValue: Int, suffix: String = "", animated: Bool = true) {
+        setValue("\(integerValue)", numericValue: Double(integerValue), suffix: suffix, animated: animated)
+    }
+
+    public func setValue(
+        _ formattedValue: String,
+        numericValue: Double,
+        suffix: String = "",
+        animated: Bool = true
+    ) {
+        let cleanSuffix = suffix.trimmingCharacters(in: .whitespacesAndNewlines)
+        suffixLabel.text = cleanSuffix
+        suffixLabel.isHidden = cleanSuffix.isEmpty
+        accessibilityLabel = cleanSuffix.isEmpty ? formattedValue : "\(formattedValue)\(cleanSuffix)"
+
+        let previousText = valueLabel.text ?? ""
+        let ascending = numericValue >= currentNumericValue
+        currentNumericValue = numericValue
+        valueLabel.text = formattedValue
+
+        guard hasInitialValue, animated, previousText != formattedValue, !UIAccessibility.isReduceMotionEnabled else {
+            hasInitialValue = true
+            return
+        }
+        let transition = CATransition()
+        transition.type = .push
+        transition.subtype = ascending ? .fromTop : .fromBottom
+        transition.duration = 0.24
+        transition.timingFunction = MarcoMotion.snappyTimingFunction
+        valueLabel.layer.add(transition, forKey: "marco.numberRoll")
+    }
+}
+
+/// UIKit owns selection, tracking, VoiceOver and the animated segment indicator.
+public final class MarcoGlassSegmentedBar: UIControl {
+    public enum TrackStyle: Equatable, Sendable {
+        case rounded
+        case floatingCapsule
+    }
+
+    public static let preferredHeight: CGFloat = 38
+    private let segments: UISegmentedControl
+    private let titles: [String]
+    public var selectedIndex: Int { segments.selectedSegmentIndex }
+    public var onSelectionChanged: ((Int) -> Void)?
+
+    public override var intrinsicContentSize: CGSize {
+        CGSize(width: UIView.noIntrinsicMetric, height: Self.preferredHeight)
+    }
+
+    public init(titles: [String], trackStyle: TrackStyle = .rounded) {
+        self.titles = titles
+        self.segments = UISegmentedControl(items: titles)
+        super.init(frame: .zero)
+        setContentHuggingPriority(.required, for: .vertical)
+        setContentCompressionResistancePriority(.required, for: .vertical)
+        segments.accessibilityIdentifier = trackStyle == .floatingCapsule
+            ? "marco.library.segments" : "marco.viewing.segments"
+        if !titles.isEmpty { segments.selectedSegmentIndex = 0 }
+        segments.addTarget(self, action: #selector(selectionChanged), for: .valueChanged)
+        segments.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(segments)
+        NSLayoutConstraint.activate([
+            segments.leadingAnchor.constraint(equalTo: leadingAnchor),
+            segments.trailingAnchor.constraint(equalTo: trailingAnchor),
+            segments.centerYAnchor.constraint(equalTo: centerYAnchor),
+        ])
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) { fatalError() }
+
+    public func updateBadges(_ badges: [String?]) {
+        for (index, title) in titles.enumerated() {
+            let badge = badges.indices.contains(index) ? badges[index] : nil
+            let label = badge.flatMap { $0.isEmpty ? nil : title + " " + $0 } ?? title
+            if segments.titleForSegment(at: index) != label {
+                segments.setTitle(label, forSegmentAt: index)
+            }
+        }
+    }
+
+    public func setSelectedIndex(_ index: Int, animated: Bool) {
+        guard !titles.isEmpty else { return }
+        let next = min(max(index, 0), titles.count - 1)
+        guard next != selectedIndex else { return }
+        let change = { self.segments.selectedSegmentIndex = next }
+        if animated && !UIAccessibility.isReduceMotionEnabled {
+            change()
+        } else {
+            UIView.performWithoutAnimation(change)
+        }
+    }
+
+    @objc private func selectionChanged() {
+        guard titles.indices.contains(selectedIndex) else { return }
+        MarcoHaptics.selection()
+        sendActions(for: .valueChanged)
+        onSelectionChanged?(selectedIndex)
+    }
+}
+
+/// Tactile micro-interaction pill button supporting spring press, centered loading state, and completion checkmark bounce.
+public final class MarcoAsyncActionPillButton: UIControl {
+    private let iconView = UIImageView()
+    private let spinner = UIActivityIndicatorView(style: .medium)
+    private let titleLabel = UILabel()
+    private let stack = UIStackView()
+
+    private var idleTitle: String
+    private var idleSymbol: String
+    private var accentColor: UIColor
+    private var resetTask: Task<Void, Never>?
+
+    public var onTap: (() -> Void)?
+
+    public init(title: String, symbol: String, accent: UIColor = MarcoColors.accentTint) {
+        self.idleTitle = title
+        self.idleSymbol = symbol
+        self.accentColor = accent
+        super.init(frame: .zero)
+        setup()
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    deinit {
+        resetTask?.cancel()
+    }
+
+    private func setup() {
+        isAccessibilityElement = true
+        accessibilityTraits = .button
+        setContentHuggingPriority(.required, for: .vertical)
+        setContentCompressionResistancePriority(.required, for: .vertical)
+        backgroundColor = accentColor.withAlphaComponent(0.14)
+        applyContinuousCorners(16)
+        applyHairlineBorder(color: accentColor.withAlphaComponent(0.32))
+
+        iconView.contentMode = .scaleAspectFit
+        iconView.translatesAutoresizingMaskIntoConstraints = false
+        NSLayoutConstraint.activate([
+            iconView.widthAnchor.constraint(equalToConstant: 16),
+            iconView.heightAnchor.constraint(equalToConstant: 16),
+        ])
+
+        spinner.hidesWhenStopped = true
+        spinner.color = accentColor
+        spinner.transform = CGAffineTransform(scaleX: 0.78, y: 0.78)
+        spinner.isHidden = true
+
+        titleLabel.font = UIFont.systemFont(ofSize: 13, weight: .semibold)
+        titleLabel.textColor = accentColor
+        titleLabel.numberOfLines = 1
+        titleLabel.setContentCompressionResistancePriority(.required, for: .horizontal)
+        titleLabel.setContentHuggingPriority(.required, for: .horizontal)
+
+        stack.translatesAutoresizingMaskIntoConstraints = false
+        stack.isUserInteractionEnabled = false
+        stack.axis = .horizontal
+        stack.spacing = 6
+        stack.alignment = .center
+        stack.addArrangedSubview(iconView)
+        stack.addArrangedSubview(spinner)
+        stack.addArrangedSubview(titleLabel)
+        addSubview(stack)
+
+        let preferredHeight = heightAnchor.constraint(equalToConstant: 34)
+        preferredHeight.priority = .defaultHigh
+
+        NSLayoutConstraint.activate([
+            heightAnchor.constraint(greaterThanOrEqualToConstant: 34),
+            preferredHeight,
+            stack.topAnchor.constraint(equalTo: topAnchor, constant: 7),
+            stack.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -7),
+            stack.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 13),
+            stack.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -13),
+        ])
+
+        applyIdleAppearance()
+        addTarget(self, action: #selector(handleTouchUpInside), for: .touchUpInside)
+    }
+
+    private func applyIdleAppearance() {
+        spinner.stopAnimating()
+        spinner.isHidden = true
+        iconView.isHidden = false
+        iconView.image = MarcoSymbols.image(idleSymbol, pointSize: 13.5, weight: .semibold, hierarchicalColor: accentColor)
+        titleLabel.text = idleTitle
+        titleLabel.textColor = accentColor
+        backgroundColor = accentColor.withAlphaComponent(0.14)
+        applyHairlineBorder(color: accentColor.withAlphaComponent(0.32))
+        accessibilityLabel = idleTitle
+    }
+
+    public func updateIdleContent(title: String, symbol: String, accent: UIColor? = nil) {
+        resetTask?.cancel()
+        idleTitle = title
+        idleSymbol = symbol
+        if let accent = accent { accentColor = accent }
+        isUserInteractionEnabled = true
+        applyIdleAppearance()
+    }
+
+    public func setLoading(_ loading: Bool, loadingTitle: String = "生成中…") {
+        resetTask?.cancel()
+        isUserInteractionEnabled = !loading
+        if loading {
+            iconView.isHidden = true
+            spinner.isHidden = false
+            spinner.startAnimating()
+            titleLabel.text = loadingTitle
+            accessibilityLabel = loadingTitle
+        } else {
+            applyIdleAppearance()
+        }
+    }
+
+    public func flashCompleted(title: String = "已完成", symbol: String = "checkmark.circle.fill") {
+        resetTask?.cancel()
+        isUserInteractionEnabled = true
+        spinner.stopAnimating()
+        spinner.isHidden = true
+        iconView.isHidden = false
+        let okColor = MarcoColors.success
+        iconView.image = MarcoSymbols.image(symbol, pointSize: 14, weight: .bold, hierarchicalColor: okColor)
+        titleLabel.text = title
+        titleLabel.textColor = okColor
+        backgroundColor = okColor.withAlphaComponent(0.15)
+        applyHairlineBorder(color: okColor.withAlphaComponent(0.35))
+        accessibilityLabel = title
+        MarcoSymbols.bounce(iconView)
+        MarcoHaptics.success()
+
+        resetTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 1_650_000_000)
+            guard !Task.isCancelled, let self = self else { return }
+            MarcoMotion.animateBezier(duration: 0.22, animations: {
+                self.applyIdleAppearance()
+            })
+        }
+    }
+
+    public override var isHighlighted: Bool {
+        didSet {
+            MarcoMotion.animateSpring(duration: isHighlighted ? 0.14 : 0.26, dampingRatio: 0.78, animations: {
+                self.transform = self.isHighlighted ? CGAffineTransform(scaleX: 0.955, y: 0.955) : .identity
+                self.alpha = self.isHighlighted ? 0.86 : 1.0
+            })
+        }
+    }
+
+    @objc private func handleTouchUpInside() {
+        MarcoHaptics.selection()
+        onTap?()
     }
 }

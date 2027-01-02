@@ -186,13 +186,7 @@ final class DecoderRenderersFactory extends DefaultRenderersFactory {
      */
     static long resolveKeyframeDropThresholdUs(float playbackSpeed, float sourceFps) {
         if (!Float.isNaN(playbackSpeed) && playbackSpeed > 1.15f) {
-            boolean highFps =
-                    (!Float.isNaN(sourceFps) && sourceFps >= 45f)
-                            || (sourceFps <= 0f && playbackSpeed >= 1.5f)
-                            || (!Float.isNaN(sourceFps) && sourceFps * playbackSpeed >= 75f);
-            if (highFps) {
-                return -1_250_000L;
-            }
+            return -1_250_000L;
         }
         return -500_000L;
     }
@@ -300,24 +294,6 @@ final class DecoderRenderersFactory extends DefaultRenderersFactory {
         return false;
     }
 
-    static boolean hasDisplayHdrSupport(Context context) {
-        if (context == null || Build.VERSION.SDK_INT < 24) return false;
-        try {
-            android.hardware.display.DisplayManager dm =
-                    (android.hardware.display.DisplayManager)
-                            context.getSystemService(Context.DISPLAY_SERVICE);
-            if (dm == null) return false;
-            android.view.Display display = dm.getDisplay(android.view.Display.DEFAULT_DISPLAY);
-            if (display == null) return false;
-            android.view.Display.HdrCapabilities caps = display.getHdrCapabilities();
-            if (caps == null) return false;
-            int[] types = caps.getSupportedHdrTypes();
-            return types != null && types.length > 0;
-        } catch (Throwable ignored) {
-        }
-        return false;
-    }
-
     static ColorInfo normalizeBaseLayerColorInfo(
             ColorInfo existing, int dvProfile, int compatibilityId) {
         int defaultSpace = C.COLOR_SPACE_BT2020;
@@ -357,6 +333,16 @@ final class DecoderRenderersFactory extends DefaultRenderersFactory {
                 .build();
     }
 
+    static boolean hasConvertibleDolbyVisionMetadata(Format format) {
+        if (format == null || isDolbyVisionProfile5(format)) {
+            return false;
+        }
+        if (MimeTypes.VIDEO_DOLBY_VISION.equals(format.sampleMimeType)) {
+            return true;
+        }
+        return extractDolbyVisionProfile(format) > 0;
+    }
+
     static Format toBaseLayerFormat(Format format) {
         if (format == null) return null;
         // Dolby Vision Profile 5 uses proprietary IPT-PQ-C2 without an HEVC YCbCr base layer.
@@ -364,7 +350,7 @@ final class DecoderRenderersFactory extends DefaultRenderersFactory {
         if (isDolbyVisionProfile5(format)) {
             return ensureDolbyVisionMime(format);
         }
-        if (!MimeTypes.VIDEO_DOLBY_VISION.equals(format.sampleMimeType)) {
+        if (!hasConvertibleDolbyVisionMetadata(format)) {
             return format;
         }
         String codecsLower = format.codecs == null ? "" : format.codecs.toLowerCase(Locale.ROOT);
@@ -407,10 +393,11 @@ final class DecoderRenderersFactory extends DefaultRenderersFactory {
         if (isDolbyVisionProfile5(format)) {
             return ensureDolbyVisionMime(format);
         }
-        if (!MimeTypes.VIDEO_DOLBY_VISION.equals(format.sampleMimeType)) {
+        if (!hasConvertibleDolbyVisionMetadata(format)) {
             return format;
         }
-        if (hasNativeDolbyVisionDecoder(format)) {
+        if (MimeTypes.VIDEO_DOLBY_VISION.equals(format.sampleMimeType)
+                && hasNativeDolbyVisionDecoder(format)) {
             return format;
         }
         return toBaseLayerFormat(format);
@@ -473,7 +460,9 @@ final class DecoderRenderersFactory extends DefaultRenderersFactory {
                     private float activePlaybackSpeed = 1f;
                     private float activeSourceFps = Format.NO_VALUE;
                     private long lastRenderedPtsUs = C.TIME_UNSET;
+                    private long lastObservedOutputPtsUs = C.TIME_UNSET;
                     private long lastKeyframeDropRealtimeMs = 0L;
+                    private int consecutiveNormalKeyframeLateFrames = 0;
                     private boolean droppedOrSkippedInCall = false;
 
                     @Override
@@ -495,6 +484,8 @@ final class DecoderRenderersFactory extends DefaultRenderersFactory {
                     protected void onPositionReset(long positionUs, boolean joining)
                             throws ExoPlaybackException {
                         lastRenderedPtsUs = C.TIME_UNSET;
+                        lastObservedOutputPtsUs = C.TIME_UNSET;
+                        consecutiveNormalKeyframeLateFrames = 0;
                         super.onPositionReset(positionUs, joining);
                     }
 
@@ -567,13 +558,18 @@ final class DecoderRenderersFactory extends DefaultRenderersFactory {
                     @Override
                     protected boolean shouldDropOutputBuffer(
                             long earlyUs, long elapsedRealtimeUs, boolean isLastBuffer) {
-                        if (!isLastBuffer
-                                && activePlaybackSpeed > 1.15f
-                                && activeSourceFps * activePlaybackSpeed >= 75f
-                                && earlyUs < -20_000L) {
-                            return true;
+                        if (!isLastBuffer && activePlaybackSpeed > 1.15f) {
+                            long lateLimitUs =
+                                    (activeSourceFps > 1f
+                                                    && activeSourceFps * activePlaybackSpeed >= 75f)
+                                            ? -20_000L
+                                            : -38_000L;
+                            if (earlyUs < lateLimitUs) {
+                                return true;
+                            }
                         }
-                        return super.shouldDropOutputBuffer(earlyUs, elapsedRealtimeUs, isLastBuffer);
+                        return super.shouldDropOutputBuffer(
+                                earlyUs, elapsedRealtimeUs, isLastBuffer);
                     }
 
                     @Override
@@ -584,16 +580,31 @@ final class DecoderRenderersFactory extends DefaultRenderersFactory {
                                 resolveKeyframeDropThresholdUs(
                                         activePlaybackSpeed, activeSourceFps);
                         if (earlyUs >= thresholdUs) {
+                            consecutiveNormalKeyframeLateFrames = 0;
                             return false;
                         }
+                        long nowMs = SystemClock.elapsedRealtime();
                         if (activePlaybackSpeed > 1.15f) {
-                            long nowMs = SystemClock.elapsedRealtime();
                             if (lastKeyframeDropRealtimeMs > 0L
                                     && (nowMs - lastKeyframeDropRealtimeMs) < 2_500L) {
                                 return false;
                             }
                             lastKeyframeDropRealtimeMs = nowMs;
+                            return true;
                         }
+                        // At 1.0x normal speed, prevent a transient 500ms 4K decode spike from
+                        // flushing an entire 5-10s GOP ("小卡一段然后跳过一段"): require sustained
+                        // multi-frame lag or severe >2.2s deficit plus a 4s cooldown.
+                        consecutiveNormalKeyframeLateFrames++;
+                        if (earlyUs > -2_200_000L && consecutiveNormalKeyframeLateFrames < 4) {
+                            return false;
+                        }
+                        if (lastKeyframeDropRealtimeMs > 0L
+                                && (nowMs - lastKeyframeDropRealtimeMs) < 4_000L) {
+                            return false;
+                        }
+                        consecutiveNormalKeyframeLateFrames = 0;
+                        lastKeyframeDropRealtimeMs = nowMs;
                         return true;
                     }
 
@@ -627,6 +638,16 @@ final class DecoderRenderersFactory extends DefaultRenderersFactory {
                             throws ExoPlaybackException {
                         if (format != null && format.frameRate > 1f) {
                             activeSourceFps = format.frameRate;
+                        } else if (activeSourceFps <= 1f
+                                && !isDecodeOnlyBuffer
+                                && bufferPresentationTimeUs != C.TIME_UNSET) {
+                            if (lastObservedOutputPtsUs != C.TIME_UNSET) {
+                                long deltaUs = bufferPresentationTimeUs - lastObservedOutputPtsUs;
+                                if (deltaUs >= 8_000L && deltaUs <= 60_000L) {
+                                    activeSourceFps = 1_000_000f / deltaUs;
+                                }
+                            }
+                            lastObservedOutputPtsUs = bufferPresentationTimeUs;
                         }
                         if (shouldThinHighFpsOutputFrame(
                                 activePlaybackSpeed,

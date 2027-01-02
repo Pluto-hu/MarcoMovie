@@ -13,9 +13,7 @@ import android.graphics.Typeface;
 import android.graphics.drawable.ColorDrawable;
 import android.graphics.drawable.Drawable;
 import android.graphics.drawable.GradientDrawable;
-import android.graphics.drawable.ShapeDrawable;
 import android.graphics.drawable.StateListDrawable;
-import android.graphics.drawable.shapes.OvalShape;
 import android.os.Build;
 import android.os.Handler;
 import android.os.Looper;
@@ -47,6 +45,7 @@ import android.widget.Spinner;
 import android.widget.Switch;
 import android.widget.TableLayout;
 import android.widget.TextView;
+
 import java.lang.ref.WeakReference;
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
@@ -59,9 +58,8 @@ import java.util.WeakHashMap;
 
 /**
  * Runtime Mobile Day/Night & TV Liquid Glass theme and zero-overflow layout normalizer for
- * third-party spider / ConfigCenter dialogs (e.g. {@code 🍼 | 设置 | 中心}, Pan.java {@code
- * LoginShow}, Wex/AiWex/OK/PG config panels, QR scan dialogs, Cookie prompts, and switch/input
- * modals).
+ * third-party spider / ConfigCenter dialogs (e.g. {@code 🍼 | 设置 | 中心}, Pan.java {@code LoginShow},
+ * Wex/AiWex/OK/PG config panels, QR scan dialogs, Cookie prompts, and switch/input modals).
  *
  * <p>Key guarantees:
  *
@@ -198,8 +196,7 @@ final class PluginDialogStyler {
                 return true;
             }
             long now = SystemClock.uptimeMillis();
-            boolean hasForward =
-                    pendingForwardDriveKey != null && now <= pendingForwardExpiresAtMs;
+            boolean hasForward = pendingForwardDriveKey != null && now <= pendingForwardExpiresAtMs;
             boolean onConfigSite = isViewingConfigSiteOnHome(a);
             int raceDepth = a != null ? a.backgroundRaceDepth.get() : 0;
             return isInteractivePluginUiAllowedNow(
@@ -481,10 +478,7 @@ final class PluginDialogStyler {
             }
             if (isDarkSurface && lum < 0.24f) {
                 return Color.argb(
-                        255,
-                        Math.min(255, r + 90),
-                        Math.min(255, g + 90),
-                        Math.min(255, b + 90));
+                        255, Math.min(255, r + 90), Math.min(255, g + 90), Math.min(255, b + 90));
             }
             return curColor;
         }
@@ -1006,7 +1000,9 @@ final class PluginDialogStyler {
 
     private static boolean tryDismissOwningDialog(ViewGroup decor) {
         if (decor == null) return false;
-        for (Class<?> cls = decor.getClass(); cls != null && cls != Object.class; cls = cls.getSuperclass()) {
+        for (Class<?> cls = decor.getClass();
+                cls != null && cls != Object.class;
+                cls = cls.getSuperclass()) {
             for (Field f : cls.getDeclaredFields()) {
                 try {
                     if (!android.view.Window.class.isAssignableFrom(f.getType())) continue;
@@ -1046,10 +1042,15 @@ final class PluginDialogStyler {
 
     private static View findDismissButton(View v, int depth) {
         if (v == null || depth > 12) return null;
-        if (v instanceof Button && !isPluginToggleWidget(v) && v.getVisibility() == View.VISIBLE) {
+        if (v instanceof TextView
+                && !(v instanceof EditText)
+                && !isPluginToggleWidget(v)
+                && v.getVisibility() == View.VISIBLE) {
             int id = v.getId();
             String label = textOf((TextView) v);
-            if (id == android.R.id.button2 || isCancelLabel(label)) {
+            boolean interactive =
+                    v instanceof Button || v.hasOnClickListeners() || v.isClickable();
+            if (id == android.R.id.button2 || (interactive && isCancelLabel(label))) {
                 return v;
             }
         }
@@ -1094,6 +1095,8 @@ final class PluginDialogStyler {
                 || "player-bubble".equals(tag)
                 || "mobile-drawer".equals(tag)
                 || MobileBottomSheet.DRAWER_TAG.equals(tag)
+                || "detail-season-popover-bubble".equals(tag)
+                || "mobile-speed-adjust-panel".equals(tag)
                 || "account-panel".equals(tag)
                 || "config-action-dialog".equals(tag);
     }
@@ -1340,6 +1343,12 @@ final class PluginDialogStyler {
                 wlp.dimAmount = targetDim;
                 changed = true;
             }
+            if (!tv
+                    && (wlp.flags & WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE) != 0
+                    && (wlp.flags & WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE) == 0) {
+                wlp.flags &= ~WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE;
+                changed = true;
+            }
             if (changed) {
                 WindowManager wm = (WindowManager) a.getSystemService(Context.WINDOW_SERVICE);
                 if (wm != null) wm.updateViewLayout(decor, wlp);
@@ -1409,13 +1418,26 @@ final class PluginDialogStyler {
             }
         } else {
             MobileTheme.Palette p = MobileTheme.of(a);
-            String cardKey = (p.isDark ? "d:" : "l:") + p.bgSheet;
+            String cardKey = "v2:" + (p.isDark ? "d:" : "l:") + p.bgSheet;
             if (STYLED_CARD_ROOTS.add(cardRoot)
                     || !hasAppliedKey(cardRoot.getBackground(), cardKey)) {
                 StyledSpiderButtonBg sheetBg = new StyledSpiderButtonBg(cardKey);
-                sheetBg.setColor(p.bgSheet);
-                sheetBg.setCornerRadius(a.dp(24));
-                sheetBg.setStroke(MobileTheme.hairlinePx(a), p.hairline);
+                if (a.isReducedTransparency()) {
+                    sheetBg.setColor(p.bgSheet);
+                } else {
+                    sheetBg.setOrientation(GradientDrawable.Orientation.TOP_BOTTOM);
+                    sheetBg.setColors(
+                            p.isDark
+                                    ? new int[] {
+                                        MobileTheme.blend(0xFF1E222E, p.accent, 0.025f),
+                                        p.bgSheet,
+                                        0xFF12151D
+                                    }
+                                    : new int[] {0xFFFFFFFF, 0xFFFCFDFF, 0xFFF5F8FC});
+                }
+                sheetBg.setCornerRadius(a.dp(28));
+                sheetBg.setStroke(
+                        Math.max(1, Math.round(a.dp(0.75f))), p.isDark ? 0x26FFFFFF : 0x160F172A);
                 cardRoot.setBackground(sheetBg);
                 cardRoot.setPadding(rootPadH, cardPadTop, rootPadH, cardPadBot);
                 cardRoot.setMinimumWidth(0);
@@ -1512,7 +1534,8 @@ final class PluginDialogStyler {
                 && cardRoot.getChildCount() >= 2) {
             View existingAutoSv = cardRoot.findViewWithTag("plugin-dialog-auto-scroll");
             if (existingAutoSv != null) {
-                if (clampedHeight && existingAutoSv.getLayoutParams() instanceof LinearLayout.LayoutParams) {
+                if (clampedHeight
+                        && existingAutoSv.getLayoutParams() instanceof LinearLayout.LayoutParams) {
                     LinearLayout.LayoutParams svLp =
                             (LinearLayout.LayoutParams) existingAutoSv.getLayoutParams();
                     if (svLp.height != 0 || svLp.weight <= 0f) {
@@ -1640,6 +1663,7 @@ final class PluginDialogStyler {
             final int depth,
             final int alertChildPadH) {
         if (v == null || depth > 16) return;
+        ensureMobileTouchResponsive(a, v);
 
         String resName = resourceEntryName(v);
         if ("titleDividerNoCustom".equals(resName)
@@ -1775,7 +1799,8 @@ final class PluginDialogStyler {
                     }
                 } else if (!isClickableRow
                         && !preserveCustomSurface
-                        && (v.getPaddingLeft() > a.dp(16) || v.getPaddingRight() > a.dp(16)
+                        && (v.getPaddingLeft() > a.dp(16)
+                                || v.getPaddingRight() > a.dp(16)
                                 || isFrameworkPanel)) {
                     int newH = isFrameworkPanel ? 0 : Math.min(v.getPaddingLeft(), a.dp(12));
                     int topP = Math.min(v.getPaddingTop(), a.dp(6));
@@ -2083,7 +2108,8 @@ final class PluginDialogStyler {
             if (isPluginToggleWidget(child)) return false;
             if (child instanceof TextView) {
                 String t = textOf((TextView) child);
-                if (isChevronLabel(t)) return false; // 4-col status list rows handled cleanly by row normalizer
+                if (isChevronLabel(t))
+                    return false; // 4-col status list rows handled cleanly by row normalizer
                 if (!isDriveLoginBadgeLabel(t)
                         && (detectDriveKeyFromLabel(t) != null || t.contains("登录"))) {
                     hasDriveLabel = true;
@@ -2172,8 +2198,7 @@ final class PluginDialogStyler {
             only.setMinimumWidth(0);
             if (only.getLayoutParams() instanceof LinearLayout.LayoutParams) {
                 LinearLayout.LayoutParams clp = (LinearLayout.LayoutParams) only.getLayoutParams();
-                if (isPluginToggleWidget(only)
-                        || isLeadingFixedIconOrDot(only, maxFixedBadgePx)) {
+                if (isPluginToggleWidget(only) || isLeadingFixedIconOrDot(only, maxFixedBadgePx)) {
                     clp.weight = 0f;
                     if (isPluginToggleWidget(only)) clp.width = ViewGroup.LayoutParams.WRAP_CONTENT;
                     only.setLayoutParams(clp);
@@ -2191,7 +2216,8 @@ final class PluginDialogStyler {
 
         // Pattern 1: 3- or 4-child status list row with trailing chevron
         // e.g. [green dot View, "夸克网盘" TextView, "未登录" TextView, ">" TextView] (Screenshot 1!)
-        boolean leadingDeco4 = visible.size() == 4 && isLeadingFixedIconOrDot(visible.get(0), maxFixedBadgePx);
+        boolean leadingDeco4 =
+                visible.size() == 4 && isLeadingFixedIconOrDot(visible.get(0), maxFixedBadgePx);
         boolean lastChevron =
                 visible.size() >= 3
                         && isPlainDisplayTextView(visible.get(visible.size() - 1))
@@ -2279,10 +2305,12 @@ final class PluginDialogStyler {
         }
 
         // Pattern 2: 2-child header row with leading fixed icon/badge + text or vertical column
-        // e.g. [44dp blue icon View/FrameLayout/ImageView, LinearLayout("夸克网盘" / "未登录")] (Screenshot 2!)
+        // e.g. [44dp blue icon View/FrameLayout/ImageView, LinearLayout("夸克网盘" / "未登录")]
+        // (Screenshot 2!)
         if (visible.size() == 2
                 && isLeadingFixedIconOrDot(visible.get(0), maxFixedBadgePx)
-                && (visible.get(1) instanceof ViewGroup || isPlainDisplayTextView(visible.get(1)))) {
+                && (visible.get(1) instanceof ViewGroup
+                        || isPlainDisplayTextView(visible.get(1)))) {
             row.setGravity(Gravity.CENTER_VERTICAL);
             View iconView = visible.get(0);
             View bodyView = visible.get(1);
@@ -2396,7 +2424,8 @@ final class PluginDialogStyler {
         // Pattern 4: 2-child setting row with trailing Switch / CheckBox / Spinner / Badge / Button
         boolean isTwoColWithTrailingControl =
                 visible.size() == 2
-                        && (visible.get(0) instanceof TextView || visible.get(0) instanceof ViewGroup)
+                        && (visible.get(0) instanceof TextView
+                                || visible.get(0) instanceof ViewGroup)
                         && !(visible.get(0) instanceof EditText)
                         && (isPluginToggleWidget(visible.get(1))
                                 || visible.get(1) instanceof Spinner
@@ -2407,8 +2436,7 @@ final class PluginDialogStyler {
                                                         textOf((TextView) visible.get(1)))
                                                 || isDriveLoginBadgeLabel(
                                                         textOf((TextView) visible.get(1)))
-                                                || isChevronLabel(
-                                                        textOf((TextView) visible.get(1)))
+                                                || isChevronLabel(textOf((TextView) visible.get(1)))
                                                 || (visible.get(1).getLayoutParams() != null
                                                         && visible.get(1).getLayoutParams().width
                                                                 == ViewGroup.LayoutParams
@@ -2485,8 +2513,7 @@ final class PluginDialogStyler {
                     continue;
                 }
                 boolean keepFixed =
-                        isShortLabel
-                                || shouldPreserveRowWidgetWidth(c, clp.width, maxFixedBadgePx);
+                        isShortLabel || shouldPreserveRowWidgetWidth(c, clp.width, maxFixedBadgePx);
                 if (keepFixed) {
                     clp.weight = 0f;
                     if (clp.width > maxInnerW / 2) {
@@ -2813,8 +2840,68 @@ final class PluginDialogStyler {
             }
         }
 
-        if (accountBtn instanceof Button) applySpiderDriveAccountButton(a, (Button) accountBtn);
-        if (statusBtn instanceof Button) applySpiderDriveStatusPill(a, (Button) statusBtn);
+        ensureMobileTouchResponsive(a, row);
+        ensureMobileTouchResponsive(a, accountBtn);
+        if (statusBtn != null) ensureMobileTouchResponsive(a, statusBtn);
+        applySpiderDriveAccountButton(a, accountBtn);
+        if (statusBtn != null) applySpiderDriveStatusPill(a, statusBtn);
+    }
+
+    private static final Set<View> TOUCH_BRIDGED_VIEWS =
+            Collections.newSetFromMap(new WeakHashMap<View, Boolean>());
+
+    /**
+     * TV spider dialogs (Pan.java, Wex, OK, PG) frequently mark clickable TextViews/rows {@code
+     * focusableInTouchMode = true} or bind D-pad {@code OnKeyListener}s without click listeners. On
+     * mobile touchscreens {@code focusableInTouchMode = true} swallows the first tap to move focus
+     * instead of firing {@code performClick()}. Clearing touch-mode focusability on non-input views
+     * makes every button and drive pill respond on the very first tap.
+     */
+    private static void ensureMobileTouchResponsive(MainActivity a, View v) {
+        if (a == null
+                || v == null
+                || a.isTvDevice()
+                || v instanceof EditText
+                || v instanceof android.webkit.WebView
+                || v instanceof android.widget.AbsListView
+                || v instanceof Spinner) {
+            return;
+        }
+        if (v.isFocusableInTouchMode()) {
+            v.setFocusableInTouchMode(false);
+        }
+        if (!v.hasOnClickListeners()
+                && !(v instanceof ViewGroup && !(v instanceof LinearLayout))
+                && TOUCH_BRIDGED_VIEWS.add(v)
+                && hasAttachedOnKeyListener(v)) {
+            v.setClickable(true);
+            v.setOnClickListener(
+                    clicked -> {
+                        try {
+                            clicked.dispatchKeyEvent(
+                                    new KeyEvent(
+                                            KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_DPAD_CENTER));
+                            clicked.dispatchKeyEvent(
+                                    new KeyEvent(KeyEvent.ACTION_UP, KeyEvent.KEYCODE_DPAD_CENTER));
+                        } catch (Throwable ignored) {
+                        }
+                    });
+        }
+    }
+
+    private static boolean hasAttachedOnKeyListener(View v) {
+        if (v == null) return false;
+        try {
+            Field liField = View.class.getDeclaredField("mListenerInfo");
+            liField.setAccessible(true);
+            Object li = liField.get(v);
+            if (li == null) return false;
+            Field klField = li.getClass().getDeclaredField("mOnKeyListener");
+            klField.setAccessible(true);
+            return klField.get(li) != null;
+        } catch (Throwable ignored) {
+            return false;
+        }
     }
 
     private static void refreshSpiderButtonStates(MainActivity a, ViewGroup root) {
@@ -2928,10 +3015,7 @@ final class PluginDialogStyler {
                 Canvas canvas, RectF box, boolean checked, boolean tv, MobileTheme.Palette mp) {
             float r = box.height() * 0.5f;
             int onBg = tv ? 0xff30d158 : (mp != null ? mp.accent : 0xff007aff);
-            int offBg =
-                    tv
-                            ? 0xa63a3a42
-                            : (mp != null && mp.isDark ? 0xff343946 : 0xffcfd6e2);
+            int offBg = tv ? 0xa63a3a42 : (mp != null && mp.isDark ? 0xff343946 : 0xffcfd6e2);
             fillPaint.setColor(checked ? onBg : offBg);
             canvas.drawRoundRect(box, r, r, fillPaint);
             float thumbR = Math.max(dpPx(6f), box.height() * 0.40f);
@@ -3126,7 +3210,7 @@ final class PluginDialogStyler {
                 && stateKey.equals(((StyledSpiderButtonBg) existing).appliedKey);
     }
 
-    private static void applySpiderDriveAccountButton(MainActivity a, Button btn) {
+    private static void applySpiderDriveAccountButton(MainActivity a, TextView btn) {
         String label = textOf(btn);
         boolean tv = a.isTvDevice();
         MobileTheme.Palette mp = tv ? null : MobileTheme.of(a);
@@ -3169,7 +3253,7 @@ final class PluginDialogStyler {
         btn.setBackground(bg);
     }
 
-    private static void applySpiderDriveStatusPill(MainActivity a, Button btn) {
+    private static void applySpiderDriveStatusPill(MainActivity a, TextView btn) {
         String label = textOf(btn);
         boolean tv = a.isTvDevice();
         MobileTheme.Palette mp = tv ? null : MobileTheme.of(a);
@@ -3228,8 +3312,7 @@ final class PluginDialogStyler {
             return;
         }
 
-        boolean positive =
-                label.contains("已登录") || label.contains("启用中") || label.contains("已启用");
+        boolean positive = label.contains("已登录") || label.contains("启用中") || label.contains("已启用");
         boolean cancel = isCancelLabel(label);
 
         int fill;
@@ -3489,6 +3572,18 @@ final class PluginDialogStyler {
             return;
         }
         String label = textOf(tv);
+        if (!isTv
+                && !inHorizontalRow
+                && !label.isEmpty()
+                && label.length() <= 14
+                && (tv.hasOnClickListeners() || tv.isClickable())
+                && (isCancelLabel(label) || isPrimaryActionLabel(label))) {
+            tv.setMinHeight(a.dp(38));
+            tv.setMinimumHeight(a.dp(38));
+            tv.setPadding(a.dp(18), a.dp(6), a.dp(18), a.dp(6));
+            applyIosActionCapsuleStyle(a, tv, isPrimaryActionLabel(label) && !isCancelLabel(label));
+            return;
+        }
         boolean isChevron = isChevronLabel(label);
         if (!isTv) {
             if (tv.getId() == android.R.id.message) {
@@ -3705,23 +3800,6 @@ final class PluginDialogStyler {
                 styleListItem(a, vg.getChildAt(i), maxInnerW);
             }
         }
-    }
-
-    static boolean isOvalDrawable(Drawable d) {
-        if (d == null) return false;
-        if (d instanceof ShapeDrawable) {
-            return ((ShapeDrawable) d).getShape() instanceof OvalShape;
-        }
-        if (d instanceof GradientDrawable) {
-            GradientDrawable gd = (GradientDrawable) d;
-            if (Build.VERSION.SDK_INT >= 24) {
-                try {
-                    return gd.getShape() == GradientDrawable.OVAL;
-                } catch (Throwable ignored) {
-                }
-            }
-        }
-        return false;
     }
 
     private static String textOf(TextView tv) {

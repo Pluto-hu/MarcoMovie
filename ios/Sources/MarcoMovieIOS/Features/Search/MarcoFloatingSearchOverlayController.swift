@@ -37,8 +37,11 @@ public final class MarcoFloatingSearchOverlayController: UIViewController,
     // MARK: - Subviews
 
     private let backdropView = UIView()
+    private static let backdropColor = UIColor { traits in
+        UIColor.black.withAlphaComponent(traits.userInterfaceStyle == .dark ? 0.38 : 0.20)
+    }
     private let cardShadowContainer = UIView()
-    private let cardSurface = MarcoGlassSurfaceView(style: .chrome, cornerRadius: 26, isInteractive: true)
+    private let cardSurface = MarcoGlassSurfaceView(style: .chrome, cornerRadius: 26, isInteractive: false)
     private let contentStack = UIStackView()
 
     // Grab handle header (拉手)
@@ -204,7 +207,7 @@ public final class MarcoFloatingSearchOverlayController: UIViewController,
 
     private func setupHierarchy() {
         backdropView.translatesAutoresizingMaskIntoConstraints = false
-        backdropView.backgroundColor = UIColor.black.withAlphaComponent(0.38)
+        backdropView.backgroundColor = Self.backdropColor
         let backdropTap = UITapGestureRecognizer(target: self, action: #selector(handleBackdropTapped))
         backdropView.addGestureRecognizer(backdropTap)
         view.addSubview(backdropView)
@@ -212,7 +215,7 @@ public final class MarcoFloatingSearchOverlayController: UIViewController,
         cardShadowContainer.translatesAutoresizingMaskIntoConstraints = false
         cardShadowContainer.backgroundColor = .clear
         cardShadowContainer.layer.shadowColor = UIColor.black.cgColor
-        cardShadowContainer.layer.shadowOpacity = 0.28
+        cardShadowContainer.layer.shadowOpacity = MarcoGlassSurfaceView.usesNativeGlass26() ? 0 : 0.15
         cardShadowContainer.layer.shadowRadius = 24
         cardShadowContainer.layer.shadowOffset = CGSize(width: 0, height: 10)
         cardShadowContainer.accessibilityIdentifier = "marco.floating_search.card"
@@ -309,6 +312,7 @@ public final class MarcoFloatingSearchOverlayController: UIViewController,
         searchIconView.contentMode = .scaleAspectFit
         inputContainer.addSubview(searchIconView)
 
+        inputTextField.keyboardAppearance = .default
         inputTextField.translatesAutoresizingMaskIntoConstraints = false
         inputTextField.placeholder = "搜索片名、演员、导演..."
         inputTextField.font = UIFont.systemFont(ofSize: 16, weight: .medium)
@@ -703,7 +707,7 @@ public final class MarcoFloatingSearchOverlayController: UIViewController,
                 let widthScale = 1.0 + 0.032 * progress
                 cardShadowContainer.transform = CGAffineTransform(translationX: 0, y: -pullUp * 0.34)
                     .scaledBy(x: widthScale, y: 1.0)
-                cardSurface.layer.cornerRadius = max(18.0, 26.0 - 6.0 * progress)
+                cardSurface.cornerRadius = max(18.0, 26.0 - 6.0 * progress)
                 if progress >= 0.82 {
                     if !hasTriggeredExpandThresholdHaptic {
                         hasTriggeredExpandThresholdHaptic = true
@@ -717,16 +721,16 @@ public final class MarcoFloatingSearchOverlayController: UIViewController,
                     grabHintLabel.textColor = MarcoColors.secondaryText
                 }
                 backdropView.alpha = 1.0
-                backdropView.backgroundColor = UIColor.black.withAlphaComponent(0.38 + 0.18 * progress)
+                backdropView.backgroundColor = UIColor.black.withAlphaComponent((traitCollection.userInterfaceStyle == .dark ? 0.38 : 0.20) + 0.18 * progress)
             } else {
                 // Pulling downward: glide card downward to dismiss
                 hasTriggeredExpandThresholdHaptic = false
                 extraSpaceView.isHidden = true
                 cardExtraUpwardHeightConstraint?.constant = 0
-                cardSurface.layer.cornerRadius = 26.0
+                cardSurface.cornerRadius = 26.0
                 cardShadowContainer.transform = CGAffineTransform(translationX: 0, y: translation.y * 0.85)
                 let fade = max(0.25, 1.0 - translation.y / 220.0)
-                backdropView.backgroundColor = UIColor.black.withAlphaComponent(0.38)
+                backdropView.backgroundColor = Self.backdropColor
                 backdropView.alpha = fade
                 grabHintLabel.text = "下拉收起"
                 grabHintLabel.textColor = MarcoColors.secondaryText
@@ -766,15 +770,15 @@ public final class MarcoFloatingSearchOverlayController: UIViewController,
         extraSpaceView.isHidden = true
         cardExtraUpwardHeightConstraint?.constant = 0
         UIView.animate(
-            withDuration: 0.28,
+            withDuration: UIAccessibility.isReduceMotionEnabled ? 0 : 0.28,
             delay: 0,
             usingSpringWithDamping: 0.82,
             initialSpringVelocity: 0.4,
             options: [.allowUserInteraction, .beginFromCurrentState]
         ) {
             self.cardShadowContainer.transform = .identity
-            self.cardSurface.layer.cornerRadius = 26.0
-            self.backdropView.backgroundColor = UIColor.black.withAlphaComponent(0.38)
+            self.cardSurface.cornerRadius = 26.0
+            self.backdropView.backgroundColor = Self.backdropColor
             self.backdropView.alpha = 1.0
             self.view.layoutIfNeeded()
         }
@@ -801,7 +805,7 @@ public final class MarcoFloatingSearchOverlayController: UIViewController,
             view.layoutIfNeeded()
             let startCardFrame = cardShadowContainer.layer.presentation()?.frame ?? cardShadowContainer.frame
             let startInputFrame = inputContainer.convert(inputContainer.bounds, to: view)
-            let startCornerRadius = max(16.0, cardSurface.layer.cornerRadius)
+            let startCornerRadius = max(16.0, cardSurface.cornerRadius)
             let cardContentSnapshot = contentStack.snapshotView(afterScreenUpdates: false)
 
             // Mount full SearchViewController invisibly behind this `.overFullScreen` overlay

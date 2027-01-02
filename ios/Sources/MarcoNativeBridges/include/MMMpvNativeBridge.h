@@ -5,11 +5,16 @@
 
 NS_ASSUME_NONNULL_BEGIN
 
+/// The frame has the video aspect, independent of the current Metal viewport.
+FOUNDATION_EXPORT BOOL MMMpvFrameUsesSourceSize(CVPixelBufferRef pixelBuffer);
+
 /// Zero-Flutter hardware-accelerated libmpv bridge producing IOSurface/Metal-compatible
 /// CVPixelBuffer frames for zero-copy CAMetalLayer presentation.
 @interface MMMpvNativeBridge : NSObject
 
 + (BOOL)isRuntimeAvailable;
+/// Current process only. No media names, URLs, account details or raw logs.
++ (NSString *)lastRenderDiagnostics NS_SWIFT_NAME(lastRenderDiagnostics());
 + (nullable NSString *)resolvedSystemSubtitleFontsDirectory;
 
 @property (nonatomic, readonly) BOOL isHalfFloatFboActive;
@@ -28,6 +33,7 @@ NS_ASSUME_NONNULL_BEGIN
 - (double)getPropertyDouble:(NSString *)name defaultValue:(double)defaultValue;
 - (BOOL)getPropertyFlag:(NSString *)name defaultValue:(BOOL)defaultValue;
 - (void)command:(NSArray<NSString *> *)args;
+- (void)command:(NSArray<NSString *> *)args requestID:(uint64_t)requestID NS_SWIFT_NAME(command(_:requestID:));
 
 - (void)setOnFrameReady:(void (^ _Nullable)(CVPixelBufferRef pixelBuffer))handler;
 - (void)setOnEvent:(void (^ _Nullable)(NSString *eventName, NSDictionary<NSString *, id> *payload))handler;

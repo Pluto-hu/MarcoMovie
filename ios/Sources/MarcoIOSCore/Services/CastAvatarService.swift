@@ -844,10 +844,12 @@ public actor CastAvatarService {
         session: URLSession
     ) async -> String? {
         let trimmedKey = apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmedKey.isEmpty else { return nil }
-        let isBearer = trimmedKey.contains(".") && trimmedKey.count > 48
+        guard !trimmedKey.isEmpty || TmdbNetworkCoordinator.shared.hasCustomApiMirror(storage: storage) else {
+            return nil
+        }
+        let isBearer = TmdbNetworkCoordinator.isV4BearerToken(trimmedKey)
         let bearer: String? = isBearer ? trimmedKey : nil
-        let keyQuery = isBearer ? "" : "&api_key=\(encodeQueryParam(trimmedKey))"
+        let keyQuery = (trimmedKey.isEmpty || isBearer) ? "" : "&api_key=\(encodeQueryParam(trimmedKey))"
 
         let searchUrl = "https://api.themoviedb.org/3/search/person?query=\(encodeQueryParam(personName))&language=zh-CN&include_adult=false\(keyQuery)"
         guard let data = await TmdbNetworkCoordinator.shared.fetchApiData(
@@ -1150,7 +1152,9 @@ public actor CastAvatarService {
         session: URLSession
     ) async -> Data? {
         let lowerUrl = url.lowercased()
-        if lowerUrl.contains("image.tmdb.org") || lowerUrl.contains("themoviedb.org") {
+        let isCustomTmdbImageMirrorUrl = TmdbNetworkCoordinator.shared.hasCustomImageMirror()
+            && lowerUrl.contains("/t/p/")
+        if lowerUrl.contains("image.tmdb.org") || lowerUrl.contains("themoviedb.org") || isCustomTmdbImageMirrorUrl {
             if let (data, resp) = await TmdbNetworkCoordinator.shared.fetchImageData(
                 rawUrl: url,
                 preferredSize: .card,

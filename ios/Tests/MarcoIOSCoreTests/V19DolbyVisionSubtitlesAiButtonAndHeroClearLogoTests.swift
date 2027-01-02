@@ -1020,4 +1020,258 @@ final class V19DolbyVisionSubtitlesAiButtonAndHeroClearLogoTests: XCTestCase {
         for _ in 0..<3 { gate.signal() }
         for t in blockerTasks { _ = await t.value }
     }
+
+    func testHeroMetadataDoubanRexxarFallbackRomanSequelAndCardSubtitleSynthesis() async {
+        // 1. Roman sequel numeral normalization (沙丘 III / 沙丘Ⅲ <-> 沙丘3) without mutating normal English words
+        XCTAssertEqual(CuratedDiscoveryService.normalizeMatchKey("沙丘 III"), "沙丘3")
+        XCTAssertEqual(CuratedDiscoveryService.normalizeMatchKey("沙丘Ⅲ"), "沙丘3")
+        XCTAssertEqual(CuratedDiscoveryService.normalizeMatchKey("《沙丘 III》"), "沙丘3")
+        XCTAssertEqual(CuratedDiscoveryService.normalizeMatchKey("沙丘·III"), "沙丘3")
+        XCTAssertEqual(
+            CuratedDiscoveryService.titleMatchScore(targetTitle: "沙丘 III", candidateTitle: "沙丘3"),
+            100
+        )
+        XCTAssertEqual(
+            CuratedDiscoveryService.titleMatchScore(targetTitle: "哈利·波特 与魔法石", candidateTitle: "哈利·波特与魔法石"),
+            100
+        )
+        XCTAssertEqual(CuratedDiscoveryService.normalizeMatchKey("Dune: Part III"), "dunepart3")
+        XCTAssertEqual(CuratedDiscoveryService.normalizeMatchKey("Wii"), "wii")
+        XCTAssertEqual(CuratedDiscoveryService.normalizeMatchKey("Haiti"), "haiti")
+        XCTAssertEqual(CuratedDiscoveryService.normalizeMatchKey("Civil"), "civil")
+
+        // 2. When `subject_suggest` silently rate-limits with `HTTP 200 []`, `resolveDoubanFastMetadata`
+        //    must fall back to `m.douban.com/rexxar/api/v2/search/subjects`, filter out books/charts,
+        //    and return complete category/genres/area/year/rating/intro (with card_subtitle fallback on detail error).
+        StylizedTitleLogoService.clearDoubanFastMetadataCache()
+        let session = makeMockSession()
+        V19MockURLProtocol.setHandler { req in
+            let urlStr = req.url?.absoluteString ?? ""
+            let decodedQuery = req.url?.query?.removingPercentEncoding ?? ""
+
+            if urlStr.contains("subject_suggest") {
+                return .json([])
+            }
+            if urlStr.contains("/rexxar/api/v2/search/subjects") {
+                if decodedQuery.contains("沙丘") {
+                    return .json([
+                        "subjects": [
+                            "items": [
+                                [
+                                    "layout": "subject",
+                                    "target_type": "book",
+                                    "type_name": "图书",
+                                    "target": [
+                                        "id": "27130074",
+                                        "title": "沙丘3",
+                                        "year": "2017",
+                                        "rating": ["value": 7.8],
+                                    ],
+                                ],
+                                [
+                                    "layout": "subject",
+                                    "target_type": "movie",
+                                    "type_name": "电影",
+                                    "target": [
+                                        "id": "36787273",
+                                        "title": "沙丘3",
+                                        "year": "2026",
+                                        "rating": ["value": 0],
+                                        "card_subtitle": "美国 / 剧情 动作 科幻 冒险 / 丹尼斯·维伦纽瓦 / 提莫西·查拉梅 赞达亚",
+                                    ],
+                                ],
+                            ]
+                        ]
+                    ])
+                }
+                if decodedQuery.contains("明日乐园") {
+                    return .json([
+                        "subjects": [
+                            "items": [
+                                [
+                                    "layout": "chart",
+                                    "target_type": "chart",
+                                    "type_name": "片单",
+                                    "target": ["id": "ECOBF3XYQ", "title": "2026热门新剧"],
+                                ],
+                                [
+                                    "layout": "subject",
+                                    "target_type": "tv",
+                                    "type_name": "电视剧",
+                                    "target": [
+                                        "id": "36449422",
+                                        "title": "明日乐园",
+                                        "year": "2026",
+                                        "rating": ["value": 0],
+                                        "card_subtitle": "中国大陆 / 悬疑 奇幻 / 杨宇飞 / 钟楚曦 尹昉",
+                                    ],
+                                ],
+                            ]
+                        ]
+                    ])
+                }
+                if decodedQuery.contains("哈利") {
+                    return .json([
+                        "subjects": [
+                            "items": [
+                                [
+                                    "layout": "subject",
+                                    "target_type": "tv",
+                                    "type_name": "电视剧",
+                                    "target": [
+                                        "id": "36343738",
+                                        "title": "哈利·波特与魔法石",
+                                        "year": "2026",
+                                        "rating": ["value": 8.9],
+                                        "card_subtitle": "美国 英国 / 奇幻 冒险 / 马克·梅罗德 / 多米尼克·麦克劳克林",
+                                    ],
+                                ],
+                            ]
+                        ]
+                    ])
+                }
+            }
+            if urlStr.contains("/rexxar/api/v2/movie/36787273") {
+                return .json([
+                    "id": "36787273",
+                    "title": "沙丘3",
+                    "original_title": "Dune: Part Three",
+                    "aka": ["沙丘III", "Dune: Messiah"],
+                    "year": "2026",
+                    "countries": ["美国"],
+                    "genres": ["剧情", "动作", "科幻"],
+                    "type": "movie",
+                    "is_tv": false,
+                    "rating": ["value": 0],
+                    "intro": "故事发生在保罗·厄崔迪掌控帝国近二十年后。",
+                ])
+            }
+            if urlStr.contains("/rexxar/api/v2/tv/36449422") {
+                return .json([
+                    "id": "36449422",
+                    "title": "明日乐园",
+                    "year": "2026",
+                    "countries": ["中国大陆"],
+                    "genres": ["悬疑", "奇幻"],
+                    "type": "tv",
+                    "is_tv": true,
+                    "rating": ["value": 0],
+                    "intro": "极端高温在全球范围爆发，林三酒在绝境中求生。",
+                ])
+            }
+            if urlStr.contains("/rexxar/api/v2/tv/36343738") || urlStr.contains("/rexxar/api/v2/movie/36343738") {
+                // Simulate transient detail endpoint failure to verify card_subtitle fallback synthesis
+                return .json([:], statusCode: 500)
+            }
+            return .json([:], statusCode: 404)
+        }
+
+        let duneMeta = await StylizedTitleLogoService.resolveDoubanFastMetadata(
+            title: "沙丘 III",
+            year: nil,
+            session: session
+        )
+        XCTAssertNotNil(duneMeta)
+        XCTAssertEqual(duneMeta?.canonicalTitle, "沙丘3")
+        XCTAssertEqual(duneMeta?.originalTitle, "Dune: Part Three")
+        XCTAssertEqual(duneMeta?.mediaCategory, "电影")
+        XCTAssertEqual(duneMeta?.year, "2026")
+        XCTAssertEqual(duneMeta?.area, "美国")
+        XCTAssertTrue(duneMeta?.genres.contains("科幻") == true)
+        XCTAssertFalse((duneMeta?.intro ?? "").isEmpty)
+
+        let tomorrowMeta = await StylizedTitleLogoService.resolveDoubanFastMetadata(
+            title: "明日乐园",
+            year: nil,
+            session: session
+        )
+        XCTAssertNotNil(tomorrowMeta)
+        XCTAssertEqual(tomorrowMeta?.mediaCategory, "剧集")
+        XCTAssertEqual(tomorrowMeta?.year, "2026")
+        XCTAssertEqual(tomorrowMeta?.area, "中国大陆")
+        XCTAssertTrue(tomorrowMeta?.genres.contains("悬疑") == true)
+        XCTAssertFalse((tomorrowMeta?.intro ?? "").isEmpty)
+
+        let hpMeta = await StylizedTitleLogoService.resolveDoubanFastMetadata(
+            title: "哈利·波特 与魔法石",
+            year: nil,
+            session: session
+        )
+        XCTAssertNotNil(hpMeta)
+        XCTAssertEqual(hpMeta?.rating ?? 0, 8.9, accuracy: 0.05)
+        XCTAssertEqual(hpMeta?.mediaCategory, "剧集")
+        XCTAssertEqual(hpMeta?.year, "2026")
+        XCTAssertTrue(hpMeta?.genres.contains("奇幻") == true)
+
+        let resolvedHero = HeroEditorialMetadataResolver.resolve(
+            video: CmsVideo(id: "hp_1", title: "哈利·波特 与魔法石", remarks: "评分：8.9"),
+            doubanMeta: hpMeta
+        )
+        XCTAssertEqual(resolvedHero.doubanScore ?? 0, 8.9, accuracy: 0.05)
+        XCTAssertEqual(resolvedHero.mediaCategory, "剧集")
+        XCTAssertEqual(resolvedHero.year, "2026")
+        XCTAssertFalse(resolvedHero.genres.isEmpty)
+        XCTAssertTrue(HeroEditorialMetadataResolver.isPureRatingRemarks("评分：8.9"))
+
+        // 3. Standalone CMS rating remarks (`评分：8.9`) must resolve immediately even before Douban arrives,
+        //    without misclassifying `TMDB评分：8.2` or `IMDb评分：8.5`.
+        let bareHpHero = HeroEditorialMetadataResolver.resolve(
+            video: CmsVideo(id: "hp_bare", title: "哈利·波特 与魔法石", remarks: "评分：8.9")
+        )
+        XCTAssertEqual(bareHpHero.doubanScore ?? 0, 8.9, accuracy: 0.05)
+        XCTAssertNil(HeroEditorialMetadataResolver.extractStandaloneGenericRatingRemarks(from: "TMDB评分：8.2"))
+        XCTAssertNil(HeroEditorialMetadataResolver.extractStandaloneGenericRatingRemarks(from: "IMDb评分：8.5"))
+
+        // 4. TMDB fast metadata must reject wrong sequels (e.g. `沙丘2` for `沙丘 III`) instead of injecting
+        //    a bogus 8.2 score, and accept matching `originalTitle` (`Dune: Part Three`).
+        let wrongSequelTmdbJson = """
+        {
+          "results": [
+            {
+              "media_type": "movie",
+              "id": 693134,
+              "title": "沙丘2",
+              "original_title": "Dune: Part Two",
+              "release_date": "2024-02-27",
+              "vote_average": 8.2,
+              "popularity": 180.0,
+              "genre_ids": [878, 12]
+            }
+          ]
+        }
+        """
+        XCTAssertNil(
+            TmdbNetworkCoordinator.parseTmdbFastMetadata(
+                from: Data(wrongSequelTmdbJson.utf8),
+                title: "沙丘 III",
+                year: "2026"
+            )
+        )
+        let exactDune3Json = """
+        {
+          "results": [
+            {
+              "media_type": "movie",
+              "id": 999333,
+              "title": "沙丘：救世主",
+              "original_title": "Dune: Part Three",
+              "release_date": "2026-12-18",
+              "vote_average": 0.0,
+              "popularity": 95.0,
+              "origin_country": ["US"],
+              "genre_ids": [878, 18, 28]
+            }
+          ]
+        }
+        """
+        let dune3Tmdb = TmdbNetworkCoordinator.parseTmdbFastMetadata(
+            from: Data(exactDune3Json.utf8),
+            title: "沙丘3",
+            year: "2026",
+            originalTitle: "Dune: Part Three"
+        )
+        XCTAssertEqual(dune3Tmdb?.tmdbId, 999333)
+        XCTAssertEqual(dune3Tmdb?.mediaCategory, "电影")
+        XCTAssertEqual(dune3Tmdb?.year, "2026")
+    }
 }

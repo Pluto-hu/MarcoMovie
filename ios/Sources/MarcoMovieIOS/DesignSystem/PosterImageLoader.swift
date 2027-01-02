@@ -6819,8 +6819,10 @@ public final class PosterImageLoader: @unchecked Sendable {
                 preferPortrait: preferPortrait,
                 preferAnime: effectiveAnime
             ) {
-                let rawUrl = "https://image.tmdb.org/t/p/\(preferredSize.rawValue)\(path)"
-                let normalized = TmdbNetworkCoordinator.shared.normalizeTmdbImageUrl(rawUrl, preferredSize: preferredSize)
+                let normalized = TmdbNetworkCoordinator.shared.resolveImageFilePathUrl(
+                    path,
+                    preferredSize: preferredSize
+                )
                 if !normalized.isEmpty {
                     return normalized
                 }
@@ -9787,8 +9789,8 @@ public final class PosterImageLoader: @unchecked Sendable {
 
             for filePath in filePaths where !filePath.isEmpty {
                 if Task.isCancelled { return nil }
-                let keyArtUrl = TmdbNetworkCoordinator.shared.normalizeTmdbImageUrl(
-                    "https://image.tmdb.org/t/p/\(primarySize.rawValue)\(filePath)",
+                let keyArtUrl = TmdbNetworkCoordinator.shared.resolveImageFilePathUrl(
+                    filePath,
                     preferredSize: primarySize
                 )
                 guard !keyArtUrl.isEmpty, !Task.isCancelled else {
@@ -11029,9 +11031,8 @@ public final class PosterImageLoader: @unchecked Sendable {
             requirePureTextless: true,
             preferAnime: effectiveAnime
         ), !pureTextlessPath.isEmpty {
-            let rawUrl = "https://image.tmdb.org/t/p/\(preferredSize.rawValue)\(pureTextlessPath)"
-            let normalized = TmdbNetworkCoordinator.shared.normalizeTmdbImageUrl(
-                rawUrl,
+            let normalized = TmdbNetworkCoordinator.shared.resolveImageFilePathUrl(
+                pureTextlessPath,
                 preferredSize: preferredSize
             )
             if !normalized.isEmpty, seen.insert(normalized).inserted {
@@ -11043,9 +11044,8 @@ public final class PosterImageLoader: @unchecked Sendable {
             preferPortrait: true,
             preferAnime: effectiveAnime
         ), !bestPath.isEmpty {
-            let rawUrl = "https://image.tmdb.org/t/p/\(preferredSize.rawValue)\(bestPath)"
-            let normalized = TmdbNetworkCoordinator.shared.normalizeTmdbImageUrl(
-                rawUrl,
+            let normalized = TmdbNetworkCoordinator.shared.resolveImageFilePathUrl(
+                bestPath,
                 preferredSize: preferredSize
             )
             if !normalized.isEmpty, seen.insert(normalized).inserted {
@@ -11608,7 +11608,7 @@ public final class PosterImageLoader: @unchecked Sendable {
         if lowerHost == TmdbHostKind.image.officialHost {
             return true
         }
-        if lowerHost == "www.themoviedb.org" && path.contains("/t/p/") {
+        if (lowerHost == "www.themoviedb.org" || lowerHost == "media.themoviedb.org") && path.contains("/t/p/") {
             return true
         }
         if TmdbNetworkCoordinator.shared.hasCustomImageMirror(),
@@ -12626,7 +12626,7 @@ public final class PosterImageLoader: @unchecked Sendable {
         }
     }
 
-    private static func decodeDownsampledImage(
+    static func decodeDownsampledImage(
         from data: Data,
         maxPixelDimension: CGFloat,
         scale: CGFloat = 2.0

@@ -136,6 +136,23 @@ public final class PhoneticPrivacyChecks {
         late.destroyed = true;
         late.ui.drain();
         check(late.prefs.writes == 0, "destroyed Activity rejects delayed learning");
+        late = host(false);
+        // onDestroy() shuts the pool down, then an in-flight home request returns.
+        late.destroyed = true;
+        late.phoneticWork.shutdownNow();
+        LearnSlice.learnTitles(late, videos(PUBLIC));
+        late.ui.drain();
+        check(
+                late.prefs.writes == 0 && late.pendingTitles.isEmpty(),
+                "titles arriving after onDestroy never reach the terminated pool");
+        // Delayed learnPendingTitles already queued before onDestroy also skips shutdown pool.
+        late = host(false);
+        LearnSlice.learnTitles(late, videos(PUBLIC));
+        late.phoneticWork.shutdownNow();
+        late.ui.drain();
+        check(
+                late.prefs.writes == 0 && late.pendingTitles.isEmpty(),
+                "queued learnPendingTitles never reaches a terminated pool");
         late = host(true);
         LearnSlice.learnTitles(late, videos(SECRET));
         late.ui.drain();

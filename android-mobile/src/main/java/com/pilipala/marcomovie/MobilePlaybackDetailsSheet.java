@@ -7,7 +7,6 @@ import android.content.ClipboardManager;
 import android.content.Context;
 import android.content.Intent;
 import android.content.IntentFilter;
-import android.graphics.Color;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
 import android.net.ConnectivityManager;
@@ -62,7 +61,10 @@ final class MobilePlaybackDetailsSheet {
             final Runnable onDismissExtra) {
         if (a == null || a.isFinishing()) return null;
         final MobileTheme.Palette p = MobileTheme.of(a);
-        final boolean landscape = isLandscape(a);
+        final int[] winSize = resolveLiveWindowSize(a);
+        final int winW = winSize[0];
+        final int winH = winSize[1];
+        final boolean landscape = winW > winH;
 
         final Dialog dialog = new Dialog(a);
         dialog.requestWindowFeature(Window.FEATURE_NO_TITLE);
@@ -108,7 +110,8 @@ final class MobilePlaybackDetailsSheet {
         titleCol.addView(stateTv, stLp);
         header.addView(titleCol, new LinearLayout.LayoutParams(0, -2, 1f));
 
-        final MobilePlaybackTelemetry.Snapshot[] latestSnap = new MobilePlaybackTelemetry.Snapshot[1];
+        final MobilePlaybackTelemetry.Snapshot[] latestSnap =
+                new MobilePlaybackTelemetry.Snapshot[1];
 
         TextView copyBtn = buildActionPill(a, "复制参数", p.accent, 0xFF0E1117);
         copyBtn.setOnClickListener(
@@ -119,8 +122,7 @@ final class MobilePlaybackDetailsSheet {
                         ClipboardManager cm =
                                 (ClipboardManager) a.getSystemService(Context.CLIPBOARD_SERVICE);
                         if (cm != null) {
-                            cm.setPrimaryClip(
-                                    ClipData.newPlainText("播放媒体信息", snap.toPlainText()));
+                            cm.setPrimaryClip(ClipData.newPlainText("播放媒体信息", snap.toPlainText()));
                             a.toast("已复制完整播放参数");
                         }
                     } catch (Throwable ignored) {
@@ -152,13 +154,29 @@ final class MobilePlaybackDetailsSheet {
         final LinearLayout tilesRow = a.row();
         LinearLayout.LayoutParams trLp = new LinearLayout.LayoutParams(-1, -2);
         trLp.topMargin = a.dp(10);
-        root.addView(tilesRow, trLp);
+        if (!landscape) {
+            root.addView(tilesRow, trLp);
+        }
 
-        // Scrollable 5 parameter cards container
+        // Scrollable 5 parameter cards container (in landscape, tiles scroll together with cards
+        // so short viewports never clip or block reaching the bottom card)
         ScrollView sv = new ScrollView(a);
-        sv.setVerticalScrollBarEnabled(false);
+        sv.setTag("playback-details-scroll");
+        sv.setVerticalScrollBarEnabled(true);
+        sv.setFillViewport(false);
+        sv.setClipToPadding(false);
+        sv.setOverScrollMode(View.OVER_SCROLL_IF_CONTENT_SCROLLS);
+        final LinearLayout scrollBody = a.vertical();
+        int bottomSafePad = Math.max(a.dp(28), a.navigationBarHeight() + a.dp(24));
+        scrollBody.setPadding(0, 0, 0, bottomSafePad);
+        if (landscape) {
+            LinearLayout.LayoutParams landTilesLp = new LinearLayout.LayoutParams(-1, -2);
+            landTilesLp.bottomMargin = a.dp(10);
+            scrollBody.addView(tilesRow, landTilesLp);
+        }
         final LinearLayout cardsContainer = a.vertical();
-        sv.addView(cardsContainer, new FrameLayout.LayoutParams(-1, -2));
+        scrollBody.addView(cardsContainer, new LinearLayout.LayoutParams(-1, -2));
+        sv.addView(scrollBody, new FrameLayout.LayoutParams(-1, -2));
         LinearLayout.LayoutParams svLp = new LinearLayout.LayoutParams(-1, 0, 1f);
         svLp.topMargin = a.dp(10);
         root.addView(sv, svLp);
@@ -260,28 +278,43 @@ final class MobilePlaybackDetailsSheet {
                     if (onDismissExtra != null) onDismissExtra.run();
                 });
 
-        dialog.setContentView(root);
+        // Explicit MATCH_PARENT height ensures weighted ScrollView constrains to the Dialog window
+        // instead of expanding unboundedly (which previously prevented scrolling to bottom cards).
+        dialog.setContentView(
+                root,
+                new ViewGroup.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+        final DialogBounds bounds =
+                computeDialogBounds(
+                        winW,
+                        winH,
+                        Math.max(0, a.statusBarHeight()),
+                        Math.max(0, a.navigationBarHeight()),
+                        a.getResources().getDisplayMetrics().density);
         Window w = dialog.getWindow();
         if (w != null) {
             w.setBackgroundDrawableResource(android.R.color.transparent);
-            DisplayMetrics dm = a.getResources().getDisplayMetrics();
-            WindowManager.LayoutParams lp = w.getAttributes();
-            if (landscape) {
-                lp.width = Math.min(dm.widthPixels - a.dp(36), a.dp(740));
-                lp.height = (int) (dm.heightPixels * 0.88f);
-                lp.gravity = Gravity.CENTER;
-            } else {
-                lp.width = dm.widthPixels - a.dp(16);
-                lp.height = (int) (dm.heightPixels * 0.82f);
-                lp.gravity = Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL;
-                lp.y = a.dp(8);
+            if (bounds.landscape) {
+                w.addFlags(WindowManager.LayoutParams.FLAG_FULLSCREEN);
             }
+            WindowManager.LayoutParams lp = w.getAttributes();
+            lp.width = bounds.width;
+            lp.height = bounds.height;
+            lp.gravity = bounds.gravity;
+            lp.y = bounds.y;
             lp.dimAmount = 0.56f;
             w.addFlags(WindowManager.LayoutParams.FLAG_DIM_BEHIND);
             w.setAttributes(lp);
         }
 
         dialog.show();
+        if (w != null) {
+            w.setLayout(bounds.width, bounds.height);
+            View decor = w.getDecorView();
+            if (decor != null) {
+                decor.setPadding(0, 0, 0, 0);
+            }
+        }
         refreshTask[0].run();
         return dialog;
     }
@@ -365,8 +398,7 @@ final class MobilePlaybackDetailsSheet {
                                 hdrNames.add("Dolby Vision");
                             else if (t == Display.HdrCapabilities.HDR_TYPE_HDR10)
                                 hdrNames.add("HDR10");
-                            else if (t == Display.HdrCapabilities.HDR_TYPE_HLG)
-                                hdrNames.add("HLG");
+                            else if (t == Display.HdrCapabilities.HDR_TYPE_HLG) hdrNames.add("HLG");
                             else if (t == 4) hdrNames.add("HDR10+");
                         }
                         if (!hdrNames.isEmpty()) {
@@ -393,8 +425,7 @@ final class MobilePlaybackDetailsSheet {
         } catch (Throwable ignored) {
         }
         try {
-            ActivityManager am =
-                    (ActivityManager) ctx.getSystemService(Context.ACTIVITY_SERVICE);
+            ActivityManager am = (ActivityManager) ctx.getSystemService(Context.ACTIVITY_SERVICE);
             if (am != null) {
                 ActivityManager.MemoryInfo sysMem = new ActivityManager.MemoryInfo();
                 am.getMemoryInfo(sysMem);
@@ -409,7 +440,7 @@ final class MobilePlaybackDetailsSheet {
         if (url != null) {
             String low = url.toLowerCase(Locale.ROOT);
             if (low.contains(".m3u8")
-                    || low.contains("/hls?")
+                    || HlsStreamProxy.isLocalHlsProxyUrl(low)
                     || HlsStreamProxy.adStripStatsForLocalUrl(url) != null) {
                 return true;
             }
@@ -437,10 +468,11 @@ final class MobilePlaybackDetailsSheet {
             AsyncMemSnapshot asyncMem) {
         MobilePlaybackTelemetry.HostContext h = new MobilePlaybackTelemetry.HostContext();
         Cms.Episode activeEp = ep != null ? ep : a.activeEpisode;
-        h.isLive = (site != null && "live".equals(site.key))
-                || (activeEp != null
-                        && activeEp.media != null
-                        && activeEp.media.optBoolean("live"));
+        h.isLive =
+                (site != null && "live".equals(site.key))
+                        || (activeEp != null
+                                && activeEp.media != null
+                                && activeEp.media.optBoolean("live"));
         h.mediaTitle = video != null && video.title != null ? video.title : "";
         StringBuilder sub = new StringBuilder();
         if (a.activeLine != null && a.activeLine.name != null && !a.activeLine.name.isEmpty()) {
@@ -478,8 +510,7 @@ final class MobilePlaybackDetailsSheet {
         h.networkTransportLabel = detectNetworkTransport(a);
 
         // HLS auto ad-skip summary (only shown on VOD HLS streams)
-        HlsStreamProxy.AdStripStats adStats =
-                HlsStreamProxy.adStripStatsForLocalUrl(h.streamUrl);
+        HlsStreamProxy.AdStripStats adStats = HlsStreamProxy.adStripStatsForLocalUrl(h.streamUrl);
         if (adStats != null && adStats.hasStrippedAds()) {
             h.adStripSummary = adStats.summaryText();
         } else if (!h.isLive
@@ -559,9 +590,60 @@ final class MobilePlaybackDetailsSheet {
         }
     }
 
-    private static boolean isLandscape(MainActivity a) {
-        DisplayMetrics dm = a.getResources().getDisplayMetrics();
-        return dm.widthPixels > dm.heightPixels;
+    static final class DialogBounds {
+        final boolean landscape;
+        final int width;
+        final int height;
+        final int gravity;
+        final int y;
+
+        DialogBounds(boolean landscape, int width, int height, int gravity, int y) {
+            this.landscape = landscape;
+            this.width = width;
+            this.height = height;
+            this.gravity = gravity;
+            this.y = y;
+        }
+    }
+
+    static DialogBounds computeDialogBounds(
+            int winW, int winH, int statusInset, int navInset, float density) {
+        float d = density > 0f ? density : 1f;
+        int safeW = Math.max(1, winW);
+        int safeH = Math.max(1, winH);
+        boolean landscape = safeW > safeH;
+        int hardCapH = Math.max(1, safeH - Math.round(12f * d));
+        if (landscape) {
+            int maxW = Math.max(1, safeW - Math.round(36f * d));
+            int width = Math.min(maxW, Math.round(740f * d));
+            int safeMaxH =
+                    Math.min(hardCapH, Math.max(Math.round(240f * d), safeH - Math.round(20f * d)));
+            int height = Math.min(safeMaxH, Math.round(safeH * 0.88f));
+            return new DialogBounds(true, width, Math.max(1, height), Gravity.CENTER, 0);
+        }
+        int y = Math.max(Math.round(10f * d), Math.max(0, navInset) + Math.round(8f * d));
+        int availH = Math.max(1, safeH - Math.max(0, statusInset) - y - Math.round(16f * d));
+        int width = Math.min(Math.max(1, safeW - Math.round(16f * d)), Math.round(620f * d));
+        int height = Math.min(hardCapH, Math.min(availH, Math.round(safeH * 0.80f)));
+        return new DialogBounds(
+                false, width, Math.max(1, height), Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL, y);
+    }
+
+    private static int[] resolveLiveWindowSize(MainActivity a) {
+        int w = a != null ? a.windowWidth() : 0;
+        int h = a != null ? a.windowHeight() : 0;
+        if ((w <= 0 || h <= 0) && a != null && a.root != null) {
+            w = a.root.getWidth();
+            h = a.root.getHeight();
+        }
+        if ((w <= 0 || h <= 0) && a != null && a.getResources() != null) {
+            DisplayMetrics dm = a.getResources().getDisplayMetrics();
+            if (dm != null) {
+                w = dm.widthPixels;
+                h = dm.heightPixels;
+            }
+        }
+        return new int[] {Math.max(1, w), Math.max(1, h)};
     }
 
     private static TextView buildActionPill(MainActivity a, String text, int bg, int fg) {
@@ -612,21 +694,46 @@ final class MobilePlaybackDetailsSheet {
                     stroke = 0x8038BDF8;
                     fg = 0xFFE0F2FE;
                     break;
+                case 5:
+                    bg = 0x3806B6D4;
+                    stroke = 0x9922D3EE;
+                    fg = 0xFFCFFAFE;
+                    break;
                 default:
                     bg = 0x22FFFFFF;
                     stroke = 0x38FFFFFF;
                     fg = 0xFFE2E8F0;
                     break;
             }
-            TextView chip = a.text(b.label, 11f, fg);
-            chip.setTypeface(Typeface.create("sans-serif-medium", Typeface.BOLD));
-            chip.setPadding(a.dp(9), a.dp(4), a.dp(9), a.dp(4));
             GradientDrawable gd = a.bg(bg, 999f);
             gd.setStroke(MobileTheme.hairlinePx(a), stroke);
-            chip.setBackground(gd);
+            View chipView;
+            if (b.accentTone == 5) {
+                LinearLayout pill = a.row();
+                pill.setTag("playback-info-badge-interp");
+                pill.setGravity(Gravity.CENTER_VERTICAL);
+                pill.setPadding(a.dp(8), a.dp(3.5f), a.dp(9), a.dp(3.5f));
+                pill.setBackground(gd);
+                MobileIcons.IconView fiIcon =
+                        MobileIcons.create(a, MobileIcons.IC_FRAME_INTERP, 12.5f, 0xFF67E8F9);
+                LinearLayout.LayoutParams icLp =
+                        new LinearLayout.LayoutParams(a.dp(12.5f), a.dp(12.5f));
+                icLp.rightMargin = a.dp(4);
+                pill.addView(fiIcon, icLp);
+                TextView lbl = a.text(b.label, 11f, fg);
+                lbl.setTypeface(Typeface.create("sans-serif-medium", Typeface.BOLD));
+                pill.addView(lbl);
+                chipView = pill;
+            } else {
+                TextView chip = a.text(b.label, 11f, fg);
+                chip.setTypeface(Typeface.create("sans-serif-medium", Typeface.BOLD));
+                chip.setPadding(a.dp(9), a.dp(4), a.dp(9), a.dp(4));
+                chip.setBackground(gd);
+                chipView = chip;
+            }
             LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(-2, -2);
             if (i > 0) lp.leftMargin = a.dp(6);
-            row.addView(chip, lp);
+            row.addView(chipView, lp);
         }
     }
 
@@ -740,8 +847,7 @@ final class MobilePlaybackDetailsSheet {
             pairRow.addView(left, lLp);
 
             if (i + 1 < cards.size()) {
-                View right =
-                        buildCardView(a, cards.get(i + 1), cardBgColor, state.cardValueViews);
+                View right = buildCardView(a, cards.get(i + 1), cardBgColor, state.cardValueViews);
                 LinearLayout.LayoutParams rLp = new LinearLayout.LayoutParams(0, -2, 1f);
                 rLp.leftMargin = a.dp(8);
                 pairRow.addView(right, rLp);

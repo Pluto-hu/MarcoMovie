@@ -446,7 +446,7 @@ final class PadAdaptationLineSelectionAndUpdateTests: XCTestCase {
             version: "0.8.13",
             buildNumber: 120,
             releaseNotes: "- **断点续传修复**",
-            downloadUrl: "https://github.com/Pilipala9919/MarcoMovie/releases/download/ios-v0.8.13/MarcoMovie-0.8.13-ios-unsigned.ipa",
+            downloadUrl: "https://marcotv.wlj9919.top/movie/ota/MarcoMovie-0.8.13-ios-unsigned.ipa",
             sha256: expectedSha
         )
 
@@ -489,7 +489,7 @@ final class PadAdaptationLineSelectionAndUpdateTests: XCTestCase {
             version: "0.8.13",
             buildNumber: 120,
             releaseNotes: "修复超时",
-            downloadUrl: "https://github.com/Pilipala9919/MarcoMovie/releases/download/ios-v0.8.13/MarcoMovie-0.8.13-ios-unsigned.ipa",
+            downloadUrl: "https://marcotv.wlj9919.top/movie/ota/MarcoMovie-0.8.13-ios-unsigned.ipa",
             sha256: expectedSha
         )
         let service = AppUpdateService(session: makeUpdateMockSession())
@@ -1075,7 +1075,7 @@ final class PadAdaptationLineSelectionAndUpdateTests: XCTestCase {
         XCTAssertFalse(CspBridge.isConfigCenterItem(playableVideo))
     }
 
-    func testAppUpdateServiceStaleMirrorAutoProbesGithubReleasesForNewerVersion() async throws {
+    func testAppUpdateServiceUsesOnlyOfficialFeedEvenWhenUpToDate() async throws {
         let staleMirrorJson = """
         {
           "version": "0.8.13",
@@ -1085,37 +1085,10 @@ final class PadAdaptationLineSelectionAndUpdateTests: XCTestCase {
           "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
         }
         """
-        let expectedGithubSha = String(repeating: "b", count: 64)
-        let freshGithubJson = """
-        [
-          {
-            "tag_name": "ios-v0.8.14",
-            "name": "Marco Movie iOS / iPadOS 0.8.14 (Build 121)",
-            "body": "- 修复配置中心对比度与无框品牌铭牌",
-            "draft": false,
-            "prerelease": false,
-            "assets": [
-              {
-                "name": "MarcoMovie-0.8.14-ios-iphone-ipad-unsigned.ipa",
-                "browser_download_url": "https://github.com/Pilipala9919/MarcoMovie/releases/download/ios-v0.8.14/MarcoMovie-0.8.14-ios-iphone-ipad-unsigned.ipa",
-                "digest": "sha256:\(expectedGithubSha)",
-                "size": 12345678
-              }
-            ]
-          }
-        ]
-        """
         let urlsVisited = UpdateTestLockedBox<[String]>([])
         UpdateResumeMockURLProtocol.setHandler { req in
             let urlStr = req.url?.absoluteString ?? ""
             urlsVisited.mutate { $0.append(urlStr) }
-            if urlStr.contains("api.github.com") {
-                return UpdateMockSegmentResponse(
-                    statusCode: 200,
-                    headers: ["Content-Type": "application/json"],
-                    body: Data(freshGithubJson.utf8)
-                )
-            }
             return UpdateMockSegmentResponse(
                 statusCode: 200,
                 headers: ["Content-Type": "application/json"],
@@ -1125,7 +1098,6 @@ final class PadAdaptationLineSelectionAndUpdateTests: XCTestCase {
 
         let service = AppUpdateService(
             manifestUrl: AppUpdateService.defaultManifestUrl,
-            fallbackReleasesUrl: AppUpdateService.githubReleasesUrl,
             session: makeUpdateMockSession()
         )
         let (relation, release) = try await service.checkForUpdate(
@@ -1133,21 +1105,20 @@ final class PadAdaptationLineSelectionAndUpdateTests: XCTestCase {
             currentBuild: 120,
             preferIos14: false
         )
-        XCTAssertEqual(relation, .updateAvailable)
-        XCTAssertEqual(release.version, "0.8.14")
-        XCTAssertEqual(release.sha256, expectedGithubSha)
-        XCTAssertTrue(urlsVisited.value.contains(where: { $0 == AppUpdateService.defaultManifestUrl }))
-        XCTAssertTrue(urlsVisited.value.contains(where: { $0.contains("api.github.com") }))
+        XCTAssertEqual(relation, .upToDate)
+        XCTAssertEqual(release.version, "0.8.13")
+        XCTAssertTrue(release.downloadUrl.isEmpty)
+        XCTAssertEqual(urlsVisited.value, [AppUpdateService.defaultManifestUrl])
     }
 
     func testAppUpdateServiceUsesDedicatedOtaChannelAndTrustsOtaProxyPath() async throws {
         XCTAssertEqual(
             AppUpdateService.mirrorManifestUrl,
-            "https://marcotv.wlj9919.top/movie/updates/ios-ota.json"
+            "https://marcotv.wlj9919.top/movie/updates/ios-ota-v2.json"
         )
         XCTAssertEqual(
             AppUpdateService.defaultManifestUrl,
-            "https://marcotv.wlj9919.top/movie/updates/ios-ota.json"
+            "https://marcotv.wlj9919.top/movie/updates/ios-ota-v2.json"
         )
         XCTAssertEqual(
             AppUpdateService.officialDownloadPageUrl,
@@ -1215,7 +1186,6 @@ final class PadAdaptationLineSelectionAndUpdateTests: XCTestCase {
         }
         let service = AppUpdateService(
             manifestUrl: AppUpdateService.defaultManifestUrl,
-            fallbackReleasesUrl: AppUpdateService.githubReleasesUrl,
             session: makeUpdateMockSession()
         )
         let (relation, release) = try await service.checkForUpdate(
@@ -1226,7 +1196,7 @@ final class PadAdaptationLineSelectionAndUpdateTests: XCTestCase {
         XCTAssertEqual(relation, .updateAvailable)
         XCTAssertEqual(release.version, "0.8.19")
         XCTAssertEqual(release.downloadUrl, mainOtaUrl.absoluteString)
-        XCTAssertEqual(urlsVisited.value, ["https://marcotv.wlj9919.top/movie/updates/ios-ota.json"])
+        XCTAssertEqual(urlsVisited.value, ["https://marcotv.wlj9919.top/movie/updates/ios-ota-v2.json"])
 
         // Manual-download-only feed (packages: {}) also parses cleanly and returns without GitHub fallback
         let manualOnlyJson = """

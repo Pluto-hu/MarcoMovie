@@ -466,8 +466,10 @@ public final class MobilePostureLayout {
                     w >= h);
         }
 
-        // Priority 3: Low-height landscape (safeH < 480dp && w > h) with explicit capacity check.
-        if (usableHDp < 480f && w > h) {
+        // Priority 3: Low-height landscape (window h < 480dp && w > h) with explicit capacity
+        // check. Full-screen tablets (hDp >= 480dp, e.g. 960x600dp / 1024x640dp) must NEVER be
+        // demoted into phone low-height landscape when floating top/bottom overlay bars are passed.
+        if (hDp < 480f && w > h) {
             final float gapDp = 16f;
             final float availWDp = Math.max(0f, usableWDp - gapDp);
             final float leftColDp = availWDp * 0.44f;
@@ -858,7 +860,8 @@ public final class MobilePostureLayout {
             int minRightW = dpToPx(300f, density);
             int availDetailW = Math.max(minLeftW + minRightW, stageW - paneGapPx);
             int rawLeftW = Math.round(availDetailW * 0.46f);
-            int maxLeftW = Math.min(dpToPx(640f, density), Math.max(minLeftW, availDetailW - minRightW));
+            int maxLeftW =
+                    Math.min(dpToPx(640f, density), Math.max(minLeftW, availDetailW - minRightW));
             int leftW = clampSafe(rawLeftW, minLeftW, maxLeftW);
             RectPx primaryPane =
                     new RectPx(safeRect.left, safeRect.top, safeRect.left + leftW, safeRect.bottom);
@@ -883,7 +886,9 @@ public final class MobilePostureLayout {
             int detailTitleMaxW =
                     boundTitleWidth(
                             dpToPx(460f, density),
-                            Math.max(dpToPx(200f, density), primaryPane.width() - horizontalMarginPx),
+                            Math.max(
+                                    dpToPx(200f, density),
+                                    primaryPane.width() - horizontalMarginPx),
                             primaryPane.width(),
                             density);
             int homeTitleMaxH =
@@ -1009,22 +1014,28 @@ public final class MobilePostureLayout {
                     false);
         }
 
-        // Priority 8: Wide foldable cover screen (e.g. 466x880dp) — compact single-column.
-        if (wDp >= 430f && wDp < 600f && aspect >= 0.50f && aspect < 0.96f) {
+        // Priority 8: Wide foldable cover screen (e.g. 466x880dp, 440x707dp) & 1:1 compact square
+        // outer cover screens (e.g. Pura X / flip 380x380dp..392x410dp) — compact single-column.
+        boolean compactSquareCover = wDp < 600f && hDp < 540f && aspect >= 0.72f;
+        if ((wDp >= 430f && wDp < 600f && aspect >= 0.50f && aspect < 0.96f)
+                || compactSquareCover) {
+            float minHeroDp = compactSquareCover ? 210f : 380f;
+            float maxHeroDp = compactSquareCover ? 300f : 520f;
+            float maxDetailHeroDp = compactSquareCover ? 300f : 528f;
             int homeHeroH =
                     capToSafeHeight(
                             clampSafe(
                                     Math.round(h * 0.56f),
-                                    dpToPx(380f, density),
-                                    dpToPx(520f, density)),
+                                    dpToPx(minHeroDp, density),
+                                    dpToPx(maxHeroDp, density)),
                             safeRect.height(),
                             density);
             int detailHeroH =
                     capToSafeHeight(
                             clampSafe(
-                                    Math.round(h * 0.50f),
-                                    dpToPx(340f, density),
-                                    dpToPx(460f, density)),
+                                    Math.round(h * 0.57f),
+                                    dpToPx(minHeroDp, density),
+                                    dpToPx(maxDetailHeroDp, density)),
                             safeRect.height(),
                             density);
             int titleMaxW =
@@ -1099,9 +1110,9 @@ public final class MobilePostureLayout {
         int detailHeroH =
                 capToSafeHeight(
                         clampSafe(
-                                Math.round(h * 0.54f),
-                                dpToPx(340f, density),
-                                dpToPx(480f, density)),
+                                Math.round(h * 0.61f),
+                                dpToPx(390f, density),
+                                dpToPx(556f, density)),
                         safeRect.height(),
                         density);
         int titleMaxW =
@@ -1417,7 +1428,8 @@ public final class MobilePostureLayout {
     /** Computes the adaptive shell & page layout geometry for any Android phone / foldable / tablet ratio. */
     public static AdaptiveShellSpec computeAdaptiveShell(WindowSnapshot snap) {
         Spec base = compute(snap, 0, 0, 0, 0);
-        return computeAdaptiveShellForPosture(base.posture, base.windowWidthDp, base.windowHeightDp);
+        return computeAdaptiveShellForPosture(
+                base.posture, base.windowWidthDp, base.windowHeightDp);
     }
 
     public static AdaptiveShellSpec computeAdaptiveShellForPosture(
@@ -1431,8 +1443,7 @@ public final class MobilePostureLayout {
                     p, w, h, 52, 28, 520, 70, true, true, maxContentDp, 2, 2, 5, 4, 2);
         }
         if (p == Posture.BOOK_VERTICAL_HINGE) {
-            return new AdaptiveShellSpec(
-                    p, w, h, 50, 22, 480, 70, true, true, 920, 2, 2, 4, 3, 2);
+            return new AdaptiveShellSpec(p, w, h, 50, 22, 480, 70, true, true, 920, 2, 2, 4, 3, 2);
         }
         if (p == Posture.NEAR_SQUARE_INNER) {
             boolean wideEnoughForLiveSplit = w >= 660f;
@@ -1508,8 +1519,7 @@ public final class MobilePostureLayout {
                     w >= 500f ? 3 : 2,
                     1);
         }
-        return new AdaptiveShellSpec(
-                p, w, h, 48, 14, 428, 68, false, false, -1, 1, 1, 3, 2, 1);
+        return new AdaptiveShellSpec(p, w, h, 48, 14, 428, 68, false, false, -1, 1, 1, 3, 2, 1);
     }
 
     /** Human-readable Chinese device form-factor profile label for diagnostics & tests. */

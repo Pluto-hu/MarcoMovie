@@ -342,6 +342,11 @@ public final class CspBridge: @unchecked Sendable {
         if video.lines.isEmpty && lowerId.hasPrefix("{") && lowerId.contains("\"actionid\"") {
             return true
         }
+        if video.lines.isEmpty {
+            let title = video.title.components(separatedBy: CharacterSet.whitespacesAndNewlines
+                .union(CharacterSet(charactersIn: "⚙️┃|｜丨·•-—_/:：[]【】()（）"))).joined()
+            if ["配置中心", "源配置中心", "网盘配置", "云盘配置", "源内配置"].contains(title) { return true }
+        }
         let trimmedRemarks = video.remarks.trimmingCharacters(in: .whitespacesAndNewlines)
         if video.lines.isEmpty && (trimmedRemarks.contains("点击扫码登录") || trimmedRemarks.contains("扫码登录")) {
             return true
@@ -576,6 +581,10 @@ public final class CspBridge: @unchecked Sendable {
         let trimmedApi = site.api.trimmingCharacters(in: .whitespacesAndNewlines)
         if trimmedApi.hasPrefix("csp_Local") { return false }
         if site.key == "mydrive" { return false }
+        // A config script named "网盘配置" must run its own home/category/detail
+        // implementation before any name-based MyDrive emulation.
+        if (site.hasQuickJsAdapter || site.isPythonSource || site.isCatPaw || site.isHttpApi && site.type == 4),
+           isConfigCenterSite(site) { return false }
         if CspRuleEngines.supports(site) { return true }
         if isAppYsSite(site) { return true }
         let isCspOrScript = site.type == 3 || site.isScriptOrJarApi || isBannerNoticeSite(site)
@@ -1444,6 +1453,23 @@ public final class CspBridge: @unchecked Sendable {
                     }
                 }
             }
+            let rawDoubanType = Self.stringValue(item["type"] ?? item["subtype"]).lowercased()
+            let isTvItem = (item["is_tv"] as? Bool) ?? (rawDoubanType == "tv")
+            let mediaCategory: String = {
+                if parsedMeta.tag.contains("动画") || parsedMeta.tag.contains("动漫") {
+                    return "动漫"
+                }
+                if categoryId == "show_hot" || parsedMeta.tag.contains("真人秀") || parsedMeta.tag.contains("脱口秀") || parsedMeta.tag.contains("综艺") {
+                    return "综艺"
+                }
+                if parsedMeta.tag.contains("纪录片") {
+                    return "纪录片"
+                }
+                if isTvItem || categoryId == "tv_hot" || categoryId == "tv" || categoryId == "rank_list_tv" {
+                    return "剧集"
+                }
+                return "电影"
+            }()
             let remarks = !ratingStr.isEmpty ? ratingStr : Self.stringValue(item["episodes_info"])
             videos.append(
                 CmsVideo(
@@ -1458,6 +1484,7 @@ public final class CspBridge: @unchecked Sendable {
                     description: plotDescription,
                     tag: parsedMeta.tag,
                     doubanScore: parsedScore,
+                    mediaCategory: mediaCategory,
                     backdropUrl: backdrop
                 )
             )

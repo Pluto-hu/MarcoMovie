@@ -8,6 +8,7 @@ import XCTest
 @testable import MarcoIOSCore
 
 #if os(iOS)
+import SceneKit
 import UIKit
 @testable import MarcoMovieIOS
 
@@ -310,6 +311,58 @@ final class IOSSimulatorVerificationTests: XCTestCase {
             if pixels[idx] > 18 || pixels[idx + 1] > 18 || pixels[idx + 2] > 18 {
                 count += 1
             }
+        }
+        return count
+    }
+
+    // A failed Metal color conversion can leave a perfectly distinct, opaque
+    // white silhouette for every model. Inspect color and contrast on the GPU output.
+    private func assertCompanionRendered(_ image: UIImage, index: Int) throws {
+        let cg = try XCTUnwrap(image.cgImage)
+        let side = 128
+        var pixels = [UInt8](repeating: 0, count: side * side * 4)
+        let ctx = try XCTUnwrap(CGContext(
+            data: &pixels, width: side, height: side, bitsPerComponent: 8,
+            bytesPerRow: side * 4, space: CGColorSpaceCreateDeviceRGB(),
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ))
+        ctx.draw(cg, in: CGRect(x: 0, y: 0, width: side, height: side))
+        var dark = 0, bright = 0, chromatic = 0, torso = 0, warm = 0
+        for i in stride(from: 0, to: pixels.count, by: 4) where pixels[i + 3] > 230 {
+            let r = Int(pixels[i]), g = Int(pixels[i + 1]), b = Int(pixels[i + 2])
+            // CGContext's bottom-up rows 28...40 cover the torso. A
+            // detached rigid face cannot pass without the skinned body.
+            let x = (i / 4) % side, y = i / (4 * side)
+            if (50...78).contains(x), (28...40).contains(y) { torso += 1 }
+            if max(r, g, b) < 125 { dark += 1 }
+            if max(r, g, b) > 145 { bright += 1 }
+            if max(r, g, b) - min(r, g, b) > 18 { chromatic += 1 }
+            if r > 100 && r - b > 35 && r - g > 18 { warm += 1 }
+        }
+        XCTAssertGreaterThan(torso, 175, "Missing body on companion \(index)")
+        XCTAssertGreaterThan(dark, 35, "Missing dark details on companion \(index)")
+        XCTAssertGreaterThan(bright, 35, "Missing highlights on companion \(index)")
+        if index == 1 {
+            // The uncostumed ghost's color comes from the tongue and blush.
+            XCTAssertGreaterThan(warm, 12, "Missing color on the ghost's face")
+        } else {
+            XCTAssertGreaterThan(chromatic, 80, "Missing color on companion \(index)")
+        }
+    }
+
+    private func tonguePixels(in image: UIImage) throws -> Int {
+        // Count saturated orange only, excluding blush and the dark inner smile.
+        let cg = try XCTUnwrap(image.cgImage)
+        let side = 192
+        var pixels = [UInt8](repeating: 0, count: side * side * 4)
+        let ctx = try XCTUnwrap(CGContext(data: &pixels, width: side, height: side, bitsPerComponent: 8,
+            bytesPerRow: side * 4, space: CGColorSpaceCreateDeviceRGB(),
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue))
+        ctx.draw(cg, in: CGRect(x: 0, y: 0, width: side, height: side))
+        var count = 0
+        for i in stride(from: 0, to: pixels.count, by: 4) where pixels[i+3] > 230 {
+            let r = Int(pixels[i])
+            if r > 130 && r - Int(pixels[i+1]) > 94 && r - Int(pixels[i+2]) > 112 { count += 1 }
         }
         return count
     }
@@ -1660,6 +1713,34 @@ final class IOSSimulatorVerificationTests: XCTestCase {
                 "iPhone Library inline title must not clip above safeAreaInsets.top (minY=\(libTitleFrame.minY), safeTop=\(safeTop))"
             )
 
+            // Hit-test through the window, including root-tab overlays above the nav stack.
+            func assertBackIsReachable(_ nav: UINavigationController, file: StaticString = #filePath, line: UInt = #line) async throws {
+                // Network fixtures and a cold renderer can delay the first layout.
+                // Wait for the actual push, then hit-test once without retrying taps.
+                let deadline = Date().addingTimeInterval(2)
+                repeat {
+                    try await Task.sleep(nanoseconds: 16_000_000)
+                } while nav.transitionCoordinator != nil && Date() < deadline
+                XCTAssertNil(nav.transitionCoordinator, "Push did not finish", file: file, line: line)
+                window.layoutIfNeeded()
+                let bar = nav.navigationBar
+                XCTAssertFalse(nav.isNavigationBarHidden)
+                XCTAssertNotNil(bar.backItem)
+                let point = bar.convert(CGPoint(x: 36, y: bar.bounds.midY), to: window)
+                let hit = try XCTUnwrap(window.hitTest(point, with: nil))
+                XCTAssertTrue(hit !== bar && hit.isDescendant(of: bar), "Back unreachable in \(String(describing: nav.topViewController)): \(hit)", file: file, line: line)
+                XCTAssertFalse(coordinator.editorialTopBarViewForTesting?.isUserInteractionEnabled == true)
+            }
+            let libraryNav = try XCTUnwrap(libraryVC.navigationController)
+            let report = ViewingYearViewController(store: AppStateStore.shared, initialGranularity: .month)
+            libraryNav.pushViewController(report, animated: true)
+            try await assertBackIsReachable(libraryNav)
+            XCTAssertEqual(report.navigationItem.rightBarButtonItem?.accessibilityIdentifier, "marco.viewing.period")
+            XCTAssertTrue(libraryNav.popViewController(animated: false) === report)
+            await settle(seconds: 0.25)
+            XCTAssertTrue(libraryNav.topViewController === libraryVC)
+            XCTAssertTrue(libraryNav.isNavigationBarHidden)
+
             // Settings
             coordinator.presentDemoScreen("settings")
             await settle(seconds: 0.55)
@@ -1706,8 +1787,15 @@ final class IOSSimulatorVerificationTests: XCTestCase {
                 true,
                 "Pushed Settings secondary page must keep interactivePopGestureRecognizer enabled"
             )
-            settingsNav.popToRootViewController(animated: false)
+            try await assertBackIsReachable(settingsNav)
+            XCTAssertTrue(settingsNav.popViewController(animated: false) === appearanceVC)
+            let playback = PlaybackSettingsViewController(store: AppStateStore.shared)
+            settingsNav.pushViewController(playback, animated: true)
+            try await assertBackIsReachable(settingsNav)
+            XCTAssertTrue(settingsNav.popViewController(animated: false) === playback)
             await settle(seconds: 0.25)
+            XCTAssertTrue(settingsNav.topViewController === settingsVC)
+            XCTAssertTrue(settingsNav.isNavigationBarHidden)
         }
 
         // 4. Studio Gallery 3D Ribbon Helix (StudioRibbonHelixViewController)
@@ -2601,6 +2689,12 @@ final class IOSSimulatorVerificationTests: XCTestCase {
         detailVC.view.setNeedsLayout()
         detailVC.view.layoutIfNeeded()
 
+        let detailPrimaryCTA = try XCTUnwrap(findView(accessibilityIdentifier: "marco.detail.stage1.play_button", in: detailVC.view) as? UIButton)
+        XCTAssertTrue(detailPrimaryCTA.isEnabled)
+        if #available(iOS 15.0, *) {
+            XCTAssertEqual(detailPrimaryCTA.configuration?.baseBackgroundColor, MarcoColors.playbackActionFill)
+            XCTAssertEqual(detailPrimaryCTA.configuration?.baseForegroundColor, UIColor.white)
+        }
         let primaryPlayTitle = detailVC.primaryPlayButtonTitleForTesting
         XCTAssertTrue(
             primaryPlayTitle == "播放" || primaryPlayTitle == "继续播放",
@@ -2643,6 +2737,10 @@ final class IOSSimulatorVerificationTests: XCTestCase {
         splitVC.view.setNeedsLayout()
         splitVC.view.layoutIfNeeded()
 
+        let compactFavorite = splitVC.headerFavoriteButtonForTesting
+        XCTAssertGreaterThan(compactFavorite.bounds.height, 0)
+        XCTAssertEqual(compactFavorite.layer.cornerRadius, compactFavorite.bounds.height * 0.5, accuracy: 0.5)
+        XCTAssertTrue(compactFavorite.clipsToBounds)
         let miniStage = splitVC.miniPlayerStageViewForTesting
         let lowerContainer = splitVC.lowerDetailContainerForTesting
         XCTAssertFalse(miniStage.isHidden, "Stage 2 upper mini-player stage must be visible")
@@ -3099,8 +3197,230 @@ final class IOSSimulatorVerificationTests: XCTestCase {
             )
         }
         try await captureWindow(window, filename: "\(prefix)_19_v6_mine_center.png", settleSeconds: 0.3)
+        let companion = try XCTUnwrap(findView(accessibilityIdentifier: "marco.mine.companion", in: mineVC.view) as? MarcoMascotView)
+        let nickname = try XCTUnwrap(findView(accessibilityIdentifier: "marco.mine.nickname_label", in: mineVC.view))
+        XCTAssertLessThanOrEqual(nickname.convert(nickname.bounds, to: window).maxX, companion.convert(companion.bounds, to: window).minX + 1)
+        XCTAssertGreaterThan(companion.bounds.width, 60)
+        if !wantLandscape && !isPad {
+            let stage = try XCTUnwrap(findSubview(ofType: SCNView.self, in: companion))
+            let directory = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first!
+                .appendingPathComponent("sim-screenshots", isDirectory: true)
+            let store = AppStateStore.shared
+            if store.storage.mascotProgress(config: store.config).starter == nil {
+                XCTAssertEqual(companion.displayedIndex, 0)
+                let gift = stage.snapshot()
+                try gift.pngData()?.write(to: directory.appendingPathComponent("\(prefix)_portrait_0.png"))
+                try assertCompanionRendered(gift, index: 0)
+                companion.react()
+                companion.react()
+                let ceremony = try XCTUnwrap(findSubview(ofType: MarcoBuddyReveal.self, in: window))
+                try await captureWindow(window, filename: "\(prefix)_buddy_gift.png", settleSeconds: 2.2)
+                await settle(seconds: 0.84)
+                try await captureWindow(window, filename: "\(prefix)_buddy_open.png", settleSeconds: 0.05)
+                for _ in 0..<40 {
+                    if ceremony.readyForScratchForTesting { break }
+                    await settle(seconds: 0.12)
+                }
+                XCTAssertTrue(ceremony.readyForScratchForTesting)
+                try await captureWindow(window, filename: "\(prefix)_buddy_frost.png", settleSeconds: 0.1)
+                ceremony.sampleScratchForTesting(complete: false)
+                try await captureWindow(window, filename: "\(prefix)_buddy_scratch.png", settleSeconds: 0.15)
+                ceremony.sampleScratchForTesting(complete: true)
+                try await captureWindow(window, filename: "\(prefix)_buddy_wake.png", settleSeconds: 1.36)
+                await settle(seconds: 4.65)
+                XCTAssertNil(ceremony.window)
+                let starter = try XCTUnwrap(store.storage.mascotProgress(config: store.config).starter)
+                XCTAssertEqual(starter, MascotProgress.plainID)
+                XCTAssertEqual(companion.displayedIndex, 1)
+                XCTAssertEqual(companion.accessibilityLabel, "素身")
+                try await captureWindow(window, filename: "\(prefix)_mine_draw.png", settleSeconds: 0.20)
+            }
+            for key in ["favorites", "history", "media"] {
+                XCTAssertNil(findView(accessibilityIdentifier: "marco.mine.stat." + key, in: mineVC.view))
+            }
+            var portraits = Set<Data>()
+            for index in 1...8 {
+                companion.configure(index: index)
+                XCTAssertEqual(companion.accessibilityLabel, index == 1 ? "素身" : BuddyItem.all.first(where: { $0.slot == index })?.name)
+                try await captureWindow(window, filename: "\(prefix)_companion_\(index).png", settleSeconds: 0.20)
+                // The window renderer can omit Metal-backed views. Inspect
+                // actual SceneKit output as well as the page composition.
+                let portrait = stage.snapshot()
+                let png = try XCTUnwrap(portrait.pngData())
+                portraits.insert(Data(SHA256.hash(data: png)))
+                try png.write(to: directory.appendingPathComponent("\(prefix)_portrait_\(index).png"))
+                try assertCompanionRendered(portrait, index: index)
+                var angles = Set<Data>()
+                for point in MarcoMascotView.Viewpoint.allCases {
+                    let shot = companion.inspectForTesting(point)
+                    XCTAssertGreaterThan(countOpaquePixels(shot), 120, "Empty view \(index) \(point)")
+                    let bytes = try XCTUnwrap(shot.pngData())
+                    angles.insert(Data(SHA256.hash(data: bytes)))
+                    try bytes.write(to: directory.appendingPathComponent("\(prefix)_orbit_\(index)_\(point.rawValue).png"))
+                }
+                XCTAssertEqual(angles.count, 6, "Each view must show a different angle of the rig")
+                let waving = companion.sampleGreetingForTesting()
+                let posePNG = try XCTUnwrap(waving.pngData())
+                try posePNG.write(to: directory.appendingPathComponent("\(prefix)_greeting_\(index).png"))
+                XCTAssertNotEqual(SHA256.hash(data: posePNG), SHA256.hash(data: png))
+                try assertCompanionRendered(waving, index: index)
+                if index == 1 {
+                    let visible = try tonguePixels(in: portrait)
+                    for frame in 0...40 {
+                        let shot = companion.sampleReactionForTesting(.tease, t: Float(frame) / 40)
+                        let name = String(format: "%@_tease_%03d.png", prefix, frame)
+                        try XCTUnwrap(shot.pngData()).write(to: directory.appendingPathComponent(name))
+                    }
+                    XCTAssertGreaterThan(visible, 25)
+                    for (frame, time) in [Float(0.17), 0.36, 0.56, 0.67, 0.86, 1].enumerated() {
+                        let shot = companion.sampleReactionForTesting(.tease, t: time)
+                        let count = try tonguePixels(in: shot)
+                        if frame == 1 { XCTAssertLessThan(count, visible / 8) }
+                        if frame == 3 || frame == 5 { XCTAssertGreaterThan(count, visible / 2) }
+                        let file = "\(prefix)_tongue_\(frame).png"
+                        try XCTUnwrap(shot.pngData()).write(to: directory.appendingPathComponent(file))
+                    }
+                    for angle in [MarcoMascotView.Viewpoint.left, .right, .bottom] {
+                        companion.look(from: angle, animated: false)
+                        for (frame, time) in [Float(0.36), 0.67].enumerated() {
+                            let shot = companion.sampleReactionForTesting(.tease, t: time)
+                            if frame == 0 { XCTAssertLessThan(try tonguePixels(in: shot), visible / 8) }
+                            let file = "\(prefix)_tongue_view_\(angle.rawValue)_\(frame).png"
+                            try XCTUnwrap(shot.pngData()).write(to: directory.appendingPathComponent(file))
+                        }
+                    }
+                    companion.look(from: .front, animated: false)
+                }
+                if index == 1 || index == 6 {
+                    for (reaction, time) in [(MarcoMascotView.Motion.stroll, Float(0.5)), (.nuzzle, 0.46),
+                                             (.twitch, 0.32), (.peek, 0.52), (.focus, 1), (.lift, 0.9)] {
+                        let response = companion.sampleReactionForTesting(reaction, t: time)
+                        if reaction == .nuzzle {
+                            // The ghost closes both eyes. A dark iris is deliberately absent.
+                            XCTAssertGreaterThan(countOpaquePixels(response), countOpaquePixels(portrait) / 2)
+                        } else {
+                            try assertCompanionRendered(response, index: index)
+                        }
+                        let sample = try XCTUnwrap(response.pngData())
+                        let file = "\(prefix)_reaction_\(index)_\(reaction).png"
+                        try sample.write(to: directory.appendingPathComponent(file))
+                        XCTAssertNotEqual(SHA256.hash(data: try XCTUnwrap(response.pngData())), SHA256.hash(data: png))
+                    }
+                }
+                let side = companion.sampleTurnForTesting()
+                let sidePNG = try XCTUnwrap(side.pngData())
+                try sidePNG.write(to: directory.appendingPathComponent("\(prefix)_turn_\(index).png"))
+                try assertCompanionRendered(side, index: index)
+                XCTAssertNotEqual(SHA256.hash(data: sidePNG), SHA256.hash(data: png))
+                let closed = companion.sampleGreetingForTesting(blink: true)
+                let blinkPNG = try XCTUnwrap(closed.pngData())
+                try blinkPNG.write(to: directory.appendingPathComponent("\(prefix)_blink_\(index).png"))
+                XCTAssertNotEqual(SHA256.hash(data: blinkPNG), SHA256.hash(data: png))
+                companion.react()
+            }
+            XCTAssertEqual(portraits.count, 8)
+            for item in BuddyItem.all {
+                XCTAssertNotNil(UIImage(named: "buddy_item_\(item.slot)"))
+                companion.configure(items: [item.id])
+                XCTAssertEqual(companion.displayedItems, Set([item.slot]))
+            }
+            for slots in [[6, 19, 17, 22], [10, 20, 18, 24], [10, 18, 24]] {
+                let items = BuddyItem.all.filter { slots.contains($0.slot) }.map(\.id)
+                companion.configure(items: items)
+                XCTAssertEqual(companion.displayedItems, Set(slots))
+                for point in [MarcoMascotView.Viewpoint.front, .left, .back] {
+                    let sample = companion.inspectForTesting(point)
+                    XCTAssertGreaterThan(countOpaquePixels(sample), 120)
+                    let key = slots.map { String($0) }.joined(separator: "-")
+                    let file = "\(prefix)_mix_\(key)_\(point.rawValue).png"
+                    try XCTUnwrap(sample.pngData()).write(to: directory.appendingPathComponent(file))
+                }
+            }
+            companion.configure(items: store.storage.mascotProgress(config: store.config).equipped)
+            let choose = try XCTUnwrap(findView(accessibilityIdentifier: "marco.mine.companion.picker", in: mineVC.view) as? UIButton)
+            choose.sendActions(for: .touchUpInside)
+            try await captureWindow(window, filename: "\(prefix)_companion_picker.png", settleSeconds: 0.6)
+            let preview = try XCTUnwrap(findView(accessibilityIdentifier: "marco.mine.companion.preview", in: window) as? MarcoMascotView)
+            let brand = try XCTUnwrap(findView(accessibilityIdentifier: "marco.buddy.wordmark", in: window) as? UILabel)
+            XCTAssertEqual(brand.text, "MarcoBuddy")
+            XCTAssertEqual(brand.font.fontName, "MarcoBuddy-Regular")
+            XCTAssertGreaterThan(brand.bounds.width, 80)
+            try assertCompanionRendered(preview.still(), index: try XCTUnwrap(preview.displayedIndex))
+            let before = store.storage.mascotProgress(config: store.config)
+            let sections = try XCTUnwrap(findView(accessibilityIdentifier: "marco.buddy.categories", in: window) as? UISegmentedControl)
+            let grid = try XCTUnwrap(findView(accessibilityIdentifier: "marco.buddy.inventory", in: window) as? UICollectionView)
+            XCTAssertEqual(sections.numberOfSegments, 4)
+            for section in [0, 1, 2, 3] {
+                sections.selectedSegmentIndex = section
+                sections.sendActions(for: .valueChanged)
+                grid.delegate?.collectionView?(grid, didSelectItemAt: IndexPath(item: 1, section: 0))
+            }
+            XCTAssertEqual(preview.displayedItems, Set([6, 20, 11, 22]))
+            grid.delegate?.collectionView?(grid, didSelectItemAt: IndexPath(item: 0, section: 0))
+            XCTAssertEqual(preview.displayedItems, Set([6, 20, 11]))
+            #if MARCO_BUDDY_FITTING_TEST
+            XCTAssertTrue(BuddyItem.all.allSatisfy { before.canChoose($0.id) })
+            let save = try XCTUnwrap(findView(accessibilityIdentifier: "marco.mine.companion.choose", in: window) as? UIButton)
+            XCTAssertTrue(save.isEnabled)
+            #endif
+            try await captureWindow(window, filename: "\(prefix)_buddy_fit.png", settleSeconds: 0.6)
+            let reset = try XCTUnwrap(findView(accessibilityIdentifier: "marco.buddy.reset", in: window) as? UIButton)
+            reset.sendActions(for: .touchUpInside)
+            XCTAssertTrue(preview.displayedItems.isEmpty)
+            XCTAssertEqual(store.storage.mascotProgress(config: store.config).equipped, before.equipped)
+            let inspect = try XCTUnwrap(findView(accessibilityIdentifier: "marco.buddy.inspect", in: window) as? UIButton)
+            inspect.sendActions(for: .touchUpInside)
+            await settle(seconds: 0.7)
+            let orbit = try XCTUnwrap(findView(accessibilityIdentifier: "marco.buddy.orbit.model", in: window) as? MarcoMascotView)
+            let views = try XCTUnwrap(findView(accessibilityIdentifier: "marco.buddy.orbit.views", in: window) as? UISegmentedControl)
+            XCTAssertEqual(views.numberOfSegments, 6)
+            XCTAssertEqual(orbit.displayedIndex, preview.displayedIndex)
+            views.selectedSegmentIndex = 1
+            views.sendActions(for: .valueChanged)
+            try await captureWindow(window, filename: "\(prefix)_buddy_inspect.png", settleSeconds: 0.5)
+            XCTAssertEqual(orbit.accessibilityValue, "背面")
+            XCTAssertGreaterThan(countOpaquePixels(orbit.still()), 120)
+            var orbitOwner: UIResponder? = orbit
+            while let node = orbitOwner, !(node is UIViewController) { orbitOwner = node.next }
+            let controller = try XCTUnwrap(orbitOwner as? UIViewController)
+            controller.dismiss(animated: false)
+            await settle(seconds: 0.6)
+            XCTAssertNil(findView(accessibilityIdentifier: "marco.buddy.orbit.model", in: window))
+            let replay = try XCTUnwrap(findView(accessibilityIdentifier: "marco.buddy.replay", in: window) as? UIButton)
+            if before.bonus == nil && BuddyItem.all.contains(where: { !before.canChoose($0.id) }) {
+                var owner: UIResponder? = preview
+                while let node = owner, !(node is UIViewController) { owner = node.next }
+                let pickerVC = try XCTUnwrap(owner as? UIViewController)
+                let item = try XCTUnwrap(pickerVC.navigationItem.rightBarButtonItem)
+                let action = try XCTUnwrap(item.action)
+                _ = UIApplication.shared.sendAction(action, to: item.target, from: item, for: nil)
+                await settle(seconds: 0.55)
+                let input = try XCTUnwrap(findDescendant(ofType: UIAlertController.self, in: coordinator))
+                XCTAssertEqual(input.textFields?.first?.accessibilityIdentifier, "marco.buddy.voucher")
+                XCTAssertFalse(input.actions.contains { $0.title == "复制设备码" })
+                try await captureWindow(window, filename: "\(prefix)_buddy_voucher.png", settleSeconds: 0.1)
+                input.dismiss(animated: false)
+                await settle(seconds: 0.35)
+            }
+            replay.sendActions(for: .touchUpInside)
+            for _ in 0..<30 {
+                if findSubview(ofType: MarcoBuddyReveal.self, in: window) != nil { break }
+                await settle(seconds: 0.1)
+            }
+            let rerun = try XCTUnwrap(findSubview(ofType: MarcoBuddyReveal.self, in: window))
+            rerun.sampleScratchForTesting(complete: false)
+            XCTAssertTrue(rerun.readyForScratchForTesting)
+            try await captureWindow(window, filename: "\(prefix)_buddy_replay.png", settleSeconds: 0.15)
+            rerun.sampleScratchForTesting(complete: true)
+            let advance = try XCTUnwrap(findView(accessibilityIdentifier: "marco.buddy.advance", in: window) as? UIButton)
+            advance.sendActions(for: .touchUpInside)
+            await settle(seconds: 0.25)
+            XCTAssertNil(rerun.window)
+            XCTAssertEqual(before, store.storage.mascotProgress(config: store.config))
+            XCTAssertEqual(companion.displayedIndex, before.equipped.last.flatMap { BuddyItem.item($0)?.slot } ?? 1)
+        }
 
-        // 6. Settings 5 Clean Groups
+        // 6. Settings grouped destinations and playback shortcuts
         coordinator.presentDemoScreen("settings")
         await settle(seconds: 0.55)
         window.layoutIfNeeded()
@@ -3115,6 +3435,51 @@ final class IOSSimulatorVerificationTests: XCTestCase {
             await settle(seconds: 0.2)
         }
     }
+
+    #if MARCO_BUDDY_FITTING_TEST
+    func testFittingAllItemsIsIsolatedFromEarnedOutfitAndTime() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let suite = UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        let store = IOSStorageManager(storageDirectory: directory, keychain: InMemoryKeychainStore(), defaults: defaults)
+        defer {
+            store.flushPendingDiskWrites()
+            try? FileManager.default.removeItem(at: directory)
+            defaults.removePersistentDomain(forName: suite)
+        }
+        let config = CmsConfig()
+        store.loadFromDisk()
+        let mix = ["avatar_punk_8", "buddy_piece_21", "buddy_piece_16", "buddy_piece_24"]
+        XCTAssertFalse(store.equipBuddy(mix, config: config, inPrivateSpace: false))
+        XCTAssertNotNil(store.drawMascot(config: config, inPrivateSpace: false))
+        store.flushPendingDiskWrites()
+        let normalFile = directory.appendingPathComponent("companion.json")
+        let original = try Data(contentsOf: normalFile)
+        XCTAssertEqual(BuddyItem.all.count, 23)
+        for piece in BuddyItem.all {
+            XCTAssertTrue(store.equipBuddy([piece.id], config: config, inPrivateSpace: false))
+        }
+        XCTAssertTrue(store.equipBuddy(mix, config: config, inPrivateSpace: false))
+        XCTAssertFalse(store.equipBuddy(["avatar_punk_6", "avatar_punk_8"], config: config, inPrivateSpace: false))
+        XCTAssertFalse(store.equipBuddy(["unknown"], config: config, inPrivateSpace: false))
+        store.setActiveSpace(isPrivate: true)
+        XCTAssertTrue(store.mascotProgress(config: config).equipped.isEmpty)
+        XCTAssertTrue(store.equipBuddy(["buddy_piece_16"], config: config, inPrivateSpace: true))
+        store.setActiveSpace(isPrivate: false)
+        store.flushPendingDiskWrites()
+        store.loadFromDisk()
+        let loaded = store.mascotProgress(config: config)
+        XCTAssertEqual(loaded.equipped, mix)
+        XCTAssertEqual(loaded.milliseconds, 0)
+        XCTAssertNil(loaded.bonus)
+        XCTAssertEqual(try Data(contentsOf: normalFile), original)
+        let normal = try JSONDecoder().decode(MascotProgress.self, from: original)
+        XCTAssertTrue(normal.equipped.isEmpty)
+        XCTAssertFalse(normal.canChoose("buddy_piece_16"))
+        store.setActiveSpace(isPrivate: true)
+        XCTAssertEqual(store.mascotProgress(config: config).equipped, ["buddy_piece_16"])
+    }
+    #endif
 
     func testLiveWalletHandlesDuplicateSubscriptionsFromBothEntryPoints() throws {
         let subs = [
@@ -3199,7 +3564,8 @@ final class IOSSimulatorVerificationTests: XCTestCase {
     }
 
     func testSettingsWalletShortcutsAndSearchStayInSync() throws {
-        let categories = SettingsCategory.groupedSections.flatMap { $0.items }
+        XCTAssertEqual(SettingsCategory.playbackCategories, [.playback, .audioVideo, .controls, .danmu])
+        let categories = SettingsCategory.playbackCategories + SettingsCategory.groupedSections.flatMap { $0.items }
         XCTAssertEqual(Set(categories), Set(SettingsCategory.allCases.map(\.settingsRow)))
         XCTAssertEqual(categories.count, Set(categories).count)
         XCTAssertEqual(SettingsCategory.groupedSections.first?.items, [.sources, .mediaLibrary])
@@ -3236,6 +3602,23 @@ final class IOSSimulatorVerificationTests: XCTestCase {
         }
         settings.tableView(table, didSelectRowAt: IndexPath(row: 1, section: 0))
         XCTAssertTrue(detail.topViewController is MediaLibrarySettingsViewController)
+
+        let header = try XCTUnwrap(table.tableHeaderView)
+        for (id, category) in [("playback", SettingsCategory.playback), ("av", .audioVideo),
+                               ("controls", .controls), ("subtitles", .danmu)] {
+            let button = try XCTUnwrap(findView(accessibilityIdentifier: "marco.settings.quick.\(id)", in: header) as? UIButton)
+            button.sendActions(for: .touchUpInside)
+            XCTAssertEqual(detail.topViewController?.title, category.title)
+            XCTAssertEqual(detail.viewControllers.count, 1)
+            XCTAssertTrue(button.isSelected)
+        }
+        for (term, category) in [("手势", SettingsCategory.controls), ("音画", .audioVideo),
+                                 ("连播", .playback), ("字幕位置", .danmu), ("TMDB", .ratings)] {
+            settings.searchBar(search, textDidChange: term)
+            XCTAssertEqual(settings.tableView(table, numberOfRowsInSection: 0), 1, term)
+            settings.tableView(table, didSelectRowAt: IndexPath(row: 0, section: 0))
+            XCTAssertEqual(detail.topViewController?.title, category.title)
+        }
     }
 
     // MARK: - Sim Test 10: V7 Singleton Unification, Privacy Space Stealth, TMDB Mirrors & Mine/Route Visual Hierarchy
@@ -3409,29 +3792,22 @@ final class IOSSimulatorVerificationTests: XCTestCase {
             await settle(seconds: 0.2)
         }
 
-        // 3. Appearance Settings TMDB Mirrors & Zero Ambient Glow Headers
+        // 3. TMDB has one owner under ratings, while appearance only owns layout, theme and cache.
         let appearanceVC = AppearanceSettingsViewController(store: AppStateStore.shared)
         appearanceVC.loadViewIfNeeded()
-        appearanceVC.view.layoutIfNeeded()
         let appearanceSections = appearanceVC.numberOfSections(in: appearanceVC.tableView)
-        XCTAssertGreaterThanOrEqual(appearanceSections, 3)
-        XCTAssertEqual(
-            appearanceVC.tableView(appearanceVC.tableView, titleForHeaderInSection: 2),
-            "片方艺术字标与高清剧照",
-            "AppearanceSettingsViewController section 2 must be 片方艺术字标与高清剧照"
-        )
-        let tmdbSectionRows = appearanceVC.tableView(appearanceVC.tableView, numberOfRowsInSection: 2)
-        XCTAssertGreaterThanOrEqual(
-            tmdbSectionRows,
-            3,
-            "AppearanceSettingsViewController section 2 must expose API Key + API Mirror + Image Mirror (>= 3 rows)"
-        )
-        let tmdbRowTitles: [String] = (0..<tmdbSectionRows).compactMap { row in
-            appearanceVC.tableView(appearanceVC.tableView, cellForRowAt: IndexPath(row: row, section: 2)).textLabel?.text
+        XCTAssertEqual(appearanceSections, 3)
+        XCTAssertEqual(appearanceVC.tableView(appearanceVC.tableView, numberOfRowsInSection: 1), 4)
+        let routeVC = TmdbRouteSettingsViewController(store: AppStateStore.shared)
+        routeVC.loadViewIfNeeded()
+        let tmdbSectionRows = routeVC.tableView(routeVC.tableView, numberOfRowsInSection: 0)
+        XCTAssertEqual(tmdbSectionRows, 4)
+        let tmdbRowTitles = (0..<tmdbSectionRows).compactMap { row in
+            routeVC.tableView(routeVC.tableView, cellForRowAt: IndexPath(row: row, section: 0)).textLabel?.text
         }
-        XCTAssertTrue(tmdbRowTitles.contains(where: { $0.contains("TMDB API Key") }))
-        XCTAssertTrue(tmdbRowTitles.contains(where: { $0.contains("TMDB API 镜像") }))
-        XCTAssertTrue(tmdbRowTitles.contains(where: { $0.contains("TMDB 图片镜像") }))
+        for term in ["TMDB API Key", "TMDB API 镜像", "TMDB 图片镜像", "测试 TMDB 连通性"] {
+            XCTAssertTrue(tmdbRowTitles.contains { $0.contains(term) })
+        }
         for section in 0..<appearanceSections {
             let header = appearanceVC.tableView(appearanceVC.tableView, titleForHeaderInSection: section) ?? ""
             XCTAssertFalse(
@@ -3441,8 +3817,6 @@ final class IOSSimulatorVerificationTests: XCTestCase {
         }
 
         // 3B. Dedicated HeroRatingsSettingsViewController (8 rating toggles + 4 taxonomy toggles + 7 API route/guide rows)
-        let heroRatingsEntryCell = appearanceVC.tableView(appearanceVC.tableView, cellForRowAt: IndexPath(row: 1, section: 1))
-        XCTAssertEqual(heroRatingsEntryCell.accessibilityIdentifier, "marco.settings.home.hero_ratings")
         let heroRatingsVC = HeroRatingsSettingsViewController(store: AppStateStore.shared)
         heroRatingsVC.loadViewIfNeeded()
         heroRatingsVC.view.layoutIfNeeded()
@@ -3499,10 +3873,10 @@ final class IOSSimulatorVerificationTests: XCTestCase {
         XCTAssertEqual(mineVC.tableViewForTesting.style, .insetGrouped)
         XCTAssertGreaterThanOrEqual(mineVC.tableViewForTesting.numberOfSections, 3)
         let profileCard = try XCTUnwrap(
-            findView(accessibilityIdentifier: "marco.mine.profile_card", in: mineVC.view),
-            "LibraryViewController must mount marco.mine.profile_card"
+            findView(accessibilityIdentifier: "marco.mine.companion_header", in: mineVC.view),
+            "LibraryViewController must mount marco.mine.companion_header"
         )
-        XCTAssertFalse(profileCard.isHidden, "marco.mine.profile_card must be visible")
+        XCTAssertFalse(profileCard.isHidden, "marco.mine.companion_header must be visible")
 
         coordinator.presentDemoScreen("stage2")
         await settle(seconds: 0.55)
@@ -4997,10 +5371,12 @@ final class IOSSimulatorVerificationTests: XCTestCase {
             4,
             "SettingsSplitViewController must keep exactly 4 grouped sections when Privacy header banner is mounted"
         )
-        XCTAssertNotNil(
-            findView(accessibilityIdentifier: "marco.privacy.import_outer_settings_button", in: settingsVC.view),
-            "SettingsSplitViewController must mount marco.privacy.import_outer_settings_button in header when Privacy Space is unlocked"
-        )
+        XCTAssertNotNil(findView(accessibilityIdentifier: "marco.settings.privacy_context", in: settingsVC.view))
+        XCTAssertNil(findView(accessibilityIdentifier: "marco.privacy.import_outer_settings_button", in: settingsVC.view))
+        let privacyPage = PrivacySpaceSettingsViewController(store: .shared)
+        privacyPage.loadViewIfNeeded()
+        let importRow = privacyPage.tableView(privacyPage.tableView, cellForRowAt: IndexPath(row: 0, section: 0))
+        XCTAssertEqual(importRow.accessibilityIdentifier, "marco.privacy.import_outer_settings_button")
 
         let importResult = try AppStateStore.shared.importOuterSettingsIntoPrivacySpace(scope: .allSettingsOnly)
         XCTAssertEqual(importResult.scope, .allSettingsOnly)
@@ -5040,8 +5416,8 @@ final class IOSSimulatorVerificationTests: XCTestCase {
             "Outer publicPreferences.homeSectionHidden must remain intact after Privacy Space mutations"
         )
         XCTAssertNil(
-            findView(accessibilityIdentifier: "marco.privacy.import_outer_settings_button", in: settingsVC.view),
-            "Locking Privacy Space must remove marco.privacy.import_outer_settings_button from Settings header"
+            findView(accessibilityIdentifier: "marco.settings.privacy_context", in: settingsVC.view),
+            "Locking Privacy Space must remove its settings context"
         )
     }
 
@@ -5839,6 +6215,28 @@ final class IOSSimulatorVerificationTests: XCTestCase {
             "CinemaDepthTitleView must stay level (m34 == 0) at rest"
         )
         XCTAssertEqual(titleForeground.alpha, 1.0, accuracy: 0.01)
+
+        // Simulators have no motion sensor. Inject a tilted pose during a swipe and
+        // pull, then verify that settling restores precisely the same scroll transform.
+        titleProbe.applyPlane2Motion(
+            horizontalRelativeOffset: 60, containerWidth: 400, verticalScrollOffset: -24
+        )
+        let beforeTilt = titleProbe.currentPlane2TransformForTesting
+        let beforeAlpha = titleForeground.alpha
+        let beforeShadow = titleForeground.layer.shadowOffset
+        titleProbe.applyTitleTilt(.init(
+            titleOffset: CGPoint(x: 3, y: -1), shadowOffset: CGPoint(x: -1.65, y: 0.55)
+        ))
+        let swaying = titleProbe.currentPlane2TransformForTesting
+        XCTAssertGreaterThan(abs(swaying.m12), 0.002)
+        XCTAssertLessThan(abs(swaying.m12), 0.014)
+        XCTAssertEqual(swaying.m41, beforeTilt.m41 + 3, accuracy: 0.01)
+        XCTAssertEqual(swaying.m42, beforeTilt.m42 - 1, accuracy: 0.01)
+        XCTAssertEqual(titleForeground.alpha, beforeAlpha, accuracy: 0.001)
+        XCTAssertLessThan(titleForeground.layer.shadowOffset.width, 0)
+        titleProbe.applyTitleTilt(.zero)
+        XCTAssertTrue(CATransform3DEqualToTransform(titleProbe.currentPlane2TransformForTesting, beforeTilt))
+        XCTAssertEqual(titleForeground.layer.shadowOffset, beforeShadow)
 
         // Exact progress == 0.75 boundary (300 / 400 = 0.75) must strictly fade foreground alpha to 0.0
         titleProbe.applyPlane2Motion(
@@ -7559,6 +7957,32 @@ final class IOSSimulatorVerificationTests: XCTestCase {
         XCTAssertEqual(overviewLabel.text, "真实分集剧情简介")
     }
 
+    func testPlaybackReportUsesOnlyKnownFieldsAndRespectsPrivateSessions() throws {
+        let monitor = PlaybackRouteMonitor()
+        let marker = "untrusted-marker"
+        let line = CmsLine(name: marker, episodes: [
+            CmsEpisode(name: marker, url: "https://example.invalid/movie?token=" + marker)
+        ])
+        let spec = MediaTrackSpec(width: 3840, height: 2160, videoCodec: marker, isDolbyVision: true)
+        monitor.begin(site: nil, depot: marker, line: line, index: 0, enabled: true)
+        monitor.firstFrame()
+        monitor.recover(reopeningVideo: true)
+        if !AppStateStore.shared.isPrivacySpaceUnlocked {
+            let text = try XCTUnwrap(monitor.report(tier: .mpvMetalHardware, spec: spec))
+            XCTAssertFalse(text.contains(marker))
+            XCTAssertFalse(text.contains("https://"))
+            XCTAssertTrue(text.contains("3840×2160"))
+            XCTAssertTrue(text.contains("DV"))
+            XCTAssertTrue(text.contains("恢复尝试 1 次"))
+        }
+        monitor.begin(site: nil, depot: marker, line: line, index: 0, enabled: false)
+        XCTAssertNil(monitor.report(tier: .mpvMetalHardware, spec: spec))
+        let site = CmsSite(key: "sample", name: marker, type: 1, api: "https://example.invalid", isPrivate: true)
+        monitor.begin(site: site, depot: marker, line: line, index: 0, enabled: true)
+        XCTAssertNil(monitor.report(tier: .mpvMetalHardware, spec: spec))
+        XCTAssertTrue(PlaybackRouteMonitor.costs(site: site, depot: marker, lines: [line, line]).isEmpty)
+    }
+
     // MARK: - Sim Test 21: V20 Player AI HUD Menu, Modal Dismiss Chain, AI Lab Strict Ed25519 Lock & Anime Cache Keys
 
     func testSim21_V20PlayerAiHudMenuModalDismissChainAiLabStrictLockAndAnimeCacheKeys() async throws {
@@ -7884,9 +8308,17 @@ final class IOSSimulatorVerificationTests: XCTestCase {
         XCTAssertFalse(pill.isArcFanPresentedForTesting, "Upward card fan overlay must dismiss cleanly")
 
         // Verify scroll-down hides Dynamic Pill into a subtle bottom-edge blur mist + borderless floating official Brand Wordmark,
-        // and scroll-stop blooms upward smoothly back into the full Dynamic Pill
+        // and holds the logo across drag end, idle, inertia and bounce until a reverse drag.
         let fullWidth = pill.outerCapsuleViewForTesting.bounds.width
-        pill.setScrollMinimized(true, animated: false)
+        coordinator.beginHomeDockDrag(at: 0)
+        coordinator.updateHomeScrollOffset(140, isDragging: true)
+        coordinator.settleHomeDockAfterDrag()
+        XCTAssertTrue(pill.isScrollMinimized)
+        coordinator.updateHomeScrollOffset(310, isDragging: false, isDecelerating: true)
+        coordinator.updateHomeScrollOffset(265, isDragging: false, isDecelerating: true)
+        coordinator.settleHomeDockAfterDrag()
+        coordinator.updateHomeScrollOffset(260, isDragging: false)
+        await settle(seconds: 0.75)
         window.layoutIfNeeded()
         XCTAssertTrue(pill.isScrollMinimized)
         XCTAssertLessThan(pill.outerCapsuleViewForTesting.bounds.width, fullWidth - 40.0, "Scrolled shell footprint must contract toward floating logo anchor")
@@ -7896,7 +8328,12 @@ final class IOSSimulatorVerificationTests: XCTestCase {
         XCTAssertFalse(pill.slimBrandButtonForTesting.isHidden, "Borderless official Brand Wordmark must float over bottom mist while scrolling")
         XCTAssertGreaterThan(pill.slimBrandButtonForTesting.alpha, 0.9)
         _ = try await captureWindow(window, filename: "\(env.prefix)_25c_dynamic_pill_bottom_mist.png", settleSeconds: 0.20)
-        pill.setScrollMinimized(false, animated: false)
+        coordinator.beginHomeDockDrag(at: 260)
+        coordinator.updateHomeScrollOffset(257, isDragging: true)
+        XCTAssertTrue(pill.isScrollMinimized)
+        coordinator.updateHomeScrollOffset(251, isDragging: true)
+        coordinator.settleHomeDockAfterDrag()
+        await settle(seconds: 0.75)
         window.layoutIfNeeded()
         XCTAssertFalse(pill.isScrollMinimized)
         XCTAssertGreaterThan(pill.outerCapsuleViewForTesting.alpha, 0.95)
@@ -7952,7 +8389,7 @@ final class IOSSimulatorVerificationTests: XCTestCase {
         appearanceVC.loadViewIfNeeded()
         appearanceVC.tableView.frame = CGRect(x: 0, y: 0, width: 390, height: 844)
         appearanceVC.tableView.reloadData()
-        let dockRow = appearanceVC.tableView(appearanceVC.tableView, cellForRowAt: IndexPath(row: 5, section: 1))
+        let dockRow = appearanceVC.tableView(appearanceVC.tableView, cellForRowAt: IndexPath(row: 3, section: 1))
         XCTAssertEqual(dockRow.accessibilityIdentifier, "marco.settings.appearance.bottom_dock_style")
     }
 
@@ -8002,7 +8439,9 @@ final class IOSSimulatorVerificationTests: XCTestCase {
         danmuSettingsVC.loadViewIfNeeded()
         danmuSettingsVC.tableView.frame = CGRect(x: 0, y: 0, width: 390, height: 844)
         danmuSettingsVC.tableView.reloadData()
-        XCTAssertEqual(danmuSettingsVC.numberOfSections(in: danmuSettingsVC.tableView), 6)
+        XCTAssertEqual(danmuSettingsVC.numberOfSections(in: danmuSettingsVC.tableView), 5)
+        let appearance = danmuSettingsVC.tableView(danmuSettingsVC.tableView, cellForRowAt: IndexPath(row: 1, section: 4))
+        XCTAssertEqual(appearance.accessibilityIdentifier, "marco.settings.playback.subtitle_appearance")
         let apiRow = danmuSettingsVC.tableView(danmuSettingsVC.tableView, cellForRowAt: IndexPath(row: 0, section: 4))
         XCTAssertEqual(apiRow.accessibilityIdentifier, "marco.settings.danmu.online_subtitle_api")
 
@@ -8900,6 +9339,33 @@ final class IOSSimulatorVerificationTests: XCTestCase {
         }
     }
 
+    func testMPVSourceSizedFrameFitsWithoutCroppingAcrossRotation() {
+        let wide: Float = 3840.0 / 1608.0
+        let landscape: Float = 16.0 / 9.0
+        let portrait: Float = 9.0 / 16.0
+        for target in [landscape, portrait] {
+            let fit = MarcoMpvMetalView.presentationScale(
+                sourceAspect: wide, targetAspect: target, aspectMode: .fit, sourceSized: true
+            )
+            XCTAssertEqual(fit.scaleX, 1, accuracy: 0.0001)
+            XCTAssertEqual(fit.scaleY, target / wide, accuracy: 0.0001)
+            let fill = MarcoMpvMetalView.presentationScale(
+                sourceAspect: wide, targetAspect: target, aspectMode: .fill, sourceSized: true
+            )
+            XCTAssertGreaterThan(fill.scaleX, 1)
+            XCTAssertEqual(fill.scaleY, 1)
+        }
+        let vertical = MarcoMpvMetalView.presentationScale(
+            sourceAspect: portrait, targetAspect: landscape, aspectMode: .fit, sourceSized: true
+        )
+        XCTAssertEqual(vertical.scaleX, portrait / landscape, accuracy: 0.0001)
+        XCTAssertEqual(vertical.scaleY, 1)
+        let oldViewport = MarcoMpvMetalView.presentationScale(
+            sourceAspect: wide, targetAspect: landscape, aspectMode: .fit, sourceSized: false
+        )
+        XCTAssertGreaterThan(oldViewport.scaleX, 1)
+    }
+
     func testSim27_ResourceMiniCardsWalletStarLiveToggleNetdiskOriginAndVisualSettings() async throws {
         let (_, isPad, wantLandscape) = simEnvironment()
         let scene = try activeWindowScene()
@@ -9092,41 +9558,66 @@ final class IOSSimulatorVerificationTests: XCTestCase {
         )
         XCTAssertFalse(bundledSwitch.isOn)
 
-        // 4. Visual Card & Graphic Dashboards across all 7 Settings subpages (Zero overflow & interactive card mutation)
-        let visualPages: [(MarcoBaseSettingsTableController, String)] = [
-            (MediaLibrarySettingsViewController(store: store), "marco.settings.media.visual_dashboard"),
-            (PlaybackSettingsViewController(store: store), "marco.settings.playback.visual_dashboard"),
-            (DanmuSettingsViewController(store: store), "marco.settings.danmu.visual_dashboard"),
-            (CloudSyncAndLanSettingsViewController(store: store), "marco.settings.cloud.visual_dashboard"),
-            (AppearanceSettingsViewController(store: store), "marco.settings.appearance.visual_dashboard"),
-            (HeroRatingsSettingsViewController(store: store), "marco.settings.hero.visual_dashboard"),
-            (PrivacySpaceSettingsViewController(store: store), "marco.settings.privacy.visual_dashboard"),
+        // 4. Every secondary page has one set of native controls. No duplicated dashboards.
+        let playback = PlaybackSettingsViewController(store: store)
+        let audioVideo = PlaybackSettingsViewController(store: store, page: .audioVideo)
+        let controls = PlaybackSettingsViewController(store: store, page: .controls)
+        let pages: [MarcoBaseSettingsTableController] = [
+            MediaLibrarySettingsViewController(store: store), playback, audioVideo, controls,
+            DanmuSettingsViewController(store: store), CloudSyncAndLanSettingsViewController(store: store),
+            AppearanceSettingsViewController(store: store), HeroRatingsSettingsViewController(store: store),
+            PrivacySpaceSettingsViewController(store: store),
         ]
-        for (vc, dashId) in visualPages {
-            let nav = UINavigationController(rootViewController: vc)
+        for (index, page) in pages.enumerated() {
+            let nav = UINavigationController(rootViewController: UIViewController())
+            nav.setNavigationBarHidden(true, animated: false)
+            nav.pushViewController(page, animated: false)
             _ = await mountInWindow(nav, window: window, scene: scene, isPad: isPad, wantLandscape: wantLandscape)
             await settle(seconds: 0.08)
             window.layoutIfNeeded()
-            let header = try XCTUnwrap(vc.tableView.tableHeaderView, "\(type(of: vc)) must mount visual card tableHeaderView")
-            XCTAssertEqual(header.accessibilityIdentifier, dashId)
-            XCTAssertGreaterThanOrEqual(header.frame.height, 140.0, "\(dashId) visual dashboard height collapsed: \(header.frame)")
-            XCTAssertLessThanOrEqual(
-                header.frame.width,
-                vc.tableView.bounds.width + 1.0,
-                "\(dashId) must never overflow tableView width"
-            )
+            XCTAssertFalse(nav.isNavigationBarHidden)
+            XCTAssertFalse(page.navigationItem.hidesBackButton)
+            XCTAssertTrue(nav.topViewController === page)
+            if !isPad && !wantLandscape && (1...4).contains(index) {
+                try await captureWindow(window, filename: "\(simEnvironment().prefix)_settings_page_\(index).png", settleSeconds: 0.15)
+            }
+            if page === audioVideo {
+                audioVideo.tableView(audioVideo.tableView, didSelectRowAt: IndexPath(row: 6, section: 0))
+                await settle(seconds: 0.45)
+                let report = try XCTUnwrap(nav.presentedViewController as? UIAlertController
+                    ?? audioVideo.presentedViewController as? UIAlertController)
+                XCTAssertEqual(report.title, "MPV 渲染诊断")
+                XCTAssertTrue(report.message?.contains(MarcoMpvMetalView.renderDiagnostics) == true)
+                XCTAssertTrue(report.actions.contains { $0.title == "复制诊断" })
+                report.dismiss(animated: false)
+                await settle(seconds: 0.1)
+            }
+            XCTAssertNil(page.tableView.tableHeaderView)
+            XCTAssertEqual(page.tableView.style, .insetGrouped)
+            XCTAssertTrue(page.tableView.visibleCells.allSatisfy { $0.frame.width <= page.tableView.bounds.width + 1 })
         }
-
-        // Verify tapping an interactive visual card mutates the underlying preference immediately
-        let appearanceVC = AppearanceSettingsViewController(store: store)
-        appearanceVC.loadViewIfNeeded()
-        appearanceVC.view.frame = CGRect(x: 0, y: 0, width: 390, height: 844)
-        appearanceVC.view.layoutIfNeeded()
-        let compactCard = try XCTUnwrap(
-            findView(accessibilityIdentifier: "marco.settings.appearance.density_card.compact", in: appearanceVC.view) as? UIControl
-        )
-        compactCard.sendActions(for: .touchUpInside)
-        XCTAssertEqual(store.storage.preferences().gridDensity, "compact")
+        for (page, counts) in [(playback, [5, 4, 3]), (audioVideo, [7]), (controls, [3, 1])] {
+            let actual = (0..<page.numberOfSections(in: page.tableView)).map {
+                page.tableView(page.tableView, numberOfRowsInSection: $0)
+            }
+            XCTAssertEqual(actual, counts)
+        }
+        let firstRow = IndexPath(row: 0, section: 0)
+        let gesture = controls.tableView(controls.tableView, cellForRowAt: firstRow)
+        XCTAssertEqual(gesture.accessibilityIdentifier, "marco.settings.double_tap.left")
+        let engine = audioVideo.tableView(audioVideo.tableView, cellForRowAt: firstRow)
+        XCTAssertEqual(engine.textLabel?.text, "默认播放内核")
+        let diagnostics = audioVideo.tableView(audioVideo.tableView, cellForRowAt: IndexPath(row: 6, section: 0))
+        XCTAssertEqual(diagnostics.accessibilityIdentifier, "marco.settings.mpv.diagnostics")
+        XCTAssertEqual(diagnostics.textLabel?.text, "MPV 渲染诊断")
+        XCTAssertFalse(MarcoMpvMetalView.renderDiagnostics.isEmpty)
+        let row = playback.tableView(playback.tableView, cellForRowAt: firstRow)
+        let toggle = try XCTUnwrap(row.accessoryView as? UISwitch)
+        let original = store.storage.preferences().autoNext
+        defer { store.storage.updatePreferences { $0.autoNext = original } }
+        toggle.isOn = !original
+        toggle.sendActions(for: .valueChanged)
+        XCTAssertEqual(store.storage.preferences().autoNext, !original)
     }
 
     func testSim28_NetdiskTypeGroupingDanmuApiGatewayAndActorProfileLibrary() async throws {
@@ -9199,14 +9690,12 @@ final class IOSSimulatorVerificationTests: XCTestCase {
         await settle(seconds: 0.1)
         window.layoutIfNeeded()
 
-        XCTAssertNotNil(
-            findView(accessibilityIdentifier: "marco.settings.danmu.danmu_api_card", in: danmuVC.view),
-            "DanmuVisualDashboardView must render the interactive danmu_api gateway card"
-        )
-
-        let gatewayVC = DanmuApiGatewayConfigViewController(store: store)
-        danmuNav.pushViewController(gatewayVC, animated: false)
-        await settle(seconds: 0.1)
+        let gatewayIndex = IndexPath(row: 1, section: 0)
+        let gatewayRow = danmuVC.tableView(danmuVC.tableView, cellForRowAt: gatewayIndex)
+        XCTAssertEqual(gatewayRow.accessibilityIdentifier, "marco.settings.danmu.danmu_api_row")
+        danmuVC.tableView(danmuVC.tableView, didSelectRowAt: gatewayIndex)
+        await settle(seconds: 0.45)
+        let gatewayVC = try XCTUnwrap(danmuNav.topViewController as? DanmuApiGatewayConfigViewController)
         window.layoutIfNeeded()
 
         gatewayVC.applyDraftForTesting(
@@ -9478,6 +9967,30 @@ final class IOSSimulatorVerificationTests: XCTestCase {
             "2-line narrow PosterCardCell subtitle must not clip at card bottom"
         )
         compactLongProbe.removeFromSuperview()
+
+        // A late hero should neither jump the viewport nor rebind the poster grid after rapid reversals.
+        do {
+            let works = (0..<180).map { index in
+                ActorFilmographyItem(id: "scroll\(index)", title: "演员长列表回归测试第 \(index) 部",
+                                     popularity: Double(180 - index), mediaType: "tv")
+            }
+            actorVC.injectProfileForTesting(ActorProfileDetail(
+                actorName: syntheticDetail.actorName, heroPhotos: syntheticDetail.heroPhotos, works: works
+            ))
+            let grid = try XCTUnwrap(findView(accessibilityIdentifier: "marco.actor_profile.collection_view",
+                                              in: actorVC.view) as? UICollectionView)
+            for index in [72, 12, 136, 30] { XCTAssertNotNil(actorVC.workPosterCellForTesting(at: index)) }
+            let visible = try XCTUnwrap(actorVC.workPosterCellForTesting(at: 150))
+            let offset = grid.contentOffset
+            XCTAssertFalse(grid.indexPathsForVisibleItems.contains(IndexPath(item: 0, section: 0)))
+            let heroURL = try XCTUnwrap(actorVC.currentHeroPhotoUrlForTesting)
+            let image = try XCTUnwrap(UIImage(systemName: "person.fill"))
+            XCTAssertFalse(actorVC.installHeroPhoto(image, for: "stale"))
+            XCTAssertTrue(actorVC.installHeroPhoto(image, for: heroURL))
+            grid.layoutIfNeeded()
+            XCTAssertEqual(grid.contentOffset, offset)
+            XCTAssertTrue(grid.cellForItem(at: IndexPath(item: 150, section: 1)) === visible)
+        }
 
         // 4. CinemaPlayerViewController: Full 4-CJK Error Button Sizing ("重试播放" & "切换线路", never truncated to "重"/"切")
         //    + Background Switch-Out / Foreground Return Silent Auto-Recovery (no "播放暂时遇到问题 · 无法连接服务器。" popup!)
@@ -9971,7 +10484,7 @@ final class IOSSimulatorVerificationTests: XCTestCase {
             MarcoFormFactorPostureCoordinator.shared.clearSimulatedOverride()
         }
 
-        let (_, isPad, wantLandscape) = simEnvironment()
+        let (prefix, isPad, wantLandscape) = simEnvironment()
         let scene = try activeWindowScene()
         let window = activeSimulatorWindow(in: scene)
 
@@ -9987,10 +10500,14 @@ final class IOSSimulatorVerificationTests: XCTestCase {
 
         AppStateStore.shared.isSimulatorDemoMode = true
 
+        var netdiskVideo = SimulatorDemoFixtures.featuredVideo
+        for index in netdiskVideo.lines.indices {
+            netdiskVideo.lines[index].name = "夸克极速 \(index + 1)"
+        }
         let splitVC = SplitMiniPlayerViewController(
             store: AppStateStore.shared,
             site: SimulatorDemoFixtures.demoSite,
-            video: SimulatorDemoFixtures.featuredVideo
+            video: netdiskVideo
         )
         let nav = UINavigationController(rootViewController: splitVC)
         _ = await mountInWindow(
@@ -10081,6 +10598,16 @@ final class IOSSimulatorVerificationTests: XCTestCase {
         let sortFrameDesc = sortBtn.convert(sortBtn.bounds, to: splitVC.view)
         let dlFrameDesc = dlBtn.convert(dlBtn.bounds, to: splitVC.view)
         XCTAssertGreaterThanOrEqual(dlFrameDesc.minX, sortFrameDesc.maxX + 4.0)
+        splitVC.simulateMiniPlaybackExhaustedFailureForTesting(reason: "夸克网盘授权已过期，请重新登录")
+        XCTAssertFalse(splitVC.playbackErrorLoginNetdiskButtonForTesting.isHidden)
+        splitVC.simulateMiniPlaybackExhaustedFailureForTesting(reason: "MPV 视频输出初始化失败，请重试或切换到其他线路")
+        XCTAssertTrue(splitVC.isShowingPlaybackErrorOverlayForTesting)
+        XCTAssertTrue(splitVC.playbackErrorLoginNetdiskButtonForTesting.isHidden)
+        XCTAssertFalse(splitVC.playbackErrorMessageForTesting.contains("已切换"))
+        let retry = try XCTUnwrap(findView(accessibilityIdentifier: "marco.stage2.play_toggle", in: splitVC.view) as? UIButton)
+        XCTAssertEqual(retry.accessibilityLabel, "重试播放")
+        XCTAssertEqual(retry.backgroundColor, MarcoColors.playbackActionFill)
+        try await captureWindow(window, filename: "\(prefix)_renderer_recovery.png", settleSeconds: 0.12)
     }
 
     // MARK: - Sim Test 33: Adversarial Player Touch Responsiveness, Adjust-Panel Races & Orphaned Modal Safe Back Dismissal
@@ -10234,6 +10761,140 @@ final class IOSSimulatorVerificationTests: XCTestCase {
         XCTAssertTrue(splitVC.isMiniPlayerStageAttachedForTesting)
     }
 
+    func testSim33b_OverlayDoesNotSwitchToPiPOrOverridePause() {
+        let site = CmsSite(key: "overlay", name: "Demo", type: 1, api: "https://demo.invalid")
+        let video = CmsVideo(id: "overlay", title: "控制中心")
+        let session = MarcoSharedPlaybackSession(context: CinemaPlayerLaunchContext(
+            video: video, site: site, lines: [], isLive: false, demoPreviewMode: true
+        ))
+        defer { session.teardown() }
+        session.configureActiveEngineVisibility(.mpv)
+        let view = session.mpvMetalView
+        let full = UIView(frame: UIScreen.main.bounds)
+        let mini = UIView(frame: CGRect(x: 0, y: 0, width: 320, height: 180))
+        var speculativePiPChecks = 0
+        view.canAutoEnterBackgroundPiP = { speculativePiPChecks += 1; return true }
+        view.shouldContinueInBackgroundForPiP = { false }
+        session.attachStage(to: full)
+        view.play()
+        for i in 0..<4 {
+            NotificationCenter.default.post(name: UIApplication.willResignActiveNotification, object: nil)
+            XCTAssertTrue(view.isPresentationSuspended)
+            if i == 2 { view.pause() }
+            NotificationCenter.default.post(name: UIApplication.didBecomeActiveNotification, object: nil)
+            XCTAssertFalse(view.isPresentationSuspended)
+            session.attachStage(to: i.isMultiple(of: 2) ? mini : full)
+            XCTAssertFalse(view.isPresentationSuspended)
+            XCTAssertEqual(view.wantsPlayback, i < 2)
+        }
+        XCTAssertEqual(speculativePiPChecks, 0)
+    }
+
+    func testSim33c_SourceSwitchPreservesDetailAndMiniPlayerMetadata() {
+        let store = AppStateStore.shared
+        let original = store.isSimulatorDemoMode
+        store.isSimulatorDemoMode = true
+        defer { store.isSimulatorDemoMode = original }
+        let site = CmsSite(key: "catalogue", name: "首页", type: 1, api: "https://demo.invalid")
+        let card = CmsVideo(
+            id: "work-33c", title: "首页影片测试", year: "2026", area: "美国",
+            description: "首页原始简介", tag: "剧情", tmdbScore: 7.7,
+            lines: [CmsLine(name: "原线路", episodes: [CmsEpisode(name: "正片", url: "demo://base")])]
+        )
+        let detail = VideoDetailViewController(store: store, site: site, video: card)
+        detail.loadViewIfNeeded()
+        let metadata = DetailWorkMetadata(video: card, site: site)
+        let mini = SplitMiniPlayerViewController(store: store, site: site, video: card)
+        mini.shareWorkMetadata(metadata)
+        mini.loadViewIfNeeded()
+        for i in 1...3 {
+            let mirror = CmsSite(key: "mirror-\(i)", name: "网盘", type: 1, api: "https://demo.invalid")
+            let dirty = CmsVideo(
+                id: "cloud-\(i)", title: "4K.HEVC.mkv", year: "1900", area: "未知",
+                description: "[发布者]Basedonthetruestory", tmdbScore: 1.0,
+                lines: [CmsLine(name: "线路\(i)", episodes: [CmsEpisode(name: "正片", url: "demo://mirror\(i)")])]
+            )
+            let ref = WorkSourceRef(site: mirror, video: dirty, identity: WorkAggregationService.extractIdentity(from: dirty))
+            detail.switchToSource(ref, silent: true)
+            mini.switchToSource(ref, silent: true)
+            for display in [detail.effectiveVideoForDisplay, mini.effectiveVideoForDisplay] {
+                XCTAssertEqual(display.id, dirty.id)
+                XCTAssertEqual(display.area, card.area)
+                XCTAssertEqual(display.title, card.title)
+                XCTAssertEqual(display.tmdbScore, card.tmdbScore)
+                XCTAssertEqual(display.year, card.year)
+            }
+            XCTAssertEqual(detail.selectedLineNameForTesting, "线路\(i)")
+            XCTAssertEqual(mini.selectedLineNameForTesting, "线路\(i)")
+            XCTAssertEqual(detail.synopsisLabelForTesting.text, card.description)
+            XCTAssertEqual(mini.synopsisLabelForTesting.text, card.description)
+        }
+        XCTAssertEqual(metadata.catalogueVideo.id, card.id)
+        XCTAssertTrue(metadata.catalogueVideo.lines.isEmpty)
+        let ratings = MediaBadgeRowView(layoutMode: .wrappingFlow)
+        let rated = CmsVideo(id: "rated", title: "测试", tmdbScore: 7.7)
+        ratings.configure(video: rated)
+        XCTAssertFalse(ratings.isHidden)
+        ratings.configure(video: rated, ratingOptions: HeroMetadataDisplayOptions(showTmdbRating: false))
+        XCTAssertTrue(ratings.isHidden)
+        metadata.video.description = "异步补全的简介"
+        metadata.onEnriched?()
+        XCTAssertEqual(mini.synopsisLabelForTesting.text, metadata.video.description)
+    }
+
+    func testSim33d_DriveNamedSourceMenuPreservesItsOwnDialogAndBackStack() async throws {
+        let env = simEnvironment()
+        let scene = try activeWindowScene()
+        let window = activeSimulatorWindow(in: scene)
+        let originalRoot = window.rootViewController
+        let store = AppStateStore.shared
+        let home = UIViewController()
+        let nav = UINavigationController(rootViewController: home)
+        _ = await mountInWindow(nav, window: window, scene: scene, isPad: env.isPad, wantLandscape: env.wantLandscape)
+        defer { window.rootViewController = originalRoot }
+        var site = CmsSite(key: "test-menu", name: "源内配置", type: 3, api: "csp_Config")
+        site.isPrivate = store.isPrivacySpaceUnlocked
+        let command = #"{"type":"msg","title":"源内菜单","msg":"我的夸克配置"}"#
+        let item = CmsVideo(id: command, title: "夸克网盘", tag: "action")
+        func waitForTransition(_ message: String, until ready: () -> Bool) async throws {
+            let deadline = Date().addingTimeInterval(6)
+            while !ready() && Date() < deadline {
+                try await Task.sleep(nanoseconds: 50_000_000)
+            }
+            guard ready() else {
+                XCTFail(message)
+                throw NSError(domain: "SourceMenuTransition", code: 1)
+            }
+        }
+
+        for _ in 0..<2 {
+            SourceConfigCenterDetailViewController.presentOrPush(from: home, store: store, site: site, initialItem: item)
+            let page = try XCTUnwrap(nav.topViewController as? SourceConfigCenterDetailViewController)
+            try await waitForTransition("Source dialog did not finish presenting") {
+                guard let alert = page.presentedViewController as? UIAlertController else { return false }
+                return alert.viewIfLoaded?.window != nil && !alert.isBeingPresented
+                    && alert.transitionCoordinator == nil && nav.transitionCoordinator == nil
+            }
+            let dialog = try XCTUnwrap(page.presentedViewController as? UIAlertController)
+            XCTAssertEqual(dialog.title, "源内菜单")
+            XCTAssertEqual(dialog.message, "我的夸克配置")
+            let presenter = try XCTUnwrap(dialog.presentingViewController)
+            let dismissal = expectation(description: "UIKit dismissed the source dialog")
+            presenter.dismiss(animated: false) { dismissal.fulfill() }
+            await fulfillment(of: [dismissal], timeout: 6)
+            try await waitForTransition("Dialog was reopened or blocked Back") {
+                page.presentedViewController == nil && nav.transitionCoordinator == nil
+            }
+            XCTAssertNil(page.presentedViewController)
+            XCTAssertTrue(nav.popViewController(animated: false) === page)
+            try await waitForTransition("Navigation did not return to the original page") {
+                nav.topViewController === home && home.viewIfLoaded?.window != nil && nav.transitionCoordinator == nil
+            }
+            XCTAssertTrue(nav.topViewController === home)
+            XCTAssertEqual(nav.viewControllers.count, 1)
+        }
+    }
+
     func testSim34_V28UniversalPipLightModeHomeRefreshAndFloatingAiCompanion() async throws {
         let (_, isPad, wantLandscape) = simEnvironment()
         let scene = try activeWindowScene()
@@ -10273,6 +10934,67 @@ final class IOSSimulatorVerificationTests: XCTestCase {
             rangeProxy: store.rangeProxy
         )
         defer { sharedSession.teardown() }
+        let episodeKey = MarcoSharedPlaybackSession.makeStreamKey(
+            site: pipTestContext.site, lineIndex: 0, episodeIndex: 0, episodeUrl: "opaque"
+        )
+        sharedSession.loadedStreamKey = episodeKey
+        sharedSession.isStreamLoaded = true
+        sharedSession.currentDurationMs = 1_200_000
+        sharedSession.introHandled = true
+        sharedSession.outroHandled = true
+        XCTAssertTrue(sharedSession.claimEpisodeCompletion())
+        XCTAssertFalse(sharedSession.claimEpisodeCompletion(), "Duplicate EOF must not advance twice")
+        sharedSession.registerSkip(previous: true, position: 1_110_000)
+        sharedSession.beginEpisode(continuing: true)
+        sharedSession.registerSkip(previous: false, position: 0)
+        XCTAssertEqual(sharedSession.skipUndo?.position, 1_110_000, "Immediate intro must not mask previous credits")
+        XCTAssertNil(sharedSession.loadedStreamKey)
+        XCTAssertFalse(sharedSession.claimEpisodeCompletion(), "Ignore delayed EOF during resolution")
+        XCTAssertEqual(sharedSession.currentDurationMs, 0)
+        XCTAssertFalse(sharedSession.introHandled)
+        XCTAssertFalse(sharedSession.outroHandled)
+        sharedSession.beginEpisode(continuing: false)
+        XCTAssertNil(sharedSession.skipUndo)
+        sharedSession.prepareSubtitles(for: episodeKey)
+        sharedSession.subtitleTiming.shift(by: 1500)
+        let revision = sharedSession.subtitleTimingRevision
+        sharedSession.prepareSubtitles(for: episodeKey)
+        XCTAssertEqual(revision, sharedSession.subtitleTimingRevision)
+        XCTAssertEqual(sharedSession.subtitleTiming.delay, 1500)
+        let originalTrack = MarcoMediaTrack(id: "1", title: "中文", language: "zh")
+        sharedSession.subtitleChoice = .embedded(originalTrack, .mpv)
+        sharedSession.prepareSubtitles(for: episodeKey)
+        XCTAssertNil(sharedSession.matchingSubtitle(in: []))
+        let avTracks = [
+            MarcoMediaTrack(id: "1", title: "English", language: "en"),
+            MarcoMediaTrack(id: "2", title: "中文", language: "zh")
+        ]
+        XCTAssertEqual(sharedSession.matchingSubtitle(in: avTracks)?.id, "2")
+        // The same engine can renumber tracks after a playlist discontinuity.
+        sharedSession.activeEngineMode = .mpv
+        XCTAssertEqual(sharedSession.matchingSubtitle(in: avTracks)?.id, "2")
+        XCTAssertNil(sharedSession.matchingSubtitle(in: [avTracks[0]]))
+        sharedSession.activeEngineMode = .avplayer
+        sharedSession.subtitleChoice = .off
+        sharedSession.prepareSubtitles(for: episodeKey)
+        if case .off = sharedSession.subtitleChoice {} else { XCTFail("Reload must preserve off") }
+        sharedSession.prepareSubtitles(for: MarcoSharedPlaybackSession.makeStreamKey(
+            site: pipTestContext.site, lineIndex: 2, episodeIndex: 4, episodeUrl: "alternative"
+        ), matchedEpisode: true)
+        if case .off = sharedSession.subtitleChoice {} else { XCTFail("Matched route must preserve off") }
+        XCTAssertNotEqual(revision, sharedSession.subtitleTimingRevision, "Reject late alignment from previous file")
+        XCTAssertEqual(sharedSession.subtitleTiming.delay, 0)
+        var otherDepot = try XCTUnwrap(pipTestContext.site)
+        otherDepot.api = "https://other.test/vod"
+        sharedSession.prepareSubtitles(for: MarcoSharedPlaybackSession.makeStreamKey(
+            site: otherDepot, lineIndex: 0, episodeIndex: 0, episodeUrl: "opaque"
+        ))
+        if case .automatic = sharedSession.subtitleChoice {} else { XCTFail("New source must not inherit off") }
+        XCTAssertFalse(MarcoMpvMetalView.detectDolbyVisionProfile5(
+            dolbyVisionProfile: 8, colormatrix: "dolbyvision", trackVideoCodec: "dvhe", videoCodec: "hevc",
+            gamma: "pq", primaries: "bt.2020", probeResult: DolbyVisionProbeResult(
+                isDolbyVision: true, profile: 5, blSignalCompatibilityId: 0, source: .mp4DvcC,
+                rpuDetected: false, rpuDmDataExtracted: false)))
         XCTAssertNotNil(
             sharedSession.mpvPipCoordinator.displayView.sampleBufferLayer.controlTimebase,
             "MarcoMpvPiPCoordinator displayView must configure CMTimebase on AVSampleBufferDisplayLayer"
@@ -10604,8 +11326,552 @@ final class IOSSimulatorVerificationTests: XCTestCase {
             )
         }
     }
+
+    func testSim34b_UpdateDriveLogsInWithoutOpeningWallet() async throws {
+        let (prefix, isPad, landscape) = simEnvironment()
+        let scene = try activeWindowScene()
+        let window = activeSimulatorWindow(in: scene)
+        let root = window.rootViewController
+        let store = AppStateStore.shared
+        let storage = store.storage
+        let old = storage.netdiskCredential(for: "quark")
+        let oldStyle = window.overrideUserInterfaceStyle
+        window.overrideUserInterfaceStyle = landscape ? .dark : .light
+        defer { window.overrideUserInterfaceStyle = oldStyle }
+        let previousMode = store.isSimulatorDemoMode
+        store.isSimulatorDemoMode = true
+        defer {
+            if old.isEmpty { try? storage.removeNetdiskCredential(for: "quark") }
+            else { try? storage.setNetdiskCredential(old, for: "quark") }
+            store.isSimulatorDemoMode = previousMode
+            window.rootViewController = root
+            window.makeKeyAndVisible()
+        }
+        try storage.removeNetdiskCredential(for: "quark")
+        let update = AboutAndUpdateSettingsViewController(store: store)
+        let nav = UINavigationController(rootViewController: update)
+        let file = "MarcoMovie-1.2.3-ios-unsigned.ipa"
+        let dummy = try XCTUnwrap(URL(string: "demo://fixture/" + file))
+        var release = AppUpdateRelease(version: "1.2.3",
+            releaseNotes: "- 调整软件更新页面布局\n- 优化网盘登录和断点续传", downloadUrl: dummy.absoluteString)
+        release.channels = UpdateChannels(size: 100, file: file, sponsorUrl: nil,
+            panShares: [.init(provider: "quark", shareUrl: dummy, passcode: "", entry: file)])
+        update.loadViewIfNeeded()
+        update.injectFetchedReleaseForTesting(release)
+        var downloads = [String]()
+        update.onDriveDownloadForTesting = { downloads.append($0) }
+        let credential = "__pus=fixture_session_01234567890123"
+        update.updateLoginClient = .init(start: { key in
+            XCTAssertEqual(key, "quark")
+            return NetdiskQrSession(driveKey: key, token: "fixture", qrUrl: "demo://fixture/qr")
+        }, poll: { session in
+            XCTAssertEqual(session.driveKey, "quark")
+            return NetdiskPollResult(state: .confirmed, message: "", credential: credential)
+        })
+        _ = await mountInWindow(nav, window: window, scene: scene, isPad: isPad, wantLandscape: landscape)
+        let row = IndexPath(row: 0, section: 0)
+        XCTAssertEqual(update.tableView.numberOfSections, 2)
+        XCTAssertEqual(update.tableView.numberOfRows(inSection: 0), 1)
+        update.tableView.scrollToRow(at: row, at: .top, animated: false)
+        window.layoutIfNeeded()
+        func control(_ name: String) throws -> UIButton {
+            let cell = try XCTUnwrap(update.tableView.cellForRow(at: row))
+            return try XCTUnwrap(findView(accessibilityIdentifier: name, in: cell) as? UIButton, name)
+        }
+        let drive = try control("marco.update.drive")
+        XCTAssertEqual(drive.accessibilityLabel, "普通更新")
+        XCTAssertEqual(drive.accessibilityHint, "需扫码登录网盘进行拉取新版本进行更新覆盖")
+        let fast = try control("marco.update.sponsor")
+        XCTAssertEqual(fast.accessibilityLabel, "极速通道")
+        XCTAssertEqual(fast.accessibilityHint, "赞助捐赠专属镜像站托管渠道")
+        let notes = try XCTUnwrap(findView(accessibilityIdentifier: "marco.settings.software_update.notes", in: update.view))
+        XCTAssertLessThan(notes.convert(notes.bounds, to: window).maxY, drive.convert(drive.bounds, to: window).minY)
+        XCTAssertGreaterThanOrEqual(drive.bounds.height, 44)
+        XCTAssertGreaterThanOrEqual(fast.bounds.height, 44)
+        XCTAssertTrue(drive.accessibilityValue?.contains("未登录") == true)
+        XCTAssertFalse(drive.isHidden)
+        XCTAssertFalse(try control("marco.update.sponsor").isHidden)
+        XCTAssertNil(findView(accessibilityIdentifier: "marco.update.more", in: update.view))
+        XCTAssertNil(findView(accessibilityIdentifier: "marco.settings.software_update.save_local", in: update.view))
+        XCTAssertTrue(try control("marco.settings.software_update.trollstore").isHidden)
+        XCTAssertTrue(try control("marco.settings.software_update.esign_share").isHidden)
+        try await captureWindow(window, filename: "\(prefix)_ota_sources.png", settleSeconds: 0.15)
+        drive.sendActions(for: .touchUpInside)
+        func waitUntil(_ ready: () -> Bool) async throws {
+            let limit = Date().addingTimeInterval(9)
+            while !ready() && Date() < limit { try await Task.sleep(nanoseconds: 50_000_000) }
+            XCTAssertTrue(ready())
+        }
+        try await waitUntil {
+            guard let sheet = nav.presentedViewController as? UINavigationController,
+                  let login = sheet.topViewController as? UpdateDriveLoginViewController else { return false }
+            return (self.findView(accessibilityIdentifier: "marco.update.qr", in: login.view) as? UIImageView)?.image != nil
+        }
+        let sheet = try XCTUnwrap(nav.presentedViewController as? UINavigationController)
+        let login = try XCTUnwrap(sheet.topViewController as? UpdateDriveLoginViewController)
+        XCTAssertEqual(login.view.accessibilityIdentifier, "marco.update.login.quark")
+        let notice = try XCTUnwrap(findView(accessibilityIdentifier: "marco.update.login.guidance", in: login.view) as? UILabel)
+        XCTAssertTrue(notice.text?.contains("夸克网盘") == true)
+        XCTAssertTrue(notice.text?.contains("覆盖安装") == true)
+        XCTAssertEqual(login.traitCollection.userInterfaceStyle, update.traitCollection.userInterfaceStyle)
+        XCTAssertEqual(sheet.traitCollection.userInterfaceStyle, update.traitCollection.userInterfaceStyle)
+        XCTAssertEqual(sheet.viewControllers.count, 1)
+        try await captureWindow(window, filename: "\(prefix)_ota_login.png", settleSeconds: 0.10)
+        try await waitUntil { nav.presentedViewController == nil && storage.netdiskCredential(for: "quark") == credential }
+        XCTAssertTrue(nav.topViewController === update)
+        XCTAssertEqual(nav.viewControllers.count, 1)
+        await settle(seconds: 0.25)
+        window.layoutIfNeeded()
+        let confirmed = try control("marco.update.drive")
+        XCTAssertEqual(confirmed.accessibilityValue, "夸克已登录")
+        XCTAssertEqual(downloads, ["quark"])
+        confirmed.sendActions(for: .touchUpInside)
+        await settle(seconds: 0.25)
+        XCTAssertNil(nav.presentedViewController)
+        XCTAssertEqual(downloads, ["quark", "quark"])
+        update.injectFetchedReleaseForTesting(AppUpdateRelease(version: "1.2.3"))
+        try control("marco.update.drive").sendActions(for: .touchUpInside)
+        await settle(seconds: 0.15)
+        XCTAssertNil(nav.presentedViewController)
+        XCTAssertEqual(downloads.count, 2)
+        update.injectFetchedReleaseForTesting(release)
+        let local = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".ipa")
+        try Data("installer UI fixture".utf8).write(to: local)
+        defer { try? FileManager.default.removeItem(at: local) }
+        update.showVerifiedPackageForTesting(local)
+        window.layoutIfNeeded()
+        XCTAssertTrue(try control("marco.update.sponsor").isHidden)
+        XCTAssertTrue(try control("marco.update.drive").isHidden)
+        XCTAssertFalse(try control("marco.settings.software_update.trollstore").isHidden)
+        XCTAssertFalse(try control("marco.settings.software_update.esign_share").isHidden)
+        try await captureWindow(window, filename: "\(prefix)_ota_install.png", settleSeconds: 0.15)
+        #if MARCO_OTA_TEST
+        XCTAssertEqual(update.tableView.numberOfRows(inSection: 1), 2)
+        let entry = IndexPath(row: 1, section: 1)
+        update.tableView(update.tableView, didSelectRowAt: entry)
+        try await waitUntil { nav.topViewController is UpdateLabViewController && nav.transitionCoordinator == nil }
+        let lab = try XCTUnwrap(nav.topViewController as? UpdateLabViewController)
+        XCTAssertEqual(lab.tableView.numberOfRows(inSection: 2), 4)
+        let replay = lab.tableView(lab.tableView, cellForRowAt: IndexPath(row: 0, section: 0))
+        XCTAssertEqual(replay.textLabel?.text, "本机模拟全流程")
+        try await captureWindow(window, filename: "\(prefix)_ota_lab.png", settleSeconds: 0.15)
+        lab.tableView(lab.tableView, didSelectRowAt: IndexPath(row: 0, section: 0))
+        XCTAssertNil(lab.presentedViewController)
+        let result = IndexPath(row: 0, section: 1)
+        try await waitUntil {
+            lab.tableView(lab.tableView, cellForRowAt: result).textLabel?.text == "本机模拟 · 5 项通过"
+        }
+        XCTAssertNil(lab.presentedViewController)
+        lab.tableView.scrollToRow(at: result, at: .middle, animated: false)
+        try await captureWindow(window, filename: "\(prefix)_ota_replay.png", settleSeconds: 0.2)
+        let details = lab.tableView(lab.tableView, cellForRowAt: result).detailTextLabel?.text ?? ""
+        XCTAssertTrue(details.contains("夸克坏包被拦截"))
+        XCTAssertTrue(details.contains("赞助镜像续传"))
+        XCTAssertFalse(details.contains("GitHub"))
+        lab.tableView(lab.tableView, didSelectRowAt: IndexPath(row: 2, section: 0))
+        try await waitUntil { lab.presentedViewController is UIAlertController && lab.presentedViewController?.isBeingPresented == false }
+        let shareSheet = try XCTUnwrap(lab.presentedViewController as? UIAlertController)
+        XCTAssertEqual(shareSheet.textFields?.count, 2)
+        lab.dismiss(animated: false)
+        nav.popViewController(animated: false)
+        XCTAssertTrue(nav.topViewController === update)
+        #else
+        XCTAssertEqual(update.tableView.numberOfRows(inSection: 1), 1)
+        #endif
+    }
+
+    func testSim35_FavoritesHistoryHubGeometryMineRowSyncViewingReportChartAndSwift6Isolation() async throws {
+        let (_, isPad, wantLandscape) = simEnvironment()
+        let scene = try activeWindowScene()
+        let window = activeSimulatorWindow(in: scene)
+        let originalRoot = window.rootViewController
+        let originalStyle = window.overrideUserInterfaceStyle
+        let store = AppStateStore.shared
+        let origDemo = store.isSimulatorDemoMode
+        let tempSubId = "sim35_temp_pub_sub"
+        let scopedSiteKey = CmsSite.canonicalScopedKey(rawKey: "sim35_vod", subscriptionId: tempSubId)
+
+        defer {
+            store.storage.removeWatchHistory(site: scopedSiteKey, id: "sim35_vid_1", pruneViewingJournal: true)
+            store.storage.removeSubscription(id: tempSubId)
+            store.reloadConfig(postNotification: false)
+            window.overrideUserInterfaceStyle = originalStyle
+            store.isSimulatorDemoMode = origDemo
+            if let originalRoot = originalRoot {
+                window.rootViewController = originalRoot
+                window.makeKeyAndVisible()
+            }
+        }
+
+        // 1. FavoritesHistoryHubViewController top MarcoGlassSegmentedBar must lock at 38pt (never stretch full-screen)
+        store.isSimulatorDemoMode = true
+        let hubVC = FavoritesHistoryHubViewController(store: store, initialSegment: .favorites)
+        let hubNav = UINavigationController(rootViewController: hubVC)
+        _ = await mountInWindow(hubNav, window: window, scene: scene, isPad: isPad, wantLandscape: wantLandscape)
+        await settle(seconds: 0.15)
+        window.layoutIfNeeded()
+        hubVC.view.layoutIfNeeded()
+
+        XCTAssertTrue(
+            hubNav.isNavigationBarHidden,
+            "FavoritesHistoryHubViewController must hide solid UINavigationBar in favor of floating Liquid Glass header"
+        )
+        XCTAssertEqual(
+            hubVC.segmentedBarFrameForTesting.height,
+            38.0,
+            accuracy: 1.5,
+            "MarcoGlassSegmentedBar must stay compact at 38pt in FavoritesHistoryHubViewController"
+        )
+        XCTAssertEqual(
+            hubVC.segmentedHeaderFrameForTesting.height,
+            44.0,
+            accuracy: 1.5,
+            "Segmented header container must stay compact at 44pt"
+        )
+        XCTAssertEqual(
+            hubVC.segmentedBarFrameForTesting.midX,
+            hubVC.segmentedHeaderFrameForTesting.width * 0.5,
+            accuracy: 2.0,
+            "Floating Favorites/History capsule switcher must be horizontally centered"
+        )
+        XCTAssertGreaterThanOrEqual(
+            hubVC.collectionViewFrameForTesting.height,
+            200.0,
+            "Favorites/History collectionView must occupy full viewport height"
+        )
+        let hubGrid = try XCTUnwrap(findView(accessibilityIdentifier: "marco.library.hub_collection", in: hubVC.view) as? UICollectionView)
+        let top = max(0, hubVC.view.convert(window.safeAreaLayoutGuide.layoutFrame, from: window).minY)
+        hubNav.additionalSafeAreaInsets.top = 56
+        window.layoutIfNeeded()
+        hubVC.view.layoutIfNeeded()
+        XCTAssertEqual(hubVC.segmentedHeaderFrameForTesting.minY, top + 4, accuracy: 1)
+        XCTAssertTrue(hubGrid.clipsToBounds)
+        hubGrid.contentOffset.y = 110
+        hubVC.view.layoutIfNeeded()
+        XCTAssertGreaterThanOrEqual(hubVC.collectionViewFrameForTesting.minY, hubVC.segmentedHeaderFrameForTesting.maxY)
+        hubNav.additionalSafeAreaInsets.top = 0
+        hubGrid.contentOffset = .zero
+
+        hubVC.selectHubSegment(.history, animated: true)
+        await settle(seconds: 0.20)
+        window.layoutIfNeeded()
+        hubVC.view.layoutIfNeeded()
+        XCTAssertEqual(hubVC.currentSegmentForTesting, .history)
+        XCTAssertEqual(hubVC.segmentedBarFrameForTesting.height, 38.0, accuracy: 1.5)
+        XCTAssertGreaterThanOrEqual(hubVC.collectionViewFrameForTesting.height, 200.0)
+
+        // 2. Swift 6 SE-0423 background OperationQueue / XPC callback isolation checks (SpatialPosterImageView + SeriesCalendar)
+        let posterRenderer = UIGraphicsImageRenderer(size: CGSize(width: 260, height: 390))
+        let syntheticPoster = posterRenderer.image { ctx in
+            UIColor(red: 0.14, green: 0.22, blue: 0.38, alpha: 1.0).setFill()
+            ctx.fill(CGRect(x: 0, y: 0, width: 260, height: 390))
+            UIColor(red: 0.88, green: 0.72, blue: 0.56, alpha: 1.0).setFill()
+            ctx.cgContext.fillEllipse(in: CGRect(x: 90, y: 70, width: 80, height: 95))
+            ctx.fill(CGRect(x: 70, y: 170, width: 120, height: 180))
+        }
+        let spatialHostVC = UIViewController()
+        let spatialView = SpatialPosterImageView(frame: CGRect(x: 20, y: 60, width: 240, height: 360))
+        spatialHostVC.view.addSubview(spatialView)
+        _ = await mountInWindow(spatialHostVC, window: window, scene: scene, isPad: isPad, wantLandscape: wantLandscape)
+        window.layoutIfNeeded()
+        spatialView.image = syntheticPoster
+        spatialView.applyDepth(CGPoint(x: 3.2, y: 2.2))
+        XCTAssertTrue(spatialView.hasAttemptedMatteForTesting, "Non-zero tilt on >=200px poster in window must enqueue background matte")
+        await settle(seconds: 0.45)
+
+        store.isSimulatorDemoMode = false
+        if store.isPrivacySpaceUnlocked {
+            store.lockPrivacySpace()
+        }
+        SeriesCalendar.shared.reconcileNowOrDebounced(store, delaySeconds: 0)
+        await settle(seconds: 0.25)
+
+        // 3. LibraryViewController ("我的") committedCenterRows sync under real non-demo history + downloads mutation
+        let rawSubJson = """
+        {"sites":[{"key":"sim35_vod","name":"Sim35测试源","type":1,"api":"https://sim35.invalid/api.php/provide/vod/"}]}
+        """
+        _ = try store.storage.upsertSubscription(
+            id: tempSubId,
+            name: "Sim35公开源",
+            url: "https://sim35.invalid/sub.json",
+            rawContent: rawSubJson,
+            isPrivate: false,
+            enabled: true
+        )
+        store.reloadConfig(postNotification: false)
+
+        let mineVC = LibraryViewController(store: store)
+        let mineNav = UINavigationController(rootViewController: mineVC)
+        _ = await mountInWindow(mineNav, window: window, scene: scene, isPad: isPad, wantLandscape: wantLandscape)
+        await settle(seconds: 0.15)
+        window.layoutIfNeeded()
+        let initialRows = mineVC.tableViewForTesting.numberOfRows(inSection: 2)
+
+        let simHist = WatchHistoryItem(
+            site: scopedSiteKey,
+            id: "sim35_vid_1",
+            title: "星际穿越测试片",
+            line: "蓝光专线",
+            lineId: "bd1",
+            episode: "正片",
+            subscriptionId: tempSubId,
+            sourceKey: "sim35_vod",
+            sourceApi: "https://sim35.invalid/api.php/provide/vod/",
+            index: 0,
+            position: 60_000,
+            duration: 3_600_000,
+            updated: Int64(Date().timeIntervalSince1970 * 1000)
+        )
+        store.storage.upsertWatchHistory(simHist)
+        NotificationCenter.default.post(name: .marcoDownloadsDidChange, object: nil)
+        window.layoutIfNeeded()
+        NotificationCenter.default.post(name: .marcoStateDidChange, object: store)
+        await settle(seconds: 0.15)
+        window.layoutIfNeeded()
+        XCTAssertGreaterThanOrEqual(mineVC.tableViewForTesting.numberOfRows(inSection: 2), max(initialRows, 2))
+
+        // 4. ViewingYearViewController real non-zero journal renders CTFont CATextLayer bar chart & 38pt period bar
+        store.storage.recordViewing(
+            simHist,
+            credits: ViewingCredits(workID: simHist.key, genres: ["科幻", "冒险"], actors: ["马修"], directors: ["诺兰"]),
+            milliseconds: 60_000,
+            ending: Date(),
+            config: store.config
+        )
+        store.storage.recordViewing(
+            simHist,
+            credits: ViewingCredits(workID: simHist.key, genres: ["科幻", "冒险"], actors: ["马修"], directors: ["诺兰"]),
+            milliseconds: 60_000,
+            ending: Date().addingTimeInterval(-65),
+            config: store.config
+        )
+        let reportVC = ViewingYearViewController(store: store, initialGranularity: .week, autoRunAiAnalysis: false)
+        let reportNav = UINavigationController(rootViewController: reportVC)
+        _ = await mountInWindow(reportNav, window: window, scene: scene, isPad: isPad, wantLandscape: wantLandscape)
+        await settle(seconds: 0.30)
+        window.layoutIfNeeded()
+        reportVC.tableView.layoutIfNeeded()
+        XCTAssertEqual(reportVC.tableView.numberOfSections, 5)
+        let heroCell = try XCTUnwrap(reportVC.tableView.cellForRow(at: IndexPath(row: 0, section: 0)))
+        heroCell.layoutIfNeeded()
+        let segments = try XCTUnwrap(findView(accessibilityIdentifier: "marco.viewing.segments", in: heroCell) as? UISegmentedControl)
+        let periodBar = try XCTUnwrap(segments.superview)
+        XCTAssertEqual(periodBar.bounds.height, 38, accuracy: 1.5)
+        XCTAssertEqual(segments.numberOfSegments, 4)
+        let surface = MarcoGlassSurfaceView(style: .capsule, isInteractive: true)
+        surface.frame = CGRect(x: 20, y: 20, width: 100, height: 44)
+        reportVC.view.addSubview(surface)
+        for style in [UIUserInterfaceStyle.light, .dark] {
+            reportNav.overrideUserInterfaceStyle = style
+            await settle(seconds: 0.12)
+            XCTAssertEqual(surface.contentView.traitCollection.userInterfaceStyle, style)
+            XCTAssertEqual(segments.traitCollection.userInterfaceStyle, style)
+        }
+        surface.removeFromSuperview()
+        XCTAssertEqual(HubCoverFlowMetrics.galleryIndex(-1, count: 33), 32)
+        XCTAssertEqual(HubCoverFlowMetrics.galleryIndex(33, count: 33), 0)
+        XCTAssertEqual(HubCoverFlowMetrics.galleryIndex(-1, count: 2), 0)
+    }
+
+    @MainActor
+    func testSim36_SingleReportEntryCoverFlowFourLayoutsGpuDanmakuAndTmdbProxySettings() async throws {
+        let (_, isPad, wantLandscape) = simEnvironment()
+        let scene = try activeWindowScene()
+        let window = activeSimulatorWindow(in: scene)
+        let originalRoot = window.rootViewController
+        let store = AppStateStore.shared
+        let origDemo = store.isSimulatorDemoMode
+        let origLayoutMode = store.storage.libraryCollectionLayoutMode()
+        let origApiMirror = store.storage.tmdbApiMirror()
+        let origImgMirror = store.storage.tmdbImageMirror()
+        let tempSubId = "sim36_temp_pub_sub"
+        let scopedSiteKey = CmsSite.canonicalScopedKey(rawKey: "sim36_vod", subscriptionId: tempSubId)
+
+        store.isSimulatorDemoMode = false
+        if store.isPrivacySpaceUnlocked {
+            store.lockPrivacySpace()
+        }
+        let rawSubJson = """
+        {"sites":[{"key":"sim36_vod","name":"Sim36测试源","type":1,"api":"https://sim36.invalid/api.php/provide/vod/"}]}
+        """
+        _ = try store.storage.upsertSubscription(
+            id: tempSubId,
+            name: "Sim36公开源",
+            url: "https://sim36.invalid/sub.json",
+            rawContent: rawSubJson,
+            isPrivate: false,
+            enabled: true
+        )
+        store.reloadConfig(postNotification: false)
+
+        store.storage.removeFavorite(site: scopedSiteKey, id: "sim36_fav_1")
+        store.storage.removeFavorite(site: scopedSiteKey, id: "sim36_fav_2")
+        _ = store.storage.toggleFavorite(
+            site: scopedSiteKey,
+            video: CmsVideo(id: "sim36_fav_1", title: "星际穿越收藏1", poster: "", remarks: "4K"),
+            isPrivateSpace: false,
+            nowMs: 1_760_000_001_000
+        )
+        _ = store.storage.toggleFavorite(
+            site: scopedSiteKey,
+            video: CmsVideo(id: "sim36_fav_2", title: "盗梦空间收藏2", poster: "", remarks: "IMAX"),
+            isPrivateSpace: false,
+            nowMs: 1_760_000_002_000
+        )
+        let hist1 = WatchHistoryItem(
+            site: scopedSiteKey,
+            id: "sim36_hist_1",
+            title: "庆余年历史1",
+            line: "蓝光",
+            episode: "第01集",
+            subscriptionId: tempSubId,
+            sourceKey: "sim36_vod",
+            sourceApi: "https://sim36.invalid/api.php/provide/vod/",
+            index: 0,
+            position: 120_000,
+            duration: 2_700_000,
+            updated: 1_760_000_003_000
+        )
+        let hist2 = WatchHistoryItem(
+            site: scopedSiteKey,
+            id: "sim36_hist_2",
+            title: "沙丘2历史2",
+            line: "杜比",
+            episode: "正片",
+            subscriptionId: tempSubId,
+            sourceKey: "sim36_vod",
+            sourceApi: "https://sim36.invalid/api.php/provide/vod/",
+            index: 0,
+            position: 600_000,
+            duration: 9_600_000,
+            updated: 1_760_000_004_000
+        )
+        store.storage.upsertWatchHistory(hist1)
+        store.storage.upsertWatchHistory(hist2)
+
+        defer {
+            store.storage.removeFavorite(site: scopedSiteKey, id: "sim36_fav_1")
+            store.storage.removeFavorite(site: scopedSiteKey, id: "sim36_fav_2")
+            store.storage.removeWatchHistory(site: scopedSiteKey, id: "sim36_hist_1", pruneViewingJournal: true)
+            store.storage.removeWatchHistory(site: scopedSiteKey, id: "sim36_hist_2", pruneViewingJournal: true)
+            store.storage.removeSubscription(id: tempSubId)
+            store.storage.setLibraryCollectionLayoutMode(origLayoutMode)
+            store.storage.setTmdbMirrors(apiMirror: origApiMirror, imageMirror: origImgMirror)
+            store.reloadConfig(postNotification: false)
+            store.isSimulatorDemoMode = origDemo
+            if let originalRoot = originalRoot {
+                window.rootViewController = originalRoot
+                window.makeKeyAndVisible()
+            }
+        }
+
+        // 1. Mine page must expose ONLY ONE viewing report entry (no duplicate AI curator bento card)
+        let mineVC = LibraryViewController(store: store)
+        let mineNav = UINavigationController(rootViewController: mineVC)
+        _ = await mountInWindow(mineNav, window: window, scene: scene, isPad: isPad, wantLandscape: wantLandscape)
+        await settle(seconds: 0.15)
+        window.layoutIfNeeded()
+        // In compact landscape the self-sizing companion header can fill
+        // the viewport. Make UIKit instantiate the report row before testing.
+        mineVC.tableViewForTesting.scrollToRow(at: IndexPath(row: 0, section: 1), at: .middle, animated: false)
+        mineVC.tableViewForTesting.layoutIfNeeded()
+        XCTAssertNotNil(findView(accessibilityIdentifier: "marco.mine.row.viewingYear", in: mineVC.view))
+        XCTAssertNil(findView(accessibilityIdentifier: "marco.mine.bento.ai_curator", in: mineVC.view))
+
+        // 2. Favorites & History Hub: zero AI report button + Section 0 3D CoverFlow gallery + 4-mode switchable Section 1
+        store.storage.setLibraryCollectionLayoutMode(LibraryCollectionLayoutMode.cards.rawValue)
+        let hubVC = FavoritesHistoryHubViewController(store: store, initialSegment: .favorites)
+        let hubNav = UINavigationController(rootViewController: UIViewController())
+        hubNav.pushViewController(hubVC, animated: false)
+        _ = await mountInWindow(hubNav, window: window, scene: scene, isPad: isPad, wantLandscape: wantLandscape)
+        await settle(seconds: 0.20)
+        window.layoutIfNeeded()
+
+        let rightItemIds = (hubVC.navigationItem.rightBarButtonItems ?? []).compactMap(\.accessibilityIdentifier)
+        XCTAssertFalse(rightItemIds.contains("marco.library.hub_ai_curate"), "Hub right bar items must not duplicate Viewing Report AI entry")
+
+        let back = try XCTUnwrap(findView(accessibilityIdentifier: "marco.library.hub_back", in: hubVC.view) as? UIButton)
+        let grid = try XCTUnwrap(findView(accessibilityIdentifier: "marco.library.hub_collection", in: hubVC.view) as? UICollectionView)
+        let center = back.convert(CGPoint(x: back.bounds.midX, y: back.bounds.midY), to: window)
+        XCTAssertTrue(window.hitTest(center, with: nil)?.isDescendant(of: back) == true)
+        grid.contentOffset.y = 114
+        try await captureWindow(window, filename: "\(simEnvironment().prefix)_companion_hub_scroll.png", settleSeconds: 0.20)
+        XCTAssertGreaterThanOrEqual(grid.frame.minY, hubVC.segmentedHeaderFrameForTesting.maxY)
+        if !wantLandscape {
+            let cells = grid.visibleCells.compactMap { $0 as? HubFavoritePostcardCell }
+            XCTAssertFalse(cells.isEmpty)
+            for cell in cells {
+                let stamp = try XCTUnwrap(findSubview(ofType: CollectiblePostcardView.self, in: cell))
+                let rect = stamp.convert(stamp.bounds, to: cell.contentView)
+                XCTAssertEqual(rect.width, cell.contentView.bounds.width, accuracy: 1)
+                XCTAssertEqual(rect.height, cell.contentView.bounds.height, accuracy: 1)
+                XCTAssertLessThanOrEqual(stamp.convert(stamp.bounds, to: grid).maxX, grid.bounds.maxX + 1)
+            }
+        }
+        hubVC.selectHubSegment(.history, animated: false)
+        await settle(seconds: 0.15)
+        grid.contentOffset.y = 114
+        try await captureWindow(window, filename: "\(simEnvironment().prefix)_history_hub_scroll.png", settleSeconds: 0.20)
+        XCTAssertGreaterThanOrEqual(grid.frame.minY, hubVC.segmentedHeaderFrameForTesting.maxY)
+        XCTAssertTrue(window.hitTest(center, with: nil)?.isDescendant(of: back) == true)
+        hubVC.selectHubSegment(.favorites, animated: false)
+        await settle(seconds: 0.15)
+        grid.contentOffset = .zero
+        hubVC.setGalleryFocusedIndexForTesting(1)
+        await settle(seconds: 0.08)
+        XCTAssertEqual(hubVC.galleryFocusedIndexForTesting, 1)
+
+        for mode in LibraryCollectionLayoutMode.switcherOrder {
+            hubVC.setLayoutModeForTesting(mode)
+            await settle(seconds: 0.08)
+            window.layoutIfNeeded()
+            XCTAssertEqual(hubVC.currentLayoutModeForTesting, mode)
+            XCTAssertEqual(store.storage.libraryCollectionLayoutMode(), mode.rawValue)
+        }
+
+        let histHubVC = FavoritesHistoryHubViewController(store: store, initialSegment: .history)
+        let histNav = UINavigationController(rootViewController: histHubVC)
+        _ = await mountInWindow(histNav, window: window, scene: scene, isPad: isPad, wantLandscape: wantLandscape)
+        await settle(seconds: 0.15)
+        for mode in LibraryCollectionLayoutMode.switcherOrder {
+            histHubVC.setLayoutModeForTesting(mode)
+            await settle(seconds: 0.08)
+            window.layoutIfNeeded()
+            XCTAssertEqual(histHubVC.currentLayoutModeForTesting, mode)
+        }
+
+        // 3. RenderServer GPU DanmakuMetalLayerView (`CABasicAnimation` + pause/resume + soft `topHudOcclusionInset`)
+        let hostVC = UIViewController()
+        _ = await mountInWindow(hostVC, window: window, scene: scene, isPad: isPad, wantLandscape: wantLandscape)
+        let danmuView = DanmakuMetalLayerView(frame: CGRect(x: 0, y: 0, width: 800, height: 360))
+        danmuView.topHudOcclusionInset = 72
+        hostVC.view.addSubview(danmuView)
+        window.layoutIfNeeded()
+
+        let sampleComments = [
+            DanmuComment(timeMs: 1_000, mode: .scroll, colorRgb: 0xFFFFFF, text: "GPU离屏弹幕零掉帧验证A"),
+            DanmuComment(timeMs: 1_050, mode: .scroll, colorRgb: 0x00E5FF, text: "GPU离屏弹幕零掉帧验证B"),
+        ]
+        danmuView.updatePlaybackTime(ms: 900, isPlaying: true)
+        danmuView.load(comments: sampleComments)
+        await settle(seconds: 0.25) // Allow background lookahead pre-rasterizer to populate bitmap cache
+        danmuView.updatePlaybackTime(ms: 1_100, isPlaying: true)
+        danmuView.stepSchedulerForTesting()
+        XCTAssertGreaterThan(danmuView.activeBulletCountForTesting, 0)
+        XCTAssertTrue(danmuView.hasGpuScrollAnimationsForTesting, "Scroll danmaku must attach RenderServer CABasicAnimation")
+        danmuView.setPaused(true)
+        XCTAssertGreaterThan(danmuView.activeBulletCountForTesting, 0)
+        danmuView.setPaused(false)
+        danmuView.clear()
+
+        // 4. Built-in TMDB dual-stack reverse proxy labels in Settings out-of-the-box
+        store.storage.setTmdbMirrors(apiMirror: "", imageMirror: "")
+        let tmdbVC = TmdbRouteSettingsViewController(store: store)
+        tmdbVC.loadViewIfNeeded()
+        let apiMirrorCell = tmdbVC.tableView(tmdbVC.tableView, cellForRowAt: IndexPath(row: 1, section: 0))
+        let imgMirrorCell = tmdbVC.tableView(tmdbVC.tableView, cellForRowAt: IndexPath(row: 2, section: 0))
+        XCTAssertTrue(apiMirrorCell.detailTextLabel?.text?.contains("内置双栈反代已启用") == true)
+        XCTAssertTrue(imgMirrorCell.detailTextLabel?.text?.contains("内置双栈图床反代已启用") == true)
+    }
 }
 #endif
-
-
-

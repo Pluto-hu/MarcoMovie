@@ -209,6 +209,31 @@ final class DynamicPillDeckMathTests: XCTestCase {
         XCTAssertFalse(DynamicPillDeckMath.resolveScrollMinimizedState(offsetY: 90, deltaY: -10, currentlyMinimized: true))
     }
 
+    func testHomePillWaitsForDeliberateReverseDrag() {
+        var anchor = 0.0
+        var minimized = false
+        func drag(to y: Double) {
+            minimized = DynamicPillDeckMath.resolveScrollMinimizedState(
+                offsetY: y, dragAnchorY: &anchor, currentlyMinimized: minimized
+            )
+        }
+        for y in stride(from: 0.0, through: 180.0, by: 0.5) { drag(to: y) }
+        XCTAssertTrue(minimized)
+        for _ in 0..<500 { drag(to: 180) }
+        for y in [179.0, 177, 181, 176, 179] { drag(to: y) }
+        XCTAssertTrue(minimized)
+        for y in stride(from: 179.0, through: 175.0, by: -0.25) { drag(to: y) }
+        XCTAssertFalse(minimized)
+        drag(to: 176)
+        XCTAssertFalse(minimized)
+        drag(to: 182)
+        XCTAssertTrue(minimized)
+        drag(to: .nan)
+        XCTAssertTrue(minimized)
+        drag(to: 0)
+        XCTAssertFalse(minimized)
+    }
+
     func testCardTuckSample360LandsVisiblyAtBottomOfStack() {
         let start = DynamicPillDeckMath.cardTuckSample360(
             progress: 0.0,
@@ -378,7 +403,7 @@ final class DynamicPillDeckMathTests: XCTestCase {
         XCTAssertEqual(UserProfile.presetAvatarIds.count, 8)
         XCTAssertEqual(
             UserProfile.presetAvatarIds.map { UserProfile.presetAvatarDisplayName(for: $0) },
-            ["莫西干", "赛博目镜", "铆钉耳麦", "闪电红毛", "星芒墨镜", "棋盘幽灵", "独眼伏特", "暗夜小蝠"]
+            ["素身", "月光蝶", "爆米花", "潮汐水母", "铃铛猫", "棋盘帽", "飞行员", "星夜魔法师"]
         )
         XCTAssertEqual(UserProfile.resolvedPunkPresetAvatarId(for: "cinema_prism"), "avatar_punk_1")
         XCTAssertEqual(UserProfile.resolvedPunkPresetAvatarId(for: "neon_director"), "avatar_punk_3")

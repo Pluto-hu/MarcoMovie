@@ -616,13 +616,9 @@ public final class MarcoEditorialTopBarView: UIView {
         // Unified frosted right action capsule polarity
         let scale = window?.screen.scale ?? UIScreen.main.scale
         let pixel = 1.0 / max(scale, 1.0)
-        actionCapsuleBlurView.effect = UIBlurEffect(
-            style: (lightInkOnHero || dark) ? .systemChromeMaterialDark : .systemChromeMaterialLight
-        )
-        actionCapsuleView.backgroundColor = (lightInkOnHero || dark)
-            ? UIColor(red: 0.09, green: 0.11, blue: 0.16, alpha: 0.62)
-            : UIColor.white.withAlphaComponent(0.76)
-        actionCapsuleView.layer.borderWidth = pixel
+        MarcoGlassSurfaceView.applyChrome(to: actionCapsuleBlurView, overDark: lightInkOnHero)
+        actionCapsuleView.backgroundColor = .clear
+        actionCapsuleView.layer.borderWidth = MarcoGlassSurfaceView.usesNativeGlass26() ? 0 : pixel
         actionCapsuleView.layer.borderColor = (lightInkOnHero || dark)
             ? UIColor.white.withAlphaComponent(0.22).cgColor
             : UIColor.black.withAlphaComponent(0.10).cgColor
@@ -1123,13 +1119,16 @@ public final class MarcoEditorialBrandHubMenuOverlayView: UIView {
 
         CATransaction.begin()
         CATransaction.setDisableActions(true)
+        let nativeGlass = MarcoGlassSurfaceView.usesNativeGlass26()
+        MarcoGlassSurfaceView.applyChrome(to: blurView, overDark: overDarkHero, radius: Self.bubbleCornerRadius)
+        glassGradientLayer.isHidden = nativeGlass
+        topHighlightLayer.isHidden = nativeGlass
+        rimGradientLayer.isHidden = nativeGlass
         if reduceTrans {
-            blurView.effect = nil
             glassGradientLayer.colors = dark
                 ? [darkTop.cgColor, darkBot.cgColor]
                 : [lightTop.cgColor, lightBot.cgColor]
         } else {
-            blurView.effect = UIBlurEffect(style: dark ? .systemChromeMaterialDark : .systemChromeMaterialLight)
             glassGradientLayer.colors = dark
                 ? [darkTop.withAlphaComponent(0.84).cgColor, darkBot.withAlphaComponent(0.91).cgColor]
                 : [lightTop.withAlphaComponent(0.86).cgColor, lightBot.withAlphaComponent(0.91).cgColor]
@@ -1147,7 +1146,7 @@ public final class MarcoEditorialBrandHubMenuOverlayView: UIView {
         CATransaction.commit()
 
         cardShadowContainer.layer.shadowColor = UIColor.black.cgColor
-        cardShadowContainer.layer.shadowOpacity = dark ? 0.38 : 0.16
+        cardShadowContainer.layer.shadowOpacity = nativeGlass ? 0 : (dark ? 0.38 : 0.16)
         cardShadowContainer.layer.shadowRadius = dark ? 24.0 : 18.0
         cardShadowContainer.layer.shadowOffset = CGSize(width: 0, height: dark ? 11.0 : 8.0)
 

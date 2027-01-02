@@ -7,9 +7,10 @@ import android.graphics.drawable.*;
 import android.media.*;
 import android.net.Uri;
 import android.os.*;
+import android.util.LruCache;
 import android.view.*;
 import android.widget.*;
-import android.util.LruCache;
+
 import java.io.*;
 import java.net.*;
 import java.util.*;
@@ -20,6 +21,7 @@ public final class MainActivity extends Activity {
     static final int WHITE = 0xfff5f5f7, MUTED = 0xffa1a1aa, DARK = 0xff101013;
     final Handler ui = new Handler(Looper.getMainLooper());
     int cloudFilePlaySequence;
+
     private static ExecutorService createTimeoutFixedPool(int threads, final String name) {
         ThreadPoolExecutor exec =
                 new ThreadPoolExecutor(
@@ -38,7 +40,7 @@ public final class MainActivity extends Activity {
     }
 
     final ExecutorService worker = createTimeoutFixedPool(8, "mm-worker");
-    final ExecutorService details = createTimeoutFixedPool(12, "mm-details");
+    final ExecutorService details = createTimeoutFixedPool(16, "mm-details");
     final ExecutorService raceCoord = createTimeoutFixedPool(4, "mm-race");
     final DetailCache detailCache = new DetailCache();
     final SingleFlight<String> detailFlights = new SingleFlight<>();
@@ -184,8 +186,8 @@ public final class MainActivity extends Activity {
         /**
          * Preserves real user {@code Prefs.REDUCED_TRANSPARENCY} without forcing frozen glass
          * surfaces to snap from their cached blurred {@code material} bitmaps to solid {@code
-         * DARK_TINT}. Backdrop resampling is intercepted via {@link GlassFreezeFrameLayout}
-         * ({@link com.pilipala.glass.GlassworkSurface.FrameSource}).
+         * DARK_TINT}. Backdrop resampling is intercepted via {@link GlassFreezeFrameLayout} ({@link
+         * com.pilipala.glass.GlassworkSurface.FrameSource}).
          */
         boolean shouldReduceTransparency(boolean userReducedTransparency) {
             return userReducedTransparency;
@@ -668,14 +670,6 @@ public final class MainActivity extends Activity {
     private final MobileWindowTracker.Listener windowTrackerListener =
             this::onWindowSnapshotChanged;
 
-    boolean isMobileDarkTheme() {
-        return MobileTheme.isDark(this);
-    }
-
-    boolean isDarkTheme() {
-        return isMobileDarkTheme();
-    }
-
     MobileTheme.Palette mobilePalette() {
         return MobileTheme.of(this);
     }
@@ -851,9 +845,11 @@ public final class MainActivity extends Activity {
                             }
                             settled[0] = true;
                             if (copyResult == android.view.PixelCopy.SUCCESS) {
-                                // Commit new theme FIRST (setContentView wipes android.R.id.content),
+                                // Commit new theme FIRST (setContentView wipes
+                                // android.R.id.content),
                                 // then immediately mount the old-theme snapshot on top in the same
-                                // frame before Choreographer draws so it dissolves at locked 120fps!
+                                // frame before Choreographer draws so it dissolves at locked
+                                // 120fps!
                                 commitMobileThemeRender();
                                 ImageView overlay = mountThemeDissolveOverlay(bmp);
                                 if (overlay != null) {
@@ -942,7 +938,10 @@ public final class MainActivity extends Activity {
                     int[] loc = new int[2];
                     target.getLocationOnScreen(loc);
                     return new android.graphics.Rect(
-                            loc[0], loc[1], loc[0] + target.getWidth(), loc[1] + target.getHeight());
+                            loc[0],
+                            loc[1],
+                            loc[0] + target.getWidth(),
+                            loc[1] + target.getHeight());
                 }
             }
             if (current != null
@@ -965,24 +964,43 @@ public final class MainActivity extends Activity {
         return null;
     }
 
+    private static android.graphics.Rect sanitizePipSourceRectHint(android.graphics.Rect hint) {
+        return hint != null && !hint.isEmpty() && hint.left >= 0 && hint.top >= 0 ? hint : null;
+    }
+
+    private static android.app.PictureInPictureParams.Builder buildPipParams(
+            android.util.Rational ratio, android.graphics.Rect hint, boolean autoEnter) {
+        android.app.PictureInPictureParams.Builder b =
+                new android.app.PictureInPictureParams.Builder();
+        b.setAspectRatio(ratio);
+        if (hint != null) {
+            b.setSourceRectHint(hint);
+        }
+        if (Build.VERSION.SDK_INT >= 31) {
+            b.setAutoEnterEnabled(autoEnter);
+            b.setSeamlessResizeEnabled(true);
+        }
+        return b;
+    }
+
     boolean enterAppPip() {
         if (android.os.Build.VERSION.SDK_INT < 26) return false;
         try {
             if (current != null && current.player && playerChrome != null) {
                 showControls(false);
             }
-            android.app.PictureInPictureParams.Builder b =
-                    new android.app.PictureInPictureParams.Builder();
-            b.setAspectRatio(resolvePipAspectRatio());
-            android.graphics.Rect hint = resolvePipSourceRectHint();
-            if (hint != null && !hint.isEmpty()) {
-                b.setSourceRectHint(hint);
+            android.util.Rational ratio = resolvePipAspectRatio();
+            android.graphics.Rect hint = sanitizePipSourceRectHint(resolvePipSourceRectHint());
+            boolean autoEnter = Build.VERSION.SDK_INT >= 31 && canAutoPip();
+            try {
+                return enterPictureInPictureMode(buildPipParams(ratio, hint, autoEnter).build());
+            } catch (IllegalArgumentException badHint) {
+                if (hint != null) {
+                    return enterPictureInPictureMode(
+                            buildPipParams(ratio, null, autoEnter).build());
+                }
+                throw badHint;
             }
-            if (Build.VERSION.SDK_INT >= 31) {
-                b.setAutoEnterEnabled(canAutoPip());
-                b.setSeamlessResizeEnabled(true);
-            }
-            return enterPictureInPictureMode(b.build());
         } catch (Throwable ignored) {
             return false;
         }
@@ -1000,6 +1018,7 @@ public final class MainActivity extends Activity {
                 || isFinishing()
                 || (android.os.Build.VERSION.SDK_INT >= 17 && isDestroyed());
     }
+
     TextView playStatus, playClock;
     final SeekGesture seekGesture = new SeekGesture();
     String seekStatus = "";
@@ -1329,8 +1348,8 @@ public final class MainActivity extends Activity {
     }
 
     /**
-     * Called by a detail redirect that will not draw its own page. Restores the page underneath
-     * so Back never re-runs the redirect forever.
+     * Called by a detail redirect that will not draw its own page. Restores the page underneath so
+     * Back never re-runs the redirect forever.
      */
     void dropRedirect() {
         if (current != null && current.redirect && !back.isEmpty()) current = back.pop();
@@ -1383,12 +1402,35 @@ public final class MainActivity extends Activity {
     int usableWidth, usableHeight;
     int formFactor = TvLayoutPolicy.FORM_PHONE;
 
+    @SuppressWarnings("deprecation")
+    static void realDisplayMetrics(Context context, android.util.DisplayMetrics out) {
+        if (context == null || out == null) return;
+        try {
+            WindowManager wm = (WindowManager) context.getSystemService(Context.WINDOW_SERVICE);
+            Display display = wm != null ? wm.getDefaultDisplay() : null;
+            if (display != null) {
+                display.getRealMetrics(out);
+            }
+        } catch (Throwable ignored) {
+        }
+        // Fallback must stay on unmodified system metrics: the Activity's own resources may
+        // already carry the createConfigurationContext density override from attachBaseContext.
+        if (out.widthPixels <= 0 || out.heightPixels <= 0 || out.densityDpi <= 0) {
+            try {
+                out.setTo(android.content.res.Resources.getSystem().getDisplayMetrics());
+            } catch (Throwable ignored) {
+            }
+        }
+        if (out.widthPixels <= 0 || out.heightPixels <= 0 || out.densityDpi <= 0) {
+            try {
+                out.setTo(context.getResources().getDisplayMetrics());
+            } catch (Throwable ignored) {
+            }
+        }
+    }
+
     static int detectFormFactor(Context base, int widthPixels, int heightPixels, int densityDpi) {
-        int smallestDp =
-                densityDpi > 0
-                        ? Math.round(Math.min(widthPixels, heightPixels) * 160f / densityDpi)
-                        : 360;
-        return smallestDp >= 600 ? TvLayoutPolicy.FORM_TABLET : TvLayoutPolicy.FORM_PHONE;
+        return TvLayoutPolicy.formFactorForDisplay(widthPixels, heightPixels, densityDpi);
     }
 
     boolean isTvDevice() {
@@ -1619,12 +1661,18 @@ public final class MainActivity extends Activity {
 
     @Override
     protected void attachBaseContext(Context base) {
+        android.util.DisplayMetrics deviceMetrics = new android.util.DisplayMetrics();
+        realDisplayMetrics(base, deviceMetrics);
+        int detectedForm =
+                detectFormFactor(
+                        base,
+                        deviceMetrics.widthPixels,
+                        deviceMetrics.heightPixels,
+                        deviceMetrics.densityDpi);
         android.util.DisplayMetrics screen = new android.util.DisplayMetrics();
         ((WindowManager) base.getSystemService(Context.WINDOW_SERVICE))
                 .getDefaultDisplay()
                 .getMetrics(screen);
-        int detectedForm =
-                detectFormFactor(base, screen.widthPixels, screen.heightPixels, screen.densityDpi);
         int percent =
                 Prefs.clampMobileUiScale(
                         base.getSharedPreferences(Prefs.MOBILE_FILE, 0)
@@ -1666,7 +1714,7 @@ public final class MainActivity extends Activity {
         activeActivity = this;
         installPluginCrashGuard();
         android.util.DisplayMetrics rawScreen = new android.util.DisplayMetrics();
-        getWindowManager().getDefaultDisplay().getMetrics(rawScreen);
+        realDisplayMetrics(this, rawScreen);
         formFactor =
                 detectFormFactor(
                         this, rawScreen.widthPixels, rawScreen.heightPixels, rawScreen.densityDpi);
@@ -1675,6 +1723,7 @@ public final class MainActivity extends Activity {
                         ? android.content.pm.ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE
                         : android.content.pm.ActivityInfo.SCREEN_ORIENTATION_USER);
         configStore = new ConfigStore(getFilesDir());
+        LiveController.initSnapshotDir(this);
         if (isTvDevice()) {
             getWindow().getDecorView().setSystemUiVisibility(5894);
         } else {
@@ -2033,8 +2082,8 @@ public final class MainActivity extends Activity {
             applyMobileSystemBars(false);
             setRequestedOrientation(android.content.pm.ActivityInfo.SCREEN_ORIENTATION_USER);
         }
-        MobileRootShell.librarySubTab = 3;
         MobileRootShell.openTab(this, MobileRootShell.TAB_LIBRARY);
+        ui.post(() -> MobileDownloads.showSheet(this));
     }
 
     @Override
@@ -2198,11 +2247,18 @@ public final class MainActivity extends Activity {
         int w = root.getWidth(), h = root.getHeight();
         if (w <= 0 || h <= 0) return;
         if (isStalePostPipBounds(w, h)) return;
+        int prevW = usableWidth;
         boolean orientationFlipped = (w < h) != (usableWidth < usableHeight);
-        if (w != usableWidth || h != usableHeight) {
+        boolean majorWidthShift = prevW > 0 && Math.abs(w - prevW) >= dp(48);
+        boolean dimsChanged = (w != usableWidth || h != usableHeight);
+        if (dimsChanged) {
             usableWidth = w;
             usableHeight = h;
-            if (windowTracker != null) windowTracker.refreshNow();
+        }
+        if (windowTracker != null) {
+            windowTracker.refreshNow();
+        }
+        if (dimsChanged) {
             if (current != null && current.player) {
                 if (playerChrome != null) playerChrome.relayout();
                 if (playbackControls != null)
@@ -2214,14 +2270,23 @@ public final class MainActivity extends Activity {
                 MobileHomePage.captureHeroStateForRelayout();
                 mobileShell.onPostureSnapshotChanged(
                         windowTracker != null ? windowTracker.currentSnapshot() : null);
-            } else if (current != null && orientationFlipped && inlinePlayer == null) {
+            } else if (current != null
+                    && (orientationFlipped || majorWidthShift)
+                    && inlinePlayer == null
+                    && !MobileHistoryGalleryPage.TAG_PAGE_ROOT.equals(root.getTag())
+                    && !"curated-wall-root".equals(root.getTag())) {
                 refresh();
             }
+        } else if (current != null && current.home && mobileShell != null) {
+            // Reconcile pre-swapped usableWidth/usableHeight with newly settled WindowSnapshot
+            mobileShell.onPostureSnapshotChanged(
+                    windowTracker != null ? windowTracker.currentSnapshot() : null);
         }
         if (current != null
                 && (current.player
                         || current.mobileDetail
-                        || (current.home && MobileRootShell.activeTab == MobileRootShell.TAB_LIVE))) {
+                        || (current.home
+                                && MobileRootShell.activeTab == MobileRootShell.TAB_LIVE))) {
             syncAutoPip();
         }
     }
@@ -2574,8 +2639,8 @@ public final class MainActivity extends Activity {
     }
 
     /**
-     * Soft home backdrop: a cool light from the top, deepening toward the bottom, with gentle
-     * side shading. Sits above the poster colors or wallpaper and below all content.
+     * Soft home backdrop: a cool light from the top, deepening toward the bottom, with gentle side
+     * shading. Sits above the poster colors or wallpaper and below all content.
      */
     View homeGradient() {
         boolean glowActive = homeAmbient != null && homeAmbient.getVisibility() == View.VISIBLE;
@@ -2622,21 +2687,6 @@ public final class MainActivity extends Activity {
     void closeEngines() {
         CuratedSourceRace.clearCache();
         SourceController.closeEngines(this);
-    }
-
-    void capturePendingDetailOrigin(View sourceCard) {
-        if (isTvDevice()
-                || reduced
-                || root == null
-                || sourceCard == null
-                || sourceCard.getWidth() <= 0
-                || sourceCard.getHeight() <= 0) {
-            pendingDetailOrigin = null;
-            return;
-        }
-        Rect rect = new Rect();
-        PlayerTransitionHelper.resolveDescendantRectInRoot(root, sourceCard, rect);
-        pendingDetailOrigin = rect.width() > 0 && rect.height() > 0 ? rect : null;
     }
 
     Rect consumePendingDetailOrigin() {
@@ -2777,7 +2827,128 @@ public final class MainActivity extends Activity {
         return null;
     }
 
+    private Runnable pendingOrientationUnlock;
+
+    void cancelPendingOrientationUnlock() {
+        if (pendingOrientationUnlock != null) {
+            ui.removeCallbacks(pendingOrientationUnlock);
+            pendingOrientationUnlock = null;
+        }
+    }
+
+    static boolean isNaturalLandscapeMetrics(int rotation, int widthPx, int heightPx) {
+        if (widthPx <= 0 || heightPx <= 0) return false;
+        boolean rotatedQuarterTurn =
+                rotation == Surface.ROTATION_90 || rotation == Surface.ROTATION_270;
+        return rotatedQuarterTurn ? (heightPx > widthPx) : (widthPx >= heightPx);
+    }
+
+    static boolean isNaturalLandscapeDevice(Context ctx) {
+        if (ctx == null) return false;
+        try {
+            WindowManager wm = (WindowManager) ctx.getSystemService(Context.WINDOW_SERVICE);
+            Display display = wm != null ? wm.getDefaultDisplay() : null;
+            if (display == null) return false;
+            int rotation = display.getRotation();
+            android.util.DisplayMetrics dm = new android.util.DisplayMetrics();
+            if (Build.VERSION.SDK_INT >= 17) {
+                display.getRealMetrics(dm);
+            } else {
+                display.getMetrics(dm);
+            }
+            return isNaturalLandscapeMetrics(rotation, dm.widthPixels, dm.heightPixels);
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
+    static boolean shouldTemporaryLockPortraitOnPlayerExit(
+            boolean isTv,
+            boolean isTabletOrFoldable,
+            boolean isNaturalLandscape,
+            boolean preFullscreenPortrait,
+            float smallestWidthDp) {
+        return !isTv
+                && !isTabletOrFoldable
+                && !isNaturalLandscape
+                && preFullscreenPortrait
+                && smallestWidthDp > 0f
+                && smallestWidthDp < 600f;
+    }
+
+    boolean shouldLockPortraitOnPlayerExit() {
+        int swDp = 360;
+        boolean tv = false;
+        boolean tabOrFold = false;
+        boolean natLand = false;
+        try {
+            tv = isTvDevice();
+            if (getResources() != null && getResources().getConfiguration() != null) {
+                int cfgSw = getResources().getConfiguration().smallestScreenWidthDp;
+                if (cfgSw > 0) swDp = cfgSw;
+            }
+            tabOrFold = MobileRootShell.isTabletOrFoldable(this);
+            natLand = isNaturalLandscapeDevice(this);
+        } catch (Throwable ignored) {
+        }
+        return shouldTemporaryLockPortraitOnPlayerExit(
+                tv,
+                tabOrFold,
+                natLand,
+                PlaybackController.isPreFullscreenPortrait(this),
+                swDp);
+    }
+
+    void unlockPortraitThenRestoreUserOrientation() {
+        if (isTvDevice()) return;
+        cancelPendingOrientationUnlock();
+        if (shouldLockPortraitOnPlayerExit()) {
+            setRequestedOrientation(android.content.pm.ActivityInfo.SCREEN_ORIENTATION_PORTRAIT);
+            if (usableWidth > usableHeight && usableHeight > 0) {
+                int tmp = usableWidth;
+                usableWidth = usableHeight;
+                usableHeight = tmp;
+            }
+            Runnable task =
+                    new Runnable() {
+                        @Override
+                        public void run() {
+                            if (pendingOrientationUnlock == this) {
+                                pendingOrientationUnlock = null;
+                            }
+                            if (!isFinishing() && (current == null || !current.player)) {
+                                setRequestedOrientation(
+                                        android.content.pm.ActivityInfo.SCREEN_ORIENTATION_USER);
+                            }
+                        }
+                    };
+            pendingOrientationUnlock = task;
+            ui.postDelayed(task, 360L);
+        } else {
+            setRequestedOrientation(android.content.pm.ActivityInfo.SCREEN_ORIENTATION_USER);
+        }
+    }
+
+    void exitFullscreenPlayerChromeAndUnlockOrientation() {
+        if (isTvDevice()) return;
+        MobileBottomSheet.dismissAllActive(this);
+        playerLocked = false;
+        clearPlaybackLoading();
+        stopWeb();
+        stopMagnet();
+        releasePlayer();
+        PlaybackController.setShortDramaMode(this, false);
+        applyMobileSystemBars(false);
+        unlockPortraitThenRestoreUserOrientation();
+    }
+
     void openScreenNow(Screen s, boolean history) {
+        if (!isTvDevice() && s != null && s.player) {
+            cancelPendingOrientationUnlock();
+            MobileBottomSheet.dismissAllActive(this);
+        } else if (!isTvDevice() && current != null && current.player && (s == null || !s.player)) {
+            exitFullscreenPlayerChromeAndUnlockOrientation();
+        }
         capture();
         if (history && current != null) back.push(current);
         current = s;
@@ -2796,6 +2967,7 @@ public final class MainActivity extends Activity {
     }
 
     void open(Screen s, boolean history) {
+        MobileActorProfileScreen.dismissImmediately(this);
         dismissOnboarding();
         cancelActiveTransition();
         if (!history && !isTvDevice()) {
@@ -3146,6 +3318,12 @@ public final class MainActivity extends Activity {
         if (RemoteNoticeManager.get(this).handleBackPressed(this)) {
             return;
         }
+        if (MobileWebLivePlayer.handleBack()) {
+            return;
+        }
+        if (MobileActorProfileScreen.handleBackPressed(this)) {
+            return;
+        }
         if (activeOnboarding != null) {
             activeOnboarding.handleBackPressed();
             return;
@@ -3192,7 +3370,7 @@ public final class MainActivity extends Activity {
                 return;
             }
             if (miniMode) {
-                releasePlayer();
+                exitFullscreenPlayerChromeAndUnlockOrientation();
                 if (!back.isEmpty()) back.pop();
                 if (!back.isEmpty()) {
                     current = back.pop();
@@ -3231,6 +3409,11 @@ public final class MainActivity extends Activity {
             exitApp();
             return;
         }
+        if (current != null
+                && "mobile-wallet-page".equals(current.focus)
+                && MobileWalletCardDeck.handleStandaloneBackPressed()) {
+            return;
+        }
         if (!back.isEmpty()) {
             if (!isTvDevice()) {
                 while (!back.isEmpty()) {
@@ -3249,7 +3432,11 @@ public final class MainActivity extends Activity {
                 return;
             }
             capture();
+            boolean wasFullscreenPlayer = !isTvDevice() && current != null && current.player;
             current = back.pop();
+            if (wasFullscreenPlayer && (current == null || !current.player)) {
+                exitFullscreenPlayerChromeAndUnlockOrientation();
+            }
             renderReturn(current);
             if (!isTvDevice() && current != null && !current.player && root != null) {
                 MobileMotion.animateScreenReveal(root, true);
@@ -3616,8 +3803,7 @@ public final class MainActivity extends Activity {
         return SourceController.loadDetail(this, site, id, done);
     }
 
-    Future<?> loadDetail(
-            Cms.Site site, String id, Done<Cms.Video> done, Done<Throwable> onError) {
+    Future<?> loadDetail(Cms.Site site, String id, Done<Cms.Video> done, Done<Throwable> onError) {
         return SourceController.loadDetail(this, site, id, done, onError);
     }
 
@@ -3747,17 +3933,6 @@ public final class MainActivity extends Activity {
         MobileShell.show(this);
     }
 
-    void contentHome(Cms.Site site) {
-        if (!isTvDevice()) {
-            back.clear();
-            MobilePosterTransition.clearSavedState(this);
-            if (current != null) current.home = true;
-            MobileShell.show(this);
-            return;
-        }
-        new HomeScreen(this, site).show();
-    }
-
     void chooseSources() {
         SourcePicker.show(this);
     }
@@ -3824,8 +3999,7 @@ public final class MainActivity extends Activity {
                     });
             intent.addCategory(Intent.CATEGORY_OPENABLE);
             startActivityForResult(
-                    Intent.createChooser(intent, "选择媒体徽章包 (.zip / .json)"),
-                    REQ_PICK_BADGE_PACK);
+                    Intent.createChooser(intent, "选择媒体徽章包 (.zip / .json)"), REQ_PICK_BADGE_PACK);
         } catch (Throwable err) {
             pendingBadgePackCallback = null;
             toast("无法打开系统文件选择器，请改用链接导入");
@@ -3869,10 +4043,6 @@ public final class MainActivity extends Activity {
 
     void categories(Cms.Site s) {
         CatalogScreen.categories(this, s);
-    }
-
-    void searchDialog(Cms.Site s) {
-        globalSearchDialog();
     }
 
     void videos(Cms.Site s, String cat, String title, int page, String search) {
@@ -3980,13 +4150,6 @@ public final class MainActivity extends Activity {
                         castService = ready;
                     }
                 });
-    }
-
-    synchronized void restartCastService() {
-        castServiceStarting = false;
-        castServiceEpoch++;
-        stopCastService();
-        syncCastService();
     }
 
     synchronized void stopCastService() {
@@ -4283,27 +4446,13 @@ public final class MainActivity extends Activity {
         return reason == EXIT_REASON_SIGNALED && isFatalCrashSignal(status);
     }
 
-    static boolean isKnownBenignExitReason(int reason) {
-        // ApplicationExitInfo: REASON_EXIT_SELF(1), REASON_LOW_MEMORY(3),
-        // REASON_PERMISSION_CHANGE(8), REASON_USER_REQUESTED(10), REASON_USER_STOPPED(11),
-        // REASON_FREEZER(14), REASON_PACKAGE_STATE_CHANGE(15), REASON_PACKAGE_UPDATED(16)
-        return reason == 1
-                || reason == 3
-                || reason == 8
-                || reason == 10
-                || reason == 11
-                || reason == 14
-                || reason == 15
-                || reason == 16;
-    }
-
     /**
      * Determines whether a leftover {@link Prefs#LOADING_SITE} marker has explicit crash evidence
      * from {@code ApplicationExitInfo} (API 30+ {@code REASON_CRASH / CRASH_NATIVE / ANR}, or
-     * {@code REASON_SIGNALED} with a fatal crash signal). Bare {@code REASON_SIGNALED(2)},
-     * {@code SIGKILL(9)}, benign OS reclaims, and API 23–29 {@link #EXIT_REASON_UNKNOWN} return
-     * {@code false} so healthy sites are preserved unless explicit crash evidence was recorded via
-     * {@link Prefs#CONFIRMED_CRASH_SITE}.
+     * {@code REASON_SIGNALED} with a fatal crash signal). Bare {@code REASON_SIGNALED(2)}, {@code
+     * SIGKILL(9)}, benign OS reclaims, and API 23–29 {@link #EXIT_REASON_UNKNOWN} return {@code
+     * false} so healthy sites are preserved unless explicit crash evidence was recorded via {@link
+     * Prefs#CONFIRMED_CRASH_SITE}.
      */
     static boolean shouldTreatLoadingSiteAsCrash(String loadingSite, int lastExitReason) {
         return shouldTreatLoadingSiteAsCrash(loadingSite, "", lastExitReason, EXIT_STATUS_UNKNOWN);
@@ -4384,8 +4533,8 @@ public final class MainActivity extends Activity {
     }
 
     /**
-     * Targeted cleanup for legacy private search & watch-history entries written by earlier
-     * mobile candidates. Preserves private subscriptions, selected site, favorites, and all public
+     * Targeted cleanup for legacy private search & watch-history entries written by earlier mobile
+     * candidates. Preserves private subscriptions, selected site, favorites, and all public
      * preferences untouched.
      */
     static boolean cleanupLegacyPrivateHistory(SharedPreferences privatePrefs) {
@@ -4542,7 +4691,8 @@ public final class MainActivity extends Activity {
                 && snap.prefsRef == curPrefs
                 && rev == snap.rev
                 && Objects.equals(raw, snap.raw)) {
-            java.util.List<WatchHistory.Entry> copy = new java.util.ArrayList<>(snap.entries.size());
+            java.util.List<WatchHistory.Entry> copy =
+                    new java.util.ArrayList<>(snap.entries.size());
             for (int i = 0; i < snap.entries.size(); i++) {
                 copy.add(WatchHistory.cloneEntry(snap.entries.get(i)));
             }
@@ -4559,7 +4709,8 @@ public final class MainActivity extends Activity {
                                         .apply();
                             }
                         });
-        if (!WatchHistory.historyCorrupted && !curPrefs.getBoolean(WatchHistory.CORRUPTED_PREF, false)) {
+        if (!WatchHistory.historyCorrupted
+                && !curPrefs.getBoolean(WatchHistory.CORRUPTED_PREF, false)) {
             java.util.List<WatchHistory.Entry> stored = new java.util.ArrayList<>(parsed.size());
             for (int i = 0; i < parsed.size(); i++) {
                 stored.add(WatchHistory.cloneEntry(parsed.get(i)));
@@ -4581,21 +4732,6 @@ public final class MainActivity extends Activity {
         WatchHistory.setCorrupted(false);
         WatchHistory.enqueueClear(
                 historyPersistence(),
-                onUiComplete == null
-                        ? null
-                        : () ->
-                                ui.post(
-                                        () -> {
-                                            if (!isFinishing() && !isDestroyed()) {
-                                                onUiComplete.run();
-                                            }
-                                        }));
-    }
-
-    void removeWatchHistory(final String key, final Runnable onUiComplete) {
-        WatchHistory.enqueueRemove(
-                historyPersistence(),
-                key,
                 onUiComplete == null
                         ? null
                         : () ->
@@ -5001,9 +5137,7 @@ public final class MainActivity extends Activity {
             if (!active) {
                 active = MobileFloatingMiniPlayer.isActiveForPip(this);
             }
-            if (!active
-                    && current.home
-                    && MobileRootShell.activeTab == MobileRootShell.TAB_LIVE) {
+            if (!active && current.home && MobileRootShell.activeTab == MobileRootShell.TAB_LIVE) {
                 active = MobileLivePage.isActiveForPip(this);
             }
         } catch (IllegalStateException unavailable) {
@@ -5029,23 +5163,23 @@ public final class MainActivity extends Activity {
         if (Build.VERSION.SDK_INT < 31 || isInPipModeSafe()) return;
         boolean enable = canAutoPip();
         android.util.Rational ratio = enable ? resolvePipAspectRatio() : null;
-        android.graphics.Rect rect = enable ? resolvePipSourceRectHint() : null;
+        android.graphics.Rect rect =
+                enable ? sanitizePipSourceRectHint(resolvePipSourceRectHint()) : null;
         if (autoPipArmed != null
                 && enable == autoPipArmed
                 && java.util.Objects.equals(ratio, lastAutoPipRatio)
                 && java.util.Objects.equals(rect, lastAutoPipRect)) {
             return;
         }
+        android.util.Rational paramRatio = ratio != null ? ratio : resolvePipAspectRatio();
         try {
-            android.app.PictureInPictureParams.Builder b =
-                    new android.app.PictureInPictureParams.Builder()
-                            .setAspectRatio(ratio != null ? ratio : resolvePipAspectRatio())
-                            .setAutoEnterEnabled(enable)
-                            .setSeamlessResizeEnabled(true);
-            if (rect != null && !rect.isEmpty()) {
-                b.setSourceRectHint(rect);
+            try {
+                setPictureInPictureParams(buildPipParams(paramRatio, rect, enable).build());
+            } catch (IllegalArgumentException badHint) {
+                if (rect == null) throw badHint;
+                rect = null;
+                setPictureInPictureParams(buildPipParams(paramRatio, null, enable).build());
             }
-            setPictureInPictureParams(b.build());
             autoPipArmed = enable;
             lastAutoPipRatio = ratio;
             lastAutoPipRect = rect != null ? new android.graphics.Rect(rect) : null;
@@ -5060,9 +5194,10 @@ public final class MainActivity extends Activity {
     @Override
     protected void onUserLeaveHint() {
         super.onUserLeaveHint();
-        if (Build.VERSION.SDK_INT < 31
-                && MobilePlaybackPolicy.enterOnLeave(Build.VERSION.SDK_INT, canAutoPip()))
+        if (!isInPipModeSafe()
+                && MobilePlaybackPolicy.enterOnLeave(Build.VERSION.SDK_INT, canAutoPip())) {
             enterAppPip();
+        }
     }
 
     @Override
@@ -5274,6 +5409,12 @@ public final class MainActivity extends Activity {
         if (!isTvDevice()) {
             MobileHomePage.clearLoadingSiteOnNormalStop(this);
         }
+        if (!isChangingConfigurations()) {
+            CspEngine.disarmPluginBootGuardOnCleanStop(this);
+        }
+        if (isFinishing()) {
+            NextEpisodePreloader.resetAll();
+        }
         super.onStop();
         // Android keeps an Activity STARTED while a System PiP window is visible; onStop() ONLY
         // fires when the Activity becomes invisible (PiP dismissed via X, screen locked, or
@@ -5320,6 +5461,7 @@ public final class MainActivity extends Activity {
             inlinePlayer = null;
         }
         MobileFloatingMiniPlayer.closeIfActive(this, false);
+        MobileActorProfileScreen.dismissImmediately(this);
         if (!isTvDevice()) {
             MobileLivePage.onPageExit();
             MobileLivePage.releasePendingReturnHandoff();

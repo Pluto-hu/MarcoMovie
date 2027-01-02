@@ -1,59 +1,131 @@
 // Copyright (C) 2026 Pilipala. SPDX-License-Identifier: GPL-3.0-only
 
+import Compression
 import CoreFoundation
 import Foundation
 
 public enum ConfigDecoder {
     /// Returns `true` if `data` begins with a PKZIP local file header (`PK\x03\x04`).
     public static func isZipBundle(_ data: Data) -> Bool {
-        let bytes = [UInt8](data.prefix(4))
-        return bytes.count >= 4
-            && bytes[0] == 0x50
-            && bytes[1] == 0x4B
-            && bytes[2] == 0x03
-            && bytes[3] == 0x04
+        let start = data.startIndex
+        guard data.count >= 4 else { return false }
+        let i1 = data.index(after: start)
+        let i2 = data.index(after: i1)
+        let i3 = data.index(after: i2)
+        return data[start] == 0x50
+            && data[i1] == 0x4B
+            && data[i2] == 0x03
+            && data[i3] == 0x04
     }
 
-    /// Decompresses GZIP (`1F 8B`) or ZLIB (`78 01/5E/9C/DA`) wrappers into raw bytes.
-    public static func gunzipIfNeeded(_ rawData: Data) -> Data {
-        let bytes = [UInt8](rawData)
+    /// Streaming RFC 1951 raw DEFLATE inflate strictly capped at `maxBytes` to prevent decompression-bomb OOMs.
+    public static func boundedDecompressDeflate(_ rawDeflate: Data, maxBytes: Int = ChecksumSource.maxBundleBytes) -> Data? {
+        guard maxBytes > 0 else { return nil }
+        if rawDeflate.isEmpty { return Data() }
+
+        let streamPtr = UnsafeMutablePointer<compression_stream>.allocate(capacity: 1)
+        defer { streamPtr.deallocate() }
+        let initStatus = compression_stream_init(streamPtr, COMPRESSION_STREAM_DECODE, COMPRESSION_ZLIB)
+        guard initStatus != COMPRESSION_STATUS_ERROR else { return nil }
+        defer { compression_stream_destroy(streamPtr) }
+
+        let chunkSize = 64 * 1024
+        let dstBuf = UnsafeMutablePointer<UInt8>.allocate(capacity: chunkSize)
+        defer { dstBuf.deallocate() }
+
+        var output = Data()
+        var failed = false
+        rawDeflate.withUnsafeBytes { rawBuf in
+            guard let baseAddr = rawBuf.bindMemory(to: UInt8.self).baseAddress else {
+                failed = true
+                return
+            }
+            streamPtr.pointee.src_ptr = baseAddr
+            streamPtr.pointee.src_size = rawDeflate.count
+
+            while true {
+                streamPtr.pointee.dst_ptr = dstBuf
+                streamPtr.pointee.dst_size = chunkSize
+                let status = compression_stream_process(streamPtr, Int32(COMPRESSION_STREAM_FINALIZE.rawValue))
+                let produced = chunkSize - streamPtr.pointee.dst_size
+                if produced > 0 {
+                    if output.count + produced > maxBytes {
+                        failed = true
+                        return
+                    }
+                    output.append(dstBuf, count: produced)
+                }
+                if status == COMPRESSION_STATUS_END {
+                    return
+                }
+                if status == COMPRESSION_STATUS_ERROR {
+                    failed = true
+                    return
+                }
+                if produced == 0 && streamPtr.pointee.src_size == 0 {
+                    if output.isEmpty { failed = true }
+                    return
+                }
+            }
+        }
+        return failed ? nil : output
+    }
+
+    /// Decompresses GZIP (`1F 8B`) or ZLIB (`78 01/5E/9C/DA`) wrappers into raw bytes
+    /// with zero-copy magic checks and a strict `maxOutputBytes` cap against zip bombs.
+    public static func gunzipIfNeeded(_ rawData: Data, maxOutputBytes: Int = ChecksumSource.maxBundleBytes) -> Data {
+        guard rawData.count >= 6 else { return rawData }
+        let start = rawData.startIndex
+        let b0 = rawData[start]
+        let b1 = rawData[rawData.index(after: start)]
+
+        // Fast-path zero-copy exit for uncompressed text/JSON/JS bundles (avoids 24-64 MB [UInt8] copy)
+        if b0 != 0x1F && b0 != 0x78 {
+            return rawData
+        }
+
         // RFC 1952 GZIP (`1F 8B 08 ...`)
-        if bytes.count >= 18 && bytes[0] == 0x1F && bytes[1] == 0x8B && bytes[2] == 0x08 {
-            let flg = bytes[3]
-            var idx = 10
-            if (flg & 0x04) != 0 {
-                guard idx + 2 <= bytes.count else { return rawData }
-                let xlen = Int(bytes[idx]) | (Int(bytes[idx + 1]) << 8)
-                idx += 2 + xlen
-            }
-            if (flg & 0x08) != 0 {
-                while idx < bytes.count && bytes[idx] != 0 { idx += 1 }
-                idx += 1
-            }
-            if (flg & 0x10) != 0 {
-                while idx < bytes.count && bytes[idx] != 0 { idx += 1 }
-                idx += 1
-            }
-            if (flg & 0x02) != 0 {
-                idx += 2
-            }
-            if idx < bytes.count - 8 {
-                let rawDeflate = Data(bytes[idx..<(bytes.count - 8)])
-                if let inflated = try? (rawDeflate as NSData).decompressed(using: .zlib) as Data {
-                    return inflated
+        if rawData.count >= 18 && b0 == 0x1F && b1 == 0x8B {
+            let b2 = rawData[rawData.index(start, offsetBy: 2)]
+            if b2 == 0x08 {
+                let bytes = [UInt8](rawData)
+                let flg = bytes[3]
+                var idx = 10
+                if (flg & 0x04) != 0 {
+                    guard idx + 2 <= bytes.count else { return rawData }
+                    let xlen = Int(bytes[idx]) | (Int(bytes[idx + 1]) << 8)
+                    idx += 2 + xlen
+                }
+                if (flg & 0x08) != 0 {
+                    while idx < bytes.count && bytes[idx] != 0 { idx += 1 }
+                    idx += 1
+                }
+                if (flg & 0x10) != 0 {
+                    while idx < bytes.count && bytes[idx] != 0 { idx += 1 }
+                    idx += 1
+                }
+                if (flg & 0x02) != 0 {
+                    idx += 2
+                }
+                if idx < bytes.count - 8 {
+                    let rawDeflate = Data(bytes[idx..<(bytes.count - 8)])
+                    if let inflated = boundedDecompressDeflate(rawDeflate, maxBytes: maxOutputBytes) {
+                        return inflated
+                    }
                 }
             }
         }
         // RFC 1950 ZLIB (`78 01 / 78 5E / 78 9C / 78 DA`)
-        if bytes.count >= 6
-            && bytes[0] == 0x78
-            && (bytes[1] == 0x01 || bytes[1] == 0x5E || bytes[1] == 0x9C || bytes[1] == 0xDA)
-            && (((Int(bytes[0]) << 8) | Int(bytes[1])) % 31 == 0)
+        if b0 == 0x78
+            && (b1 == 0x01 || b1 == 0x5E || b1 == 0x9C || b1 == 0xDA)
+            && (((Int(b0) << 8) | Int(b1)) % 31 == 0)
         {
-            let headerLen = (bytes[1] & 0x20) != 0 ? 6 : 2
-            if bytes.count > headerLen + 4 {
-                let rawDeflate = Data(bytes[headerLen..<(bytes.count - 4)])
-                if let inflated = try? (rawDeflate as NSData).decompressed(using: .zlib) as Data {
+            let headerLen = (b1 & 0x20) != 0 ? 6 : 2
+            if rawData.count > headerLen + 4 {
+                let payloadStart = rawData.index(start, offsetBy: headerLen)
+                let payloadEnd = rawData.index(rawData.endIndex, offsetBy: -4)
+                let rawDeflate = rawData.subdata(in: payloadStart..<payloadEnd)
+                if let inflated = boundedDecompressDeflate(rawDeflate, maxBytes: maxOutputBytes) {
                     return inflated
                 }
             }
@@ -66,9 +138,9 @@ public enum ConfigDecoder {
         try? (data as NSData).compressed(using: .zlib) as Data
     }
 
-    /// Decompresses RFC 1951 raw DEFLATE (`NSData.CompressionAlgorithm.zlib`).
-    public static func decompressDeflate(_ data: Data) -> Data? {
-        try? (data as NSData).decompressed(using: .zlib) as Data
+    /// Decompresses RFC 1951 raw DEFLATE (`compression_stream`) with a strict output cap.
+    public static func decompressDeflate(_ data: Data, maxBytes: Int = ChecksumSource.maxBundleBytes) -> Data? {
+        boundedDecompressDeflate(data, maxBytes: maxBytes)
     }
 
     /// Resolves a charset label (e.g. `utf-8`, `gbk`, `gb2312`, `gb18030`, `big5`, `latin1`, `utf-16le`)
@@ -163,28 +235,37 @@ public enum ConfigDecoder {
         contentType: String? = nil
     ) -> String {
         guard !data.isEmpty else { return "" }
-        let bytes = [UInt8](data)
+        let start = data.startIndex
 
-        // 1. UTF-16LE / UTF-16BE BOM
-        if bytes.count >= 2 && ((bytes[0] == 0xFF && bytes[1] == 0xFE) || (bytes[0] == 0xFE && bytes[1] == 0xFF)) {
-            let littleEndian = bytes[0] == 0xFF
-            var units: [UInt16] = []
-            units.reserveCapacity((bytes.count - 2) / 2)
-            var idx = 2
-            while idx + 1 < bytes.count {
-                let u: UInt16 = littleEndian
-                    ? (UInt16(bytes[idx]) | (UInt16(bytes[idx + 1]) << 8))
-                    : ((UInt16(bytes[idx]) << 8) | UInt16(bytes[idx + 1]))
-                units.append(u)
-                idx += 2
+        // 1. Zero-copy UTF-16LE / UTF-16BE BOM check
+        if data.count >= 2 {
+            let b0 = data[start]
+            let b1 = data[data.index(after: start)]
+            if (b0 == 0xFF && b1 == 0xFE) || (b0 == 0xFE && b1 == 0xFF) {
+                let bytes = [UInt8](data)
+                let littleEndian = b0 == 0xFF
+                var units: [UInt16] = []
+                units.reserveCapacity((bytes.count - 2) / 2)
+                var idx = 2
+                while idx + 1 < bytes.count {
+                    let u: UInt16 = littleEndian
+                        ? (UInt16(bytes[idx]) | (UInt16(bytes[idx + 1]) << 8))
+                        : ((UInt16(bytes[idx]) << 8) | UInt16(bytes[idx + 1]))
+                    units.append(u)
+                    idx += 2
+                }
+                return String(utf16CodeUnits: units, count: units.count)
             }
-            return String(utf16CodeUnits: units, count: units.count)
         }
 
-        // 2. UTF-8 BOM (`EF BB BF`)
-        if bytes.count >= 3 && bytes[0] == 0xEF && bytes[1] == 0xBB && bytes[2] == 0xBF {
-            let slice = Data(bytes[3...])
-            return String(decoding: slice, as: UTF8.self)
+        // 2. Zero-copy UTF-8 BOM (`EF BB BF`) check
+        if data.count >= 3 {
+            let i1 = data.index(after: start)
+            let i2 = data.index(after: i1)
+            if data[start] == 0xEF && data[i1] == 0xBB && data[i2] == 0xBF {
+                let bodyStart = data.index(after: i2)
+                return String(decoding: data[bodyStart...], as: UTF8.self)
+            }
         }
 
         // 3. Explicit encoding -> Content-Type charset -> HTML meta charset
@@ -231,7 +312,7 @@ public enum ConfigDecoder {
             return stripBom(decodedBig5)
         }
 
-        return stripBom(String(decoding: bytes, as: UTF8.self))
+        return stripBom(String(decoding: data, as: UTF8.self))
     }
 
     private static func stripBom(_ text: String) -> String {
@@ -244,10 +325,14 @@ public enum ConfigDecoder {
     /// Decodes UTF-8 (with optional BOM), UTF-16LE/BE, or GBK/GB18030/Big5 text documents.
     public static func decodeTextDocument(_ rawData: Data) throws -> String {
         let data = gunzipIfNeeded(rawData)
-        let bytes = [UInt8](data)
-        if bytes.count >= 2 && ((bytes[0] == 0xFF && bytes[1] == 0xFE) || (bytes[0] == 0xFE && bytes[1] == 0xFF)) {
-            if bytes.count % 2 != 0 {
-                throw MarcoError.invalidFormat("UTF-16 文本长度无效")
+        if data.count >= 2 {
+            let start = data.startIndex
+            let b0 = data[start]
+            let b1 = data[data.index(after: start)]
+            if (b0 == 0xFF && b1 == 0xFE) || (b0 == 0xFE && b1 == 0xFF) {
+                if data.count % 2 != 0 {
+                    throw MarcoError.invalidFormat("UTF-16 文本长度无效")
+                }
             }
         }
         return decodeText(data)
@@ -284,6 +369,65 @@ public enum ConfigDecoder {
     }
 
     /// Unpacks obfuscated or encrypted config text (`**` Base64, `2423...2324` AES-128-CBC, Base64).
+    /// Zero-allocation check for whether `input` starts with `{` or `[` after optional UTF-8 BOM,
+    /// ASCII whitespace, and leading `//` or `/* ... */` JSON5 comments.
+    public static func startsWithJsonAfterComments(_ input: String) -> Bool {
+        let utf8 = input.utf8
+        var idx = utf8.startIndex
+        let end = utf8.endIndex
+        while idx < end {
+            let b = utf8[idx]
+            // Skip UTF-8 BOM (EF BB BF) anywhere before first JSON token in O(1)
+            if b == 0xEF {
+                let i1 = utf8.index(after: idx)
+                if i1 < end, utf8[i1] == 0xBB {
+                    let i2 = utf8.index(after: i1)
+                    if i2 < end, utf8[i2] == 0xBF {
+                        idx = utf8.index(after: i2)
+                        continue
+                    }
+                }
+                return false
+            }
+            if b == 0x20 || b == 0x09 || b == 0x0A || b == 0x0D {
+                idx = utf8.index(after: idx)
+                continue
+            }
+            if b == 0x2F { // '/'
+                let next = utf8.index(after: idx)
+                guard next < end else { return false }
+                let nb = utf8[next]
+                if nb == 0x2F { // '//' line comment
+                    idx = utf8.index(after: next)
+                    while idx < end && utf8[idx] != 0x0A {
+                        idx = utf8.index(after: idx)
+                    }
+                    continue
+                }
+                if nb == 0x2A { // '/*' block comment
+                    idx = utf8.index(after: next)
+                    var closed = false
+                    while idx < end {
+                        if utf8[idx] == 0x2A {
+                            let afterStar = utf8.index(after: idx)
+                            if afterStar < end && utf8[afterStar] == 0x2F {
+                                idx = utf8.index(after: afterStar)
+                                closed = true
+                                break
+                            }
+                        }
+                        idx = utf8.index(after: idx)
+                    }
+                    if !closed { return false }
+                    continue
+                }
+                return false
+            }
+            return b == 0x7B || b == 0x5B // '{' or '['
+        }
+        return false
+    }
+
     public static func unpackConfigText(_ rawText: String) -> String {
         var s = rawText.trimmingCharacters(in: .whitespacesAndNewlines)
         if s.hasPrefix("\u{FEFF}") {
@@ -291,9 +435,8 @@ public enum ConfigDecoder {
             s = s.trimmingCharacters(in: .whitespacesAndNewlines)
         }
         if s.isEmpty { return "" }
-        if looksLikeScript(s) { return s }
-        let cleanedJson = stripJsonComments(s)
-        if cleanedJson.hasPrefix("{") || cleanedJson.hasPrefix("[") {
+        if CatpawSourceHost.isBundle(s) || looksLikeScript(s) { return s }
+        if startsWithJsonAfterComments(s) {
             return s
         }
         // 1. `**` + Base64 inside text

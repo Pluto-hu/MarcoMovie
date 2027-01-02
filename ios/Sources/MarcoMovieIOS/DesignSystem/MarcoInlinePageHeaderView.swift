@@ -118,8 +118,8 @@ private final class MarcoInlineHeaderActionButton: UIView, UIPointerInteractionD
 
         let horizontalPad: CGFloat = isIconOnly ? 0 : 12
         var constraints: [NSLayoutConstraint] = [
-            heightAnchor.constraint(equalToConstant: 36),
-            widthAnchor.constraint(greaterThanOrEqualToConstant: 36),
+            heightAnchor.constraint(equalToConstant: 44),
+            widthAnchor.constraint(greaterThanOrEqualToConstant: 44),
 
             glassSurface.topAnchor.constraint(equalTo: topAnchor),
             glassSurface.leadingAnchor.constraint(equalTo: leadingAnchor),
@@ -136,7 +136,7 @@ private final class MarcoInlineHeaderActionButton: UIView, UIPointerInteractionD
         ]
 
         if isIconOnly {
-            constraints.append(widthAnchor.constraint(equalToConstant: 36))
+            constraints.append(widthAnchor.constraint(equalToConstant: 44))
         } else {
             constraints.append(contentsOf: [
                 contentStack.leadingAnchor.constraint(equalTo: glassSurface.contentView.leadingAnchor, constant: horizontalPad),
@@ -173,6 +173,7 @@ private final class MarcoInlineHeaderActionButton: UIView, UIPointerInteractionD
     }
 
     @objc private func handlePressDown() {
+        guard !MarcoGlassSurfaceView.usesNativeGlass26() else { return }
         guard !UIAccessibility.isReduceMotionEnabled else {
             alpha = 0.78
             return
@@ -191,6 +192,7 @@ private final class MarcoInlineHeaderActionButton: UIView, UIPointerInteractionD
     }
 
     @objc private func handlePressUp() {
+        guard !MarcoGlassSurfaceView.usesNativeGlass26() else { return }
         guard !UIAccessibility.isReduceMotionEnabled else {
             alpha = 1.0
             return
@@ -227,12 +229,22 @@ public final class MarcoInlinePageHeaderView: UIView {
     private let trailingContainer = MarcoGlassContainerView(spacing: 8)
     private let trailingStack = UIStackView()
 
+    private var titleLeadingConstraint: NSLayoutConstraint?
+    private var titleCenterXConstraint: NSLayoutConstraint?
     private var titleTrailingToContainerConstraint: NSLayoutConstraint?
     private var titleTrailingToSelfConstraint: NSLayoutConstraint?
 
+    public var prefersCenteredCompactTitle: Bool = false {
+        didSet {
+            guard prefersCenteredCompactTitle != oldValue else { return }
+            applyTitleAlignmentStyle()
+        }
+    }
+
     public var titleLabelForTesting: UILabel { titleLabel }
 
-    public init(title: String) {
+    public init(title: String, prefersCenteredCompactTitle: Bool = false) {
+        self.prefersCenteredCompactTitle = prefersCenteredCompactTitle
         super.init(frame: .zero)
         setup(title: title)
     }
@@ -250,10 +262,6 @@ public final class MarcoInlinePageHeaderView: UIView {
 
         titleLabel.translatesAutoresizingMaskIntoConstraints = false
         titleLabel.text = title
-        titleLabel.font = UIFontMetrics(forTextStyle: .title1).scaledFont(
-            for: .systemFont(ofSize: 28, weight: .bold),
-            maximumPointSize: 33
-        )
         titleLabel.adjustsFontForContentSizeCategory = true
         titleLabel.textColor = MarcoColors.primaryText
         titleLabel.numberOfLines = 1
@@ -282,11 +290,15 @@ public final class MarcoInlinePageHeaderView: UIView {
         let preferredHeight = heightAnchor.constraint(equalToConstant: 44)
         preferredHeight.priority = .defaultHigh
 
+        let lead = titleLabel.leadingAnchor.constraint(equalTo: leadingAnchor)
+        let center = titleLabel.centerXAnchor.constraint(equalTo: centerXAnchor)
         let trailingToContainer = titleLabel.trailingAnchor.constraint(
             lessThanOrEqualTo: trailingContainer.leadingAnchor,
             constant: -12
         )
         let trailingToSelf = titleLabel.trailingAnchor.constraint(lessThanOrEqualTo: trailingAnchor)
+        titleLeadingConstraint = lead
+        titleCenterXConstraint = center
         titleTrailingToContainerConstraint = trailingToContainer
         titleTrailingToSelfConstraint = trailingToSelf
 
@@ -294,7 +306,7 @@ public final class MarcoInlinePageHeaderView: UIView {
             heightAnchor.constraint(greaterThanOrEqualToConstant: 44),
             preferredHeight,
 
-            titleLabel.leadingAnchor.constraint(equalTo: leadingAnchor),
+            titleLabel.leadingAnchor.constraint(greaterThanOrEqualTo: leadingAnchor),
             titleLabel.centerYAnchor.constraint(equalTo: centerYAnchor),
             titleLabel.topAnchor.constraint(greaterThanOrEqualTo: topAnchor),
             titleLabel.bottomAnchor.constraint(lessThanOrEqualTo: bottomAnchor),
@@ -310,6 +322,27 @@ public final class MarcoInlinePageHeaderView: UIView {
             trailingStack.trailingAnchor.constraint(equalTo: trailingContainer.contentView.trailingAnchor),
             trailingStack.bottomAnchor.constraint(equalTo: trailingContainer.contentView.bottomAnchor),
         ])
+        applyTitleAlignmentStyle()
+    }
+
+    private func applyTitleAlignmentStyle() {
+        if prefersCenteredCompactTitle {
+            titleLabel.font = UIFontMetrics(forTextStyle: .headline).scaledFont(
+                for: .systemFont(ofSize: 17.5, weight: .semibold),
+                maximumPointSize: 22
+            )
+            titleLabel.textAlignment = .center
+            titleLeadingConstraint?.isActive = false
+            titleCenterXConstraint?.isActive = true
+        } else {
+            titleLabel.font = UIFontMetrics(forTextStyle: .title1).scaledFont(
+                for: .systemFont(ofSize: 28, weight: .bold),
+                maximumPointSize: 33
+            )
+            titleLabel.textAlignment = .natural
+            titleCenterXConstraint?.isActive = false
+            titleLeadingConstraint?.isActive = true
+        }
     }
 
     public func setTitle(_ title: String) {

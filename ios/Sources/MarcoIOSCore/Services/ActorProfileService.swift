@@ -1439,10 +1439,12 @@ public actor ActorProfileService {
         session: URLSession
     ) async -> PartialActorBundle? {
         let trimmedKey = apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmedKey.isEmpty else { return nil }
-        let isBearer = trimmedKey.contains(".") && trimmedKey.count > 48
+        guard !trimmedKey.isEmpty || TmdbNetworkCoordinator.shared.hasCustomApiMirror(storage: storage) else {
+            return nil
+        }
+        let isBearer = TmdbNetworkCoordinator.isV4BearerToken(trimmedKey)
         let bearer: String? = isBearer ? trimmedKey : nil
-        let keyQuery = isBearer ? "" : "&api_key=\(encodeQuery(trimmedKey))"
+        let keyQuery = (trimmedKey.isEmpty || isBearer) ? "" : "&api_key=\(encodeQuery(trimmedKey))"
 
         var resolvedPersonId = ""
 

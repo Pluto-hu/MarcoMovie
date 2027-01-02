@@ -325,7 +325,7 @@ public final class PersonalNetdiskLibrary: @unchecked Sendable {
         return PersonalCloudPageResult(provider: .quark, folderId: folderId, items: items, page: page, hasMore: page * 100 < total)
     }
 
-    private func resolveQuarkFile(cookie: String, fid: String) async throws -> (url: URL, policy: NetdiskHeaderPolicy) {
+    func resolveQuarkFile(cookie: String, fid: String, archive: Bool = false) async throws -> (url: URL, policy: NetdiskHeaderPolicy) {
         let dlUrl = "https://drive-pc.quark.cn/1/clouddrive/file/download?pr=ucpro&fr=pc&uc_param_str="
         var activeCookie = cookie
         var activeUa = QuarkDriveClient.electronUserAgent
@@ -368,7 +368,7 @@ public final class PersonalNetdiskLibrary: @unchecked Sendable {
             chosenUrl = url
         }
 
-        if chosenUrl == nil {
+        if chosenUrl == nil && !archive {
             let playUrl = "https://drive-pc.quark.cn/1/clouddrive/file/v2/play?pr=ucpro&fr=pc&uc_param_str="
             var (playJson, playHttp) = try await quarkRawJsonRequest(
                 method: "POST",
@@ -565,7 +565,7 @@ public final class PersonalNetdiskLibrary: @unchecked Sendable {
         return PersonalCloudPageResult(provider: .baidu, folderId: folderPath, items: items, page: page, hasMore: items.count >= 100)
     }
 
-    private func resolveBaiduFile(cookie: String, fsId: String, path: String) async throws -> (url: URL, policy: NetdiskHeaderPolicy) {
+    func resolveBaiduFile(cookie: String, fsId: String, path: String, archive: Bool = false) async throws -> (url: URL, policy: NetdiskHeaderPolicy) {
         let baiduMediaUA = CloudShareClient.baiduInfoUA
         let baiduHeaders: [String: String] = [
             "User-Agent": baiduMediaUA,
@@ -609,7 +609,7 @@ public final class PersonalNetdiskLibrary: @unchecked Sendable {
         }
 
         // 3. Fallback to HLS transcoding stream
-        if chosenUrl == nil {
+        if chosenUrl == nil && !archive {
             guard !path.isEmpty else { throw MarcoError.invalidFormat("百度网盘文件路径为空") }
             let streamStr = "https://pan.baidu.com/api/streaming?path=\(qEnc(path))&app_id=250528&clienttype=0&type=M3U8_AUTO_1080&vip=2"
             guard let url = URL(string: streamStr) else { throw MarcoError.invalidFormat("百度网盘流地址无效") }

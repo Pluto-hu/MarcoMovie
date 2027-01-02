@@ -3639,6 +3639,29 @@ public struct WatchHistoryItem: Codable, Hashable, Identifiable, Sendable {
     public var sourceKey: String
     public var sourceApi: String
     public var sourceExt: String
+    public var depotFingerprint: String?
+
+    public static func fingerprint(_ identifier: String) -> String? {
+        guard identifier.hasPrefix("depot|") || identifier.hasPrefix("sub|") else { return nil }
+        return Data(SHA256.hash(data: Data(identifier.utf8))).base64EncodedString()
+    }
+
+    public var originSubscription: String {
+        subscriptionId.isEmpty ? (CmsSite.parseScopedKey(site)?.subscriptionId ?? "") : subscriptionId
+    }
+
+    /// Concrete, enabled sites only. Never synthesize a site from a saved API:
+    /// that omits the subscription's current headers, parser and extensions.
+    public func matchesOrigin(_ candidate: CmsSite, depotID: String?) -> Bool {
+        if let depotFingerprint, Self.fingerprint(depotID ?? "") != depotFingerprint { return false }
+        guard originSubscription.isEmpty || candidate.subscriptionId == originSubscription,
+              !candidate.api.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return false }
+        let keys = [candidate.key, candidate.sourceKey, candidate.rawKey].filter { !$0.isEmpty }
+        let legacy = !candidate.subscriptionId.isEmpty && keys.contains { site == "\($0)_\(candidate.subscriptionId)" }
+        let scoped = CmsSite.parseScopedKey(site).map { keys.contains($0.rawKey) } ?? false
+        guard keys.contains(site) || keys.contains(sourceKey) || legacy || scoped else { return false }
+        return sourceApi.isEmpty || candidate.sourceApi == sourceApi || candidate.api == sourceApi
+    }
     public var index: Int
     public var position: Int
     public var duration: Int
@@ -3647,7 +3670,7 @@ public struct WatchHistoryItem: Codable, Hashable, Identifiable, Sendable {
     private enum CodingKeys: String, CodingKey {
         case id, site, title, poster, line, lineId, episode, episodeMediaId
         case audioTrackId, subtitleTrackId, subtitleOffsetMs
-        case subscriptionId, sourceKey, sourceApi, sourceExt
+        case subscriptionId, sourceKey, sourceApi, sourceExt, depotFingerprint
         case index, position, duration, updated
     }
 
@@ -3667,6 +3690,7 @@ public struct WatchHistoryItem: Codable, Hashable, Identifiable, Sendable {
         sourceKey: String = "",
         sourceApi: String = "",
         sourceExt: String = "",
+        depotIdentifier: String = "",
         index: Int = 0,
         position: Int = 0,
         duration: Int = 0,
@@ -3687,6 +3711,7 @@ public struct WatchHistoryItem: Codable, Hashable, Identifiable, Sendable {
         self.sourceKey = sourceKey
         self.sourceApi = sourceApi
         self.sourceExt = sourceExt
+        self.depotFingerprint = Self.fingerprint(depotIdentifier)
         self.index = max(0, index)
         self.position = max(0, position)
         self.duration = max(0, duration)
@@ -3721,6 +3746,7 @@ public struct WatchHistoryItem: Codable, Hashable, Identifiable, Sendable {
         self.sourceKey = try c.decodeIfPresent(String.self, forKey: .sourceKey) ?? ""
         self.sourceApi = try c.decodeIfPresent(String.self, forKey: .sourceApi) ?? ""
         self.sourceExt = try c.decodeIfPresent(String.self, forKey: .sourceExt) ?? ""
+        self.depotFingerprint = try c.decodeIfPresent(String.self, forKey: .depotFingerprint)
         self.index = max(0, try c.decodeIfPresent(Int.self, forKey: .index) ?? 0)
         self.position = max(0, try c.decodeIfPresent(Int.self, forKey: .position) ?? 0)
         self.duration = max(0, try c.decodeIfPresent(Int.self, forKey: .duration) ?? 0)
@@ -4784,15 +4810,15 @@ public struct UserProfile: Codable, Hashable, Sendable {
 
     public static func presetAvatarDisplayName(for rawId: String) -> String {
         switch resolvedPunkPresetAvatarId(for: rawId) {
-        case "avatar_punk_1": return "莫西干"
-        case "avatar_punk_2": return "赛博目镜"
-        case "avatar_punk_3": return "铆钉耳麦"
-        case "avatar_punk_4": return "闪电红毛"
-        case "avatar_punk_5": return "星芒墨镜"
-        case "avatar_punk_6": return "棋盘幽灵"
-        case "avatar_punk_7": return "独眼伏特"
-        case "avatar_punk_8": return "暗夜小蝠"
-        default: return "莫西干"
+        case "avatar_punk_1": return "素身"
+        case "avatar_punk_2": return "月光蝶"
+        case "avatar_punk_3": return "爆米花"
+        case "avatar_punk_4": return "潮汐水母"
+        case "avatar_punk_5": return "铃铛猫"
+        case "avatar_punk_6": return "棋盘帽"
+        case "avatar_punk_7": return "飞行员"
+        case "avatar_punk_8": return "星夜魔法师"
+        default: return "素身"
         }
     }
 
@@ -5036,6 +5062,8 @@ public struct PlaybackPreferences: Codable, Hashable, Sendable {
     public var subtitleFontSize: Double
     public var subtitleBottomOffsetPt: Double
     public var iosBottomDockStyle: IosBottomDockStyle
+    public var libraryCollectionLayoutMode: Int
+    public var favoritesStackSpreadPermille: Int
 
     public static let supportedRatingApiRoutePriorities: [String] = [
         "auto",
@@ -5150,6 +5178,15 @@ public struct PlaybackPreferences: Codable, Hashable, Sendable {
         case playerClearLogoPosition, playerClearLogoVisibilityMode
         case playerClearLogoScale, playerClearLogoOffsetX, playerClearLogoOffsetY
         case subtitleFontSize, subtitleBottomOffsetPt, iosBottomDockStyle
+        case libraryCollectionLayoutMode, favoritesStackSpreadPermille
+    }
+
+    public static func clampLibraryCollectionLayoutMode(_ raw: Int) -> Int {
+        (0...3).contains(raw) ? raw : 0
+    }
+
+    public static func clampFavoritesStackSpreadPermille(_ raw: Int) -> Int {
+        min(max(raw, 0), 1000)
     }
 
     public static func normalizeNetdiskQuality(_ raw: String) -> String {
@@ -5320,7 +5357,9 @@ public struct PlaybackPreferences: Codable, Hashable, Sendable {
         ratingApiRoutePriority: String = "auto",
         mdblistApiMirror: String = "",
         omdbApiMirror: String = "",
-        traktApiMirror: String = ""
+        traktApiMirror: String = "",
+        libraryCollectionLayoutMode: Int = 0,
+        favoritesStackSpreadPermille: Int = 460
     ) {
         self.skipIntroSec = min(max(skipIntroSec, 0), 600)
         self.skipOutroSec = min(max(skipOutroSec, 0), 600)
@@ -5406,6 +5445,8 @@ public struct PlaybackPreferences: Codable, Hashable, Sendable {
         self.subtitleFontSize = Self.clampSubtitleFontSize(subtitleFontSize)
         self.subtitleBottomOffsetPt = Self.clampSubtitleBottomOffset(subtitleBottomOffsetPt)
         self.iosBottomDockStyle = iosBottomDockStyle
+        self.libraryCollectionLayoutMode = Self.clampLibraryCollectionLayoutMode(libraryCollectionLayoutMode)
+        self.favoritesStackSpreadPermille = Self.clampFavoritesStackSpreadPermille(favoritesStackSpreadPermille)
     }
 
     public init(from decoder: Decoder) throws {
@@ -5435,6 +5476,8 @@ public struct PlaybackPreferences: Codable, Hashable, Sendable {
         let decodedSubtitleBottomOffset = (try? c.decodeIfPresent(Double.self, forKey: .subtitleBottomOffsetPt)) ?? 0.0
         let decodedDockStyleRaw = try? c.decodeIfPresent(String.self, forKey: .iosBottomDockStyle)
         let decodedDockStyle = IosBottomDockStyle.fromId(decodedDockStyleRaw)
+        let decodedLayoutMode = (try? c.decodeIfPresent(Int.self, forKey: .libraryCollectionLayoutMode)) ?? 0
+        let decodedStackSpread = (try? c.decodeIfPresent(Int.self, forKey: .favoritesStackSpreadPermille)) ?? 460
         self.init(
             skipIntroSec: try c.decodeIfPresent(Int.self, forKey: .skipIntroSec) ?? 0,
             skipOutroSec: try c.decodeIfPresent(Int.self, forKey: .skipOutroSec) ?? 0,
@@ -5506,7 +5549,9 @@ public struct PlaybackPreferences: Codable, Hashable, Sendable {
             ratingApiRoutePriority: decodedRatingRoutePriority,
             mdblistApiMirror: decodedMdblistMirror,
             omdbApiMirror: decodedOmdbMirror,
-            traktApiMirror: decodedTraktMirror
+            traktApiMirror: decodedTraktMirror,
+            libraryCollectionLayoutMode: decodedLayoutMode,
+            favoritesStackSpreadPermille: decodedStackSpread
         )
     }
 }
@@ -7263,6 +7308,7 @@ public struct CastDevice: Codable, Hashable, Identifiable, Sendable {
 }
 
 public struct AppUpdateRelease: Codable, Hashable, Sendable {
+    public var channels: UpdateChannels?
     public var version: String
     public var buildNumber: Int
     public var releaseNotes: String

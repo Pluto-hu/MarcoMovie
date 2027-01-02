@@ -10,8 +10,6 @@ import android.net.Uri;
 import android.text.InputType;
 import android.text.TextUtils;
 import android.view.Gravity;
-import android.view.View;
-import android.view.ViewGroup;
 import android.widget.EditText;
 import android.widget.FrameLayout;
 import android.widget.HorizontalScrollView;
@@ -232,8 +230,19 @@ final class ConfigActionDialog {
                 options = parseMenuOptions(j.optJSONArray("options"));
             }
 
-            String normalizedType = resolveNormalizedType(
-                    actionId, rawType, title, msg, tip, value, imageUrl, selectData, url, inputs, options);
+            String normalizedType =
+                    resolveNormalizedType(
+                            actionId,
+                            rawType,
+                            title,
+                            msg,
+                            tip,
+                            value,
+                            imageUrl,
+                            selectData,
+                            url,
+                            inputs,
+                            options);
             if (normalizedType == null) return null;
 
             if (TYPE_EDIT.equals(normalizedType) && inputs.isEmpty()) {
@@ -549,7 +558,8 @@ final class ConfigActionDialog {
         }
     }
 
-    private static void showWebViewSpec(final MainActivity a, final Cms.Site site, final Spec spec) {
+    private static void showWebViewSpec(
+            final MainActivity a, final Cms.Site site, final Spec spec) {
         String title = !spec.title.isEmpty() ? spec.title : "外部配置页面";
         final String targetUrl = spec.url;
         if (!a.isTvDevice()) {
@@ -798,7 +808,8 @@ final class ConfigActionDialog {
         btn.setGravity(Gravity.CENTER);
         btn.setSingleLine(true);
         btn.setEllipsize(TextUtils.TruncateAt.END);
-        btn.setBackground(primary ? MobileTheme.accentPillBg(a, 999) : MobileTheme.subtleBg(a, 999));
+        btn.setBackground(
+                primary ? MobileTheme.accentPillBg(a, 999) : MobileTheme.subtleBg(a, 999));
         MobileMotion.bindPress(btn, 0.96f);
         return btn;
     }
@@ -806,8 +817,7 @@ final class ConfigActionDialog {
     private static void applyInputType(EditText ed, int typeCode) {
         switch (typeCode) {
             case 1:
-                ed.setInputType(
-                        InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD);
+                ed.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD);
                 break;
             case 2:
                 ed.setInputType(InputType.TYPE_CLASS_NUMBER);

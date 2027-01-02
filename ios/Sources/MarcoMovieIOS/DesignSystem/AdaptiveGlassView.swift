@@ -15,14 +15,9 @@ public enum MarcoGlassStyle: Equatable, Sendable {
 /// Reusable translucent surface that renders genuine hardware-refractive `UIGlassEffect` on iOS 26+
 /// and crisp system materials with a single subtle hairline edge on iOS 14–25.
 public final class MarcoGlassSurfaceView: UIView {
-    /// Deep obsidian smoked Liquid Glass tint (`rgba(0.05, 0.06, 0.09, 0.72)`) for iOS 26 `UIGlassEffect(style: .clear)`.
-    public static let smokedTintColor = UIColor(red: 0.05, green: 0.06, blue: 0.09, alpha: 0.72)
-    /// Smoked obsidian veil inside `contentView` on iOS 26 so white glyphs stay crisp even over `#F2F2F7` Light Mode canvas.
-    public static let nativeGlassContentVeilColor = UIColor(red: 0.05, green: 0.06, blue: 0.09, alpha: 0.38)
-    /// High-contrast obsidian backing fill paired with `.systemUltraThinMaterialDark` on iOS 14–25.
-    public static let fallbackSmokedFillColor = UIColor(red: 0.05, green: 0.06, blue: 0.09, alpha: 0.68)
-    /// Subtle 0.20 white hairline border for iOS 14–25 smoked glass overlays.
-    public static let fallbackHairlineBorderColor = UIColor.white.withAlphaComponent(0.20)
+    static var fallbackFill: UIColor {
+        UIAccessibility.isReduceTransparencyEnabled ? .secondarySystemGroupedBackground : .clear
+    }
 
     public private(set) var style: MarcoGlassStyle
     public let isInteractive: Bool
@@ -58,7 +53,7 @@ public final class MarcoGlassSurfaceView: UIView {
         fatalError("init(coder:) has not been implemented")
     }
 
-    private static func usesNativeGlass26() -> Bool {
+    static func usesNativeGlass26() -> Bool {
         #if compiler(>=6.2)
         if #available(iOS 26.0, *) {
             return !UIAccessibility.isReduceTransparencyEnabled
@@ -67,27 +62,45 @@ public final class MarcoGlassSurfaceView: UIView {
         return false
     }
 
-    private static func makeEffect(for style: MarcoGlassStyle, isInteractive: Bool) -> UIVisualEffect {
-        _ = style
+    static func makeEffect(for style: MarcoGlassStyle, isInteractive: Bool) -> UIVisualEffect? {
+        guard !UIAccessibility.isReduceTransparencyEnabled else { return nil }
         #if compiler(>=6.2)
-        if #available(iOS 26.0, *), !UIAccessibility.isReduceTransparencyEnabled {
-            let glass = UIGlassEffect(style: .clear)
-            glass.tintColor = smokedTintColor
+        if #available(iOS 26.0, *) {
+            // Regular glass adapts its contrast to the surface it floats over. Cinema
+            // overlays inherit their own controller's dark traits, never a global tint.
+            let glass = UIGlassEffect(style: .regular)
             glass.isInteractive = isInteractive
             return glass
         }
         #endif
+        return UIBlurEffect(style: style == .ultraThin ? .systemThinMaterial : .systemChromeMaterial)
+    }
 
-        return UIBlurEffect(style: .systemUltraThinMaterialDark)
+    /// For existing effect hosts whose controls are siblings of the material.
+    static func applyChrome(to host: UIVisualEffectView, overDark: Bool, radius: CGFloat? = nil) {
+        host.overrideUserInterfaceStyle = overDark ? .dark : .unspecified
+        host.backgroundColor = fallbackFill
+        #if compiler(>=6.2)
+        if #available(iOS 26.0, *), usesNativeGlass26() {
+            if !(host.effect is UIGlassEffect) {
+                host.effect = makeEffect(for: .chrome, isInteractive: false)
+                if let radius = radius {
+                    host.cornerConfiguration = .corners(radius: .containerConcentric(minimum: radius))
+                } else {
+                    host.cornerConfiguration = .capsule()
+                }
+            }
+            return
+        }
+        #endif
+        host.effect = makeEffect(for: .chrome, isInteractive: false)
     }
 
     private func setup() {
-        overrideUserInterfaceStyle = .dark
         backgroundColor = .clear
         isOpaque = false
         clipsToBounds = false
 
-        effectView.overrideUserInterfaceStyle = .dark
         effectView.translatesAutoresizingMaskIntoConstraints = false
         addSubview(effectView)
         NSLayoutConstraint.activate([
@@ -190,23 +203,12 @@ public final class MarcoGlassSurfaceView: UIView {
     }
 
     private func applyBorder() {
-        // Native iOS 26 UIGlassEffect renders its own optical specular edge; pair with smoked veil so Light Mode never washes out.
-        if Self.usesNativeGlass26() {
-            effectView.backgroundColor = .clear
-            if effectView.contentView.backgroundColor == nil || effectView.contentView.backgroundColor == .clear {
-                effectView.contentView.backgroundColor = Self.nativeGlassContentVeilColor
-            }
-            effectView.layer.borderWidth = 0
-            effectView.layer.borderColor = nil
-            return
-        }
-        let scale = window?.screen.scale ?? UIScreen.main.scale
-        effectView.backgroundColor = Self.fallbackSmokedFillColor
-        if effectView.contentView.backgroundColor == Self.nativeGlassContentVeilColor {
-            effectView.contentView.backgroundColor = .clear
-        }
-        effectView.layer.borderWidth = 1.0 / max(scale, 1.0)
-        effectView.layer.borderColor = Self.fallbackHairlineBorderColor.cgColor
+        // Keep contentView free for the caller. Adding a second veil here also
+        // tints text fields, menus and other controls using inherited traits.
+        effectView.backgroundColor = Self.fallbackFill
+        let native = Self.usesNativeGlass26()
+        effectView.layer.borderWidth = native ? 0 : 1 / max(1, traitCollection.displayScale)
+        effectView.layer.borderColor = native ? nil : UIColor.separator.resolvedColor(with: traitCollection).cgColor
     }
 }
 
@@ -271,7 +273,8 @@ public final class MarcoGlassContainerView: UIView {
     public override func hitTest(_ point: CGPoint, with event: UIEvent?) -> UIView? {
         guard !isHidden, alpha > 0.01, isUserInteractionEnabled else { return nil }
         guard let hit = super.hitTest(point, with: event) else { return nil }
-        if hit === self || hit === fallbackContainerView || hit === effectContainerView || hit === effectContainerView?.contentView {
+        let host = contentView
+        if hit === self || hit === host || !hit.isDescendant(of: host) {
             return nil
         }
         return hit
@@ -285,4 +288,136 @@ public final class MarcoGlassContainerView: UIView {
         }
         #endif
     }
+}
+
+// MARK: - Unified iOS 26/27 Liquid Glass Atmospheric Backdrop & Frosted Card Surface
+
+/// Atmospheric warm obsidian-plum Liquid Glass canvas backdrop shared by Settings & Viewing Report
+/// (adapting cleanly to pearl-lavender translucent canvas in Light Mode so WCAG AAA contrast holds).
+public final class MarcoLiquidGlassBackdropView: UIView {
+    private let baseGradientLayer = CAGradientLayer()
+    private let topGlowLayer = CAGradientLayer()
+    private let bottomGlowLayer = CAGradientLayer()
+    private var lastAppliedIsDark: Bool?
+
+    public override init(frame: CGRect) {
+        super.init(frame: frame)
+        isUserInteractionEnabled = false
+        isOpaque = true
+
+        baseGradientLayer.startPoint = CGPoint(x: 0.15, y: 0.0)
+        baseGradientLayer.endPoint = CGPoint(x: 0.85, y: 1.0)
+        baseGradientLayer.locations = [0.0, 0.48, 1.0]
+        layer.addSublayer(baseGradientLayer)
+
+        topGlowLayer.type = .radial
+        topGlowLayer.startPoint = CGPoint(x: 0.50, y: 0.08)
+        topGlowLayer.endPoint = CGPoint(x: 1.18, y: 0.62)
+        topGlowLayer.locations = [0.0, 0.55, 1.0]
+        layer.addSublayer(topGlowLayer)
+
+        bottomGlowLayer.type = .radial
+        bottomGlowLayer.startPoint = CGPoint(x: 0.72, y: 0.92)
+        bottomGlowLayer.endPoint = CGPoint(x: 0.05, y: 0.36)
+        bottomGlowLayer.locations = [0.0, 0.58, 1.0]
+        layer.addSublayer(bottomGlowLayer)
+
+        applyPalette(force: true)
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    public override func layoutSubviews() {
+        super.layoutSubviews()
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        baseGradientLayer.frame = bounds
+        topGlowLayer.frame = bounds
+        bottomGlowLayer.frame = bounds
+        CATransaction.commit()
+    }
+
+    public override func traitCollectionDidChange(_ previousTraitCollection: UITraitCollection?) {
+        super.traitCollectionDidChange(previousTraitCollection)
+        if previousTraitCollection?.userInterfaceStyle != traitCollection.userInterfaceStyle {
+            applyPalette(force: false)
+        }
+    }
+
+    private func applyPalette(force: Bool) {
+        let isDark = traitCollection.userInterfaceStyle != .light
+        guard force || lastAppliedIsDark != isDark else { return }
+        lastAppliedIsDark = isDark
+
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        if isDark {
+            backgroundColor = UIColor(red: 0.090, green: 0.071, blue: 0.106, alpha: 1.0)
+            baseGradientLayer.colors = [
+                UIColor(red: 0.129, green: 0.094, blue: 0.145, alpha: 1.0).cgColor,
+                UIColor(red: 0.086, green: 0.067, blue: 0.102, alpha: 1.0).cgColor,
+                UIColor(red: 0.149, green: 0.094, blue: 0.137, alpha: 1.0).cgColor,
+            ]
+            topGlowLayer.colors = [
+                UIColor(red: 0.325, green: 0.204, blue: 0.341, alpha: 0.34).cgColor,
+                UIColor(red: 0.212, green: 0.133, blue: 0.235, alpha: 0.14).cgColor,
+                UIColor.clear.cgColor,
+            ]
+            bottomGlowLayer.colors = [
+                UIColor(red: 0.337, green: 0.165, blue: 0.235, alpha: 0.26).cgColor,
+                UIColor(red: 0.196, green: 0.106, blue: 0.165, alpha: 0.10).cgColor,
+                UIColor.clear.cgColor,
+            ]
+        } else {
+            backgroundColor = UIColor(red: 0.949, green: 0.941, blue: 0.965, alpha: 1.0)
+            baseGradientLayer.colors = [
+                UIColor(red: 0.961, green: 0.953, blue: 0.976, alpha: 1.0).cgColor,
+                UIColor(red: 0.937, green: 0.933, blue: 0.961, alpha: 1.0).cgColor,
+                UIColor(red: 0.953, green: 0.937, blue: 0.957, alpha: 1.0).cgColor,
+            ]
+            topGlowLayer.colors = [
+                UIColor(red: 0.690, green: 0.600, blue: 0.780, alpha: 0.18).cgColor,
+                UIColor(red: 0.690, green: 0.600, blue: 0.780, alpha: 0.06).cgColor,
+                UIColor.clear.cgColor,
+            ]
+            bottomGlowLayer.colors = [
+                UIColor(red: 0.780, green: 0.580, blue: 0.680, alpha: 0.14).cgColor,
+                UIColor.clear.cgColor,
+                UIColor.clear.cgColor,
+            ]
+        }
+        CATransaction.commit()
+    }
+}
+
+/// Content cards sit below floating chrome. A semantic grouped surface avoids
+/// compositing a live blur for every report module or settings tile on scroll.
+public final class MarcoLiquidGlassCardView: UIView {
+    public let contentView = UIView()
+    public var cornerRadius: CGFloat {
+        didSet { layer.cornerRadius = cornerRadius }
+    }
+
+    public init(cornerRadius: CGFloat = 24) {
+        self.cornerRadius = cornerRadius
+        super.init(frame: .zero)
+        backgroundColor = .secondarySystemGroupedBackground
+        layer.cornerCurve = .continuous
+        layer.cornerRadius = cornerRadius
+        clipsToBounds = true
+        contentView.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(contentView)
+        NSLayoutConstraint.activate([
+            contentView.topAnchor.constraint(equalTo: topAnchor),
+            contentView.leadingAnchor.constraint(equalTo: leadingAnchor),
+            contentView.trailingAnchor.constraint(equalTo: trailingAnchor),
+            contentView.bottomAnchor.constraint(equalTo: bottomAnchor),
+        ])
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) { fatalError() }
 }

@@ -248,7 +248,7 @@ public final class AiMultiFormatSourceBuilderService: @unchecked Sendable {
 
         var state = IngestAccumulator(scriptsDir: scriptsDir)
         for input in allInputs {
-            try ingestFile(input, depth: 0, into: &state)
+            try await ingestFile(input, depth: 0, isPrivateSpace: isPrivateSpace, companionConfigCode: nil, into: &state)
         }
 
         var usedAiExtraction = false
@@ -732,20 +732,36 @@ public final class AiMultiFormatSourceBuilderService: @unchecked Sendable {
     private func ingestFile(
         _ input: AiSourceWorkshopInputFile,
         depth: Int,
+        isPrivateSpace: Bool,
+        companionConfigCode: String?,
         into state: inout IngestAccumulator
-    ) throws {
+    ) async throws {
         guard !input.data.isEmpty else { return }
         let ext = Self.fileExtensionLower(from: input.fileName)
 
         if ext == "zip" || MarcoZipArchiveReader.isZipData(input.data) {
             guard depth < Self.maxZipRecursionDepth else { return }
             let entries = try MarcoZipArchiveReader.extractAll(from: input.data)
+            var companionConfigByDir: [String: String] = [:]
+            for entry in entries {
+                let lowerName = (entry.name as NSString).lastPathComponent.lowercased()
+                if lowerName == "index.config.js" || lowerName == "index.config.cjs" {
+                    let dir = (entry.name as NSString).deletingLastPathComponent.lowercased()
+                    let cfgText = ConfigDecoder.decodeText(entry.data).trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !cfgText.isEmpty && ChecksumSource.looksLikeCompanionConfigScript(cfgText) {
+                        companionConfigByDir[dir] = cfgText
+                    }
+                }
+            }
             for entry in entries {
                 let entryExt = Self.fileExtensionLower(from: entry.name)
                 if Self.supportedExtensions.contains(entryExt) || MarcoZipArchiveReader.isZipData(entry.data) {
-                    try ingestFile(
+                    let dir = (entry.name as NSString).deletingLastPathComponent.lowercased()
+                    try await ingestFile(
                         AiSourceWorkshopInputFile(fileName: entry.name, data: entry.data),
                         depth: depth + 1,
+                        isPrivateSpace: isPrivateSpace,
+                        companionConfigCode: companionConfigByDir[dir],
                         into: &state
                     )
                 }
@@ -757,22 +773,44 @@ public final class AiMultiFormatSourceBuilderService: @unchecked Sendable {
         case "py":
             try ingestPythonScript(fileName: input.fileName, data: input.data, into: &state)
         case "js", "cjs":
-            try ingestJavaScriptFile(fileName: input.fileName, data: input.data, into: &state)
+            try await ingestJavaScriptFile(
+                fileName: input.fileName,
+                data: input.data,
+                isPrivateSpace: isPrivateSpace,
+                companionConfigCode: companionConfigCode,
+                into: &state
+            )
         case "json":
             ingestJsonConfig(fileName: input.fileName, data: input.data, into: &state)
         case "m3u", "m3u8":
             ingestLivePlaylist(fileName: input.fileName, data: input.data, into: &state)
         case "txt", "md":
-            try ingestUnstructuredText(fileName: input.fileName, data: input.data, into: &state)
+            try await ingestUnstructuredText(
+                fileName: input.fileName,
+                data: input.data,
+                isPrivateSpace: isPrivateSpace,
+                into: &state
+            )
         default:
             // Attempt fallback sniffing for extensionless payloads
             let text = ConfigDecoder.decodeText(input.data)
             if ConfigDecoder.looksLikePythonScript(text) {
                 try ingestPythonScript(fileName: "\(input.fileName).py", data: input.data, into: &state)
-            } else if ConfigDecoder.looksLikeScript(text) {
-                try ingestJavaScriptFile(fileName: "\(input.fileName).js", data: input.data, into: &state)
+            } else if CatpawSourceHost.isBundle(text) || ConfigDecoder.looksLikeScript(text) {
+                try await ingestJavaScriptFile(
+                    fileName: "\(input.fileName).js",
+                    data: input.data,
+                    isPrivateSpace: isPrivateSpace,
+                    companionConfigCode: companionConfigCode,
+                    into: &state
+                )
             } else {
-                try ingestUnstructuredText(fileName: input.fileName, data: input.data, into: &state)
+                try await ingestUnstructuredText(
+                    fileName: input.fileName,
+                    data: input.data,
+                    isPrivateSpace: isPrivateSpace,
+                    into: &state
+                )
             }
         }
     }
@@ -823,10 +861,38 @@ public final class AiMultiFormatSourceBuilderService: @unchecked Sendable {
     private func ingestJavaScriptFile(
         fileName: String,
         data: Data,
+        isPrivateSpace: Bool,
+        companionConfigCode: String?,
         into state: inout IngestAccumulator
-    ) throws {
-        let text = ConfigDecoder.decodeText(data).trimmingCharacters(in: .whitespacesAndNewlines)
+    ) async throws {
+        let rawDecoded = ConfigDecoder.decodeText(data)
+        let text = rawDecoded.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty else { return }
+
+        if CatpawSourceHost.isBundle(rawDecoded) {
+            let host = cmsClient?.catpawSourceHost ?? .shared
+            let normalizedT4 = try await host.installBundle(
+                code: rawDecoded,
+                sourceUrl: nil,
+                companionConfigCode: companionConfigCode,
+                storage: isPrivateSpace ? nil : storage,
+                installTimeoutSeconds: CmsClient.catpawInstallTimeoutSeconds
+            )
+            let stem = Self.fileStem(from: fileName, fallback: "catpaw_bundle")
+            let parsed = try CmsParser.parseConfig(
+                normalizedT4,
+                origin: "",
+                isPrivate: isPrivateSpace,
+                defaultName: stem
+            )
+            appendParsedCmsConfig(parsed, sourceFileName: fileName, into: &state)
+            return
+        }
+
+        // Skip sibling CatPaw companion config scripts (`index.config.js`) rather than miswrapping as QuickJS spiders
+        if ChecksumSource.looksLikeCompanionConfigScript(text) {
+            return
+        }
 
         let originalExt = Self.fileExtensionLower(from: fileName)
         let targetExt = originalExt == "cjs" ? "cjs" : "js"
@@ -926,8 +992,9 @@ public final class AiMultiFormatSourceBuilderService: @unchecked Sendable {
     private func ingestUnstructuredText(
         fileName: String,
         data: Data,
+        isPrivateSpace: Bool,
         into state: inout IngestAccumulator
-    ) throws {
+    ) async throws {
         let decoded = (try? ConfigDecoder.decodeConfigDocument(data)) ?? ConfigDecoder.decodeText(data)
         let text = decoded.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty else { return }
@@ -952,7 +1019,13 @@ public final class AiMultiFormatSourceBuilderService: @unchecked Sendable {
             case "py", "python":
                 try ingestPythonScript(fileName: "\(stem)_block\(idx + 1).py", data: blockData, into: &state)
             case "js", "javascript", "cjs", "mjs":
-                try ingestJavaScriptFile(fileName: "\(stem)_block\(idx + 1).js", data: blockData, into: &state)
+                try await ingestJavaScriptFile(
+                    fileName: "\(stem)_block\(idx + 1).js",
+                    data: blockData,
+                    isPrivateSpace: isPrivateSpace,
+                    companionConfigCode: nil,
+                    into: &state
+                )
             case "m3u", "m3u8":
                 ingestLivePlaylist(fileName: "\(stem)_block\(idx + 1).m3u8", data: blockData, into: &state)
             default:
@@ -960,8 +1033,14 @@ public final class AiMultiFormatSourceBuilderService: @unchecked Sendable {
                     ingestJsonConfig(fileName: "\(stem)_block\(idx + 1).json", data: blockData, into: &state)
                 } else if ConfigDecoder.looksLikePythonScript(body) {
                     try ingestPythonScript(fileName: "\(stem)_block\(idx + 1).py", data: blockData, into: &state)
-                } else if ConfigDecoder.looksLikeScript(body) {
-                    try ingestJavaScriptFile(fileName: "\(stem)_block\(idx + 1).js", data: blockData, into: &state)
+                } else if CatpawSourceHost.isBundle(body) || ConfigDecoder.looksLikeScript(body) {
+                    try await ingestJavaScriptFile(
+                        fileName: "\(stem)_block\(idx + 1).js",
+                        data: blockData,
+                        isPrivateSpace: isPrivateSpace,
+                        companionConfigCode: nil,
+                        into: &state
+                    )
                 } else if body.contains("#EXTM3U") || body.contains("#EXTINF") || body.contains(",#genre#") {
                     ingestLivePlaylist(fileName: "\(stem)_block\(idx + 1).m3u8", data: blockData, into: &state)
                 }
@@ -997,8 +1076,14 @@ public final class AiMultiFormatSourceBuilderService: @unchecked Sendable {
         if matches.isEmpty {
             if ConfigDecoder.looksLikePythonScript(text) {
                 try ingestPythonScript(fileName: "\(stem).py", data: Data(text.utf8), into: &state)
-            } else if ConfigDecoder.looksLikeScript(text) {
-                try ingestJavaScriptFile(fileName: "\(stem).js", data: Data(text.utf8), into: &state)
+            } else if CatpawSourceHost.isBundle(text) || ConfigDecoder.looksLikeScript(text) {
+                try await ingestJavaScriptFile(
+                    fileName: "\(stem).js",
+                    data: Data(text.utf8),
+                    isPrivateSpace: isPrivateSpace,
+                    companionConfigCode: nil,
+                    into: &state
+                )
             } else if let directConfig = try? CmsParser.parseConfig(text, defaultName: stem),
                       (!directConfig.sites.isEmpty || !directConfig.depots.isEmpty)
             {

@@ -901,12 +901,12 @@ final class EcosystemAndPrivacyTests: XCTestCase {
             "notes": "iOS 26 Liquid Glass 更新",
             "packages": [
                 "MarcoMovie-1.2.0-ios-unsigned.ipa": [
-                    "url": "https://github.com/Pilipala9919/MarcoMovie/releases/download/v1.2.0/MarcoMovie-1.2.0-ios-unsigned.ipa",
+                    "url": "https://marcotv.wlj9919.top/movie/ota/MarcoMovie-1.2.0-ios-unsigned.ipa",
                     "sha256": sha15,
                     "size": 12_345_678,
                 ],
                 "MarcoMovie-1.2.0-ios14-unsigned.ipa": [
-                    "url": "https://github.com/Pilipala9919/MarcoMovie/releases/download/v1.2.0/MarcoMovie-1.2.0-ios14-unsigned.ipa",
+                    "url": "https://marcotv.wlj9919.top/movie/ota/MarcoMovie-1.2.0-ios14-unsigned.ipa",
                     "sha256": sha14,
                     "size": 11_111_111,
                 ],

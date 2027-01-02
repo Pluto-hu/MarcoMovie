@@ -52,6 +52,16 @@ public final class MarcoSharedPlaybackSession {
 
     // MARK: - Single Active Playback Kernel Instances
 
+    let seriesAssistant = SeriesPlaybackAssistant()
+    var skipUndo: SkipUndo?
+    weak var undoButton: UIButton?
+    var subtitleTimingRevision = UUID()
+    var subtitleTiming = SubtitleTiming() {
+        didSet { subtitleTimingRevision = UUID() }
+    }
+    var subtitleReference = SubtitleTiming.Reference()
+    let routeMonitor = PlaybackRouteMonitor()
+    let viewing = ViewingTracker()
     public let avEngine = MarcoAvPlayerEngine()
     public let avLayerView = MarcoAvPlayerLayerView()
     public let mpvMetalView = MarcoMpvMetalView()
@@ -75,23 +85,53 @@ public final class MarcoSharedPlaybackSession {
     public var activeDecoderTier: IosDecoderTier = .avPlayerHardware
     public var activeEngineMode: IosPlaybackEngineMode = .avplayer
     public var activeAdaptivePlan: AdaptivePlaybackPlan?
+    // Keep the actual resolved format and renderer failure across mini/fullscreen handoffs.
+    var mpvRendererUnavailable = false
+    var isExplicitMpvOnlyContainer = false
+    var canStartMpv: Bool { !mpvRendererUnavailable && MarcoMpvMetalView.isRuntimeAvailable }
 
     public var currentLineIndex: Int
     public var currentEpisodeIndex: Int
-    public var currentPositionMs: Int64 = 0
-    public var currentDurationMs: Int64 = 0
+    public var currentPositionMs: Int64 = 0 {
+        didSet {
+            if mpvPipCoordinator.delegate == nil,
+               activeEngineMode == .mpv,
+               abs(currentPositionMs - mpvPipCoordinator.currentSnapshot().positionMs) >= 1_000
+            {
+                syncFallbackMpvPipSnapshot()
+            }
+        }
+    }
+    public var currentDurationMs: Int64 = 0 {
+        didSet {
+            if currentDurationMs != oldValue,
+               mpvPipCoordinator.delegate == nil,
+               activeEngineMode == .mpv
+            {
+                syncFallbackMpvPipSnapshot()
+            }
+        }
+    }
     public var currentBufferedMs: Int64 = 0
     public var isPlaying: Bool = false {
         didSet {
             if isPlaying != oldValue {
+                if !isPlaying { viewing.interrupt() }
                 syncScreenAwakeState()
+                if mpvPipCoordinator.delegate == nil {
+                    syncFallbackMpvPipSnapshot()
+                }
             }
         }
     }
     public var isBuffering: Bool = false {
         didSet {
             if isBuffering != oldValue {
+                if isBuffering { viewing.interrupt() }
                 syncScreenAwakeState()
+                if mpvPipCoordinator.delegate == nil {
+                    syncFallbackMpvPipSnapshot()
+                }
             }
         }
     }
@@ -124,11 +164,203 @@ public final class MarcoSharedPlaybackSession {
     public var activeTrackSpec: MediaTrackSpec = MediaTrackSpec()
     public var naturalVideoSize: CGSize = .zero
     public var isStreamLoaded: Bool = false
-    public var loadedStreamKey: String = ""
+    struct StreamKey: Equatable {
+        let site: CmsSite?
+        let lineIndex: Int
+        let episodeIndex: Int
+        let episodeUrl: String
+    }
+    var loadedStreamKey: StreamKey?
+
+    // A paused stream can lose its decoder or loopback socket while suspended.
+    // The next Play may be in a different controller than the one that saw
+    // the failure, so keep the deferred reopen with the shared stream.
+    struct ForegroundRecovery {
+        var awaitingProxyCheck = false
+        var reopenOnPlay = false
+        var resumeRequested = false
+        var positionMs: Int64 = 0
+        var graceUntil: CFTimeInterval = 0
+    }
+    var foregroundRecovery = ForegroundRecovery()
+
+    // Both views drive the same timeline. Reattaching a view must not replay
+    // an intro, revive a cancelled countdown or enqueue a second item.
+    var privateSkipRecord: VideoSkipRecord?
+    var sleepAtEpisodeEnd = false
+    private var completionClaimed = false
+    var introHandled = false
+    var outroHandled = false
+    private(set) var continuingEpisode = false
+    private(set) var transitionStartedAt: TimeInterval = 0
+    private var cachedTimeline: EpisodeContinuity?
+    private var timelineCheckedAt: TimeInterval = 0
+    private var timelineChapterCount = 0
+    private var lastPreparationAt: TimeInterval?
+    private var lastQueueCheckAt: TimeInterval?
+
+    func beginEpisode(continuing: Bool) {
+        viewing.finish()
+        if !continuing || skipUndo?.previous != true { clearSkipUndo() }
+        continuingEpisode = continuing
+        foregroundRecovery.awaitingProxyCheck = false
+        foregroundRecovery.reopenOnPlay = false
+        transitionStartedAt = CACurrentMediaTime()
+        isStreamLoaded = false
+        loadedStreamKey = nil
+        currentDurationMs = 0
+        currentBufferedMs = 0
+        completionClaimed = false
+        invalidateEpisodeTimeline()
+        if !continuing { avEngine.discardNextEpisode() }
+    }
+
+    func invalidateEpisodeTimeline() {
+        introHandled = false
+        outroHandled = false
+        cachedTimeline = nil
+        lastPreparationAt = nil
+        lastQueueCheckAt = nil
+    }
+
+    func destination(for line: CmsLine, index: Int, storage: IOSStorageManager) -> EpisodeContinuity.Destination {
+        let prefs = storage.preferences()
+        return EpisodeContinuity.destination(
+            index: index, count: line.episodes.count, autoNext: prefs.autoNext,
+            repeatMode: prefs.repeatMode, sleepAtEnd: sleepAtEpisodeEnd
+        )
+    }
+
+    // MPV may publish both eof-reached and end-file. Never apply the second
+    // signal after "sleep at end" has consumed the first.
+    func claimEpisodeCompletion() -> Bool {
+        guard isStreamLoaded, loadedStreamKey != nil, !completionClaimed else { return false }
+        completionClaimed = true
+        return true
+    }
+
+    private func makeTimeline(site: CmsSite?, videoId: String, isPrivate: Bool, storage: IOSStorageManager,
+                              duration: Int64, chapters: [EpisodeChapter]) -> EpisodeContinuity {
+        let record = isPrivate ? privateSkipRecord : storage.videoSkipRecord(for: "\(site?.key ?? "direct")\n\(videoId)")
+        let prefs = storage.preferences()
+        let useLearning = !isPrivate && record == nil && chapters.isEmpty
+        let intro = record?.intro ?? prefs.skipIntroSec
+        let outro = record?.outro ?? prefs.skipOutroSec
+        return EpisodeContinuity(durationMs: duration, chapters: chapters,
+                                 introSeconds: useLearning && intro == 0 ? seriesAssistant.learned(.opening, duration: duration) : intro,
+                                 outroSeconds: useLearning && outro == 0 ? seriesAssistant.learned(.credits, duration: duration) : outro,
+                                 useChapters: record == nil)
+    }
+
+    // Seek before regular progress callbacks if the engine already knows
+    // the new episode duration. Never apply the previous episode's markers.
+    func skipOpeningOnLoad(context: CinemaPlayerLaunchContext, storage: IOSStorageManager) {
+        guard continuingEpisode, !introHandled, loadedStreamKey != nil,
+              !context.isLive, !context.demoPreviewMode else { return }
+        let av = activeEngineMode == .avplayer
+        let duration = av ? avEngine.state.durationMs : mpvMetalView.currentDurationMs
+        let position = av ? avEngine.state.positionMs : mpvMetalView.currentPositionMs
+        guard duration > 0, position < 1_500 else { return }
+        let plan = makeTimeline(site: context.site, videoId: context.video.id, isPrivate: context.isPrivate,
+                                storage: storage, duration: duration,
+                                chapters: av ? avEngine.episodeChapters : mpvMetalView.episodeChapters)
+        guard let target = plan.introTarget(at: 0) else { return }
+        introHandled = true
+        registerSkip(previous: false, position: 0)
+        if av { avEngine.seek(toMs: target) } else { mpvMetalView.seek(toMs: target) }
+    }
+
+    func updateEpisodeTimeline(
+        site: CmsSite?, videoId: String, isPrivate: Bool, line: CmsLine?, index: Int, rate: Float,
+        storage: IOSStorageManager, cmsClient: CmsClient, parses: [CmsParse]
+    ) -> (plan: EpisodeContinuity, next: Int?) {
+        if currentPositionMs < currentDurationMs - 1_000 { completionClaimed = false }
+        let now = CACurrentMediaTime()
+        let chapters = activeEngineMode == .avplayer ? avEngine.episodeChapters : mpvMetalView.episodeChapters
+        let plan: EpisodeContinuity
+        if let cachedTimeline, cachedTimeline.durationMs == currentDurationMs,
+           timelineChapterCount == chapters.count, now - timelineCheckedAt < 1 {
+            plan = cachedTimeline
+        } else {
+            plan = makeTimeline(site: site, videoId: videoId, isPrivate: isPrivate, storage: storage,
+                                duration: currentDurationMs, chapters: chapters)
+            cachedTimeline = plan
+            timelineCheckedAt = now
+            timelineChapterCount = chapters.count
+        }
+        guard let line, let site,
+              case let .episode(next) = destination(for: line, index: index, storage: storage) else {
+            avEngine.discardNextEpisode()
+            return (plan, nil)
+        }
+
+        let episode = line.episodes[next]
+        guard plan.shouldPrepare(positionMs: currentPositionMs, rate: Double(rate)),
+              !episode.name.contains("正在展开"), !episode.url.isEmpty,
+              !ProcessInfo.processInfo.isLowPowerModeEnabled,
+              ProcessInfo.processInfo.thermalState.rawValue < ProcessInfo.ThermalState.serious.rawValue
+        else { return (plan, next) }
+
+        // Coalesce progress ticks. Allow a second lookup after a long pause
+        // when the loopback cache or the remote signature might have expired.
+        if let lastQueueCheckAt, now - lastQueueCheckAt < 0.5 { return (plan, next) }
+        lastQueueCheckAt = now
+        let warmer = PlaybackStreamPrewarmer.shared
+        if lastPreparationAt.map({ now - $0 > 60 }) ?? true {
+            lastPreparationAt = now
+            warmer.prewarm(site: site, line: line, episode: episode, cmsClient: cmsClient,
+                           parses: parses, storage: storage, headerProxy: headerProxy, rangeProxy: rangeProxy)
+        }
+        if activeEngineMode == .avplayer,
+           let playback = warmer.cachedPlayback(site: site, line: line, episode: episode, parses: parses),
+           playback.rangeProxyResourceId == nil, !playback.allowInvalidCert,
+           ["m3u8", "mp4", "m4v", "mov"].contains(playback.playableUrl.pathExtension.lowercased()) {
+            avEngine.prepareNextEpisode(url: playback.playableUrl, headers: playback.headers)
+        }
+        return (plan, next)
+    }
+
     public var fallbackEscalator: SilentFallbackEscalator?
 
     public var audioTracks: [MarcoMediaTrack] = []
     public var subtitleTracks: [MarcoMediaTrack] = []
+
+    // An empty engine snapshot is normal during reload and while UIKit owns
+    // external text cues. Keep the user's choice independent of that snapshot.
+    enum SubtitleChoice {
+        case automatic
+        case off
+        case embedded(MarcoMediaTrack, IosPlaybackEngineMode)
+        case external(ExternalSubtitleTrack, String, [SubtitleCueItem])
+    }
+    var subtitleChoice: SubtitleChoice = .automatic
+    private var subtitleStreamKey: StreamKey?
+
+    func matchingSubtitle(in tracks: [MarcoMediaTrack]) -> MarcoMediaTrack? {
+        guard case let .embedded(saved, mode) = subtitleChoice else { return nil }
+        // A stream restart can reuse the same numeric ID for a different
+        // language. Prefer a semantic match and never cross engines by ID.
+        let language = saved.language.lowercased()
+        let exact = tracks.filter { $0.title == saved.title && $0.language.lowercased() == language }
+        if mode == activeEngineMode, let same = exact.first(where: { $0.id == saved.id }) {
+            return same
+        }
+        if !saved.title.isEmpty, let same = exact.first { return same }
+        if !language.isEmpty {
+            return tracks.first { $0.language.lowercased() == language }
+        }
+        return tracks.first { mode == activeEngineMode && $0.id == saved.id && $0.language.isEmpty }
+    }
+
+    func prepareSubtitles(for streamKey: StreamKey, matchedEpisode: Bool = false) {
+        guard subtitleStreamKey != streamKey else { return }
+        subtitleReference = SubtitleTiming.Reference()
+        subtitleTiming = SubtitleTiming()
+        if !matchedEpisode || subtitleStreamKey?.site != streamKey.site {
+            subtitleChoice = .automatic
+        }
+        subtitleStreamKey = streamKey
+    }
 
     public var activeHeaderProxySessionId: String?
     public var activeRangeProxyResourceId: String?
@@ -138,6 +370,8 @@ public final class MarcoSharedPlaybackSession {
     // Bidirectional route sync state (Stage 2 <-> Fullscreen Cinema Player)
     public var syncedSite: CmsSite?
     public var syncedVideo: CmsVideo?
+    // Set only by explicit title changes in fullscreen, never by a route switch.
+    var pendingCatalogueSelection: DetailWorkMetadata?
     public var syncedAggregatedSources: [WorkSourceRef] = []
     public var syncedActiveDepotIdentifier: String = ""
 
@@ -184,6 +418,7 @@ public final class MarcoSharedPlaybackSession {
         self.syncedAggregatedSources = context.aggregatedSources
         self.syncedActiveDepotIdentifier = context.activeDepotIdentifier
 
+        mpvMetalView.rangeProxy = self.rangeProxy
         setupStageContainer()
         Self.currentActiveSession = self
     }
@@ -226,6 +461,7 @@ public final class MarcoSharedPlaybackSession {
         avLayerView.isHidden = false
         avEngine.attach(to: avLayerView)
 
+        mpvPipCoordinator.fallbackDelegate = self
         mpvMetalView.onPiPFrameOutput = { [weak self] pixelBuffer, isSwPiP, isDv5, onReleaseSource in
             guard let self = self else {
                 onReleaseSource()
@@ -240,18 +476,15 @@ public final class MarcoSharedPlaybackSession {
         }
         mpvPipCoordinator.onSessionStateTransition = { [weak self] isActive, phase in
             guard let self = self, self.activeEngineMode == .mpv else { return }
-            if isActive || phase == "will_start" {
-                if UIApplication.shared.applicationState != .active {
-                    self.mpvMetalView.enterSoftwarePiPModeIfNeeded(
-                        allowGLContextAccess: UIApplication.shared.applicationState != .background
-                    )
-                }
+            if (isActive && phase != "will_stop") || phase == "will_start" {
+                self.mpvMetalView.enterSoftwarePiPModeIfNeeded(
+                    allowGLContextAccess: UIApplication.shared.applicationState != .background
+                )
             } else if phase == "stopped" || phase == "failed" {
                 if UIApplication.shared.applicationState == .background {
                     self.mpvMetalView.pauseForBackgroundPiPDismissal()
                 } else {
-                    self.mpvMetalView.setMetalOnlyPausedForPiP(false)
-                    self.mpvMetalView.requestRender()
+                    self.mpvMetalView.restoreInlinePresentation()
                 }
             }
         }
@@ -267,26 +500,25 @@ public final class MarcoSharedPlaybackSession {
 
     // MARK: - Stream Identity Matching
 
-    public static func makeStreamKey(
-        siteKey: String,
+    static func makeStreamKey(
+        site: CmsSite?,
         lineIndex: Int,
         episodeIndex: Int,
         episodeUrl: String
-    ) -> String {
-        let cleanSite = siteKey.trimmingCharacters(in: .whitespacesAndNewlines)
-        let cleanUrl = episodeUrl.trimmingCharacters(in: .whitespacesAndNewlines)
-        return "\(cleanSite)|\(lineIndex)|\(episodeIndex)|\(cleanUrl)"
+    ) -> StreamKey {
+        StreamKey(site: site, lineIndex: lineIndex, episodeIndex: episodeIndex,
+                  episodeUrl: episodeUrl.trimmingCharacters(in: .whitespacesAndNewlines))
     }
 
     public func matchesLoadedStream(
-        siteKey: String,
+        site: CmsSite?,
         lineIndex: Int,
         episodeIndex: Int,
         episodeUrl: String
     ) -> Bool {
-        guard isStreamLoaded, !loadedStreamKey.isEmpty else { return false }
+        guard isStreamLoaded, let loadedStreamKey else { return false }
         let candidate = Self.makeStreamKey(
-            siteKey: siteKey,
+            site: site,
             lineIndex: lineIndex,
             episodeIndex: episodeIndex,
             episodeUrl: episodeUrl
@@ -328,7 +560,7 @@ public final class MarcoSharedPlaybackSession {
         }
         hostView.layoutIfNeeded()
         if activeEngineMode == .mpv {
-            mpvMetalView.requestRender()
+            mpvMetalView.restoreInlinePresentation()
         }
     }
 
@@ -379,22 +611,47 @@ public final class MarcoSharedPlaybackSession {
         mpvMetalView.setVolume(muted ? 0.0 : 1.0)
     }
 
+    public func syncFallbackMpvPipSnapshot() {
+        guard activeEngineMode == .mpv else { return }
+        mpvPipCoordinator.updatePlaybackSnapshot(
+            isPlaying: isPlaying,
+            isBuffering: isBuffering,
+            isLive: currentContext.isLive,
+            positionMs: currentPositionMs,
+            durationMs: currentDurationMs,
+            rate: currentPlaybackRate,
+            videoSize: naturalVideoSize
+        )
+    }
+
+    /// Buffering is an output state, not a request to pause.
+    var playbackRequested: Bool {
+        activeEngineMode == .avplayer ? avEngine.playbackRequested : mpvMetalView.wantsPlayback
+    }
+
     public func play() {
         isPlaying = true
         if activeEngineMode == .avplayer {
             avEngine.play()
         } else {
             mpvMetalView.play()
+            if mpvPipCoordinator.delegate == nil {
+                syncFallbackMpvPipSnapshot()
+            }
         }
         reportEmbyProgress(positionMs: currentPositionMs, isPaused: false, eventName: "Unpause", force: true)
     }
 
     public func pause() {
+        routeMonitor.interrupt()
         isPlaying = false
         if activeEngineMode == .avplayer {
             avEngine.pause()
         } else {
             mpvMetalView.pause()
+            if mpvPipCoordinator.delegate == nil {
+                syncFallbackMpvPipSnapshot()
+            }
         }
         reportEmbyProgress(positionMs: currentPositionMs, isPaused: true, eventName: "Pause", force: true)
     }
@@ -467,11 +724,15 @@ public final class MarcoSharedPlaybackSession {
     public func teardown() {
         guard !isTornDown else { return }
         isTornDown = true
+        foregroundRecovery = ForegroundRecovery()
+        viewing.finish()
+        routeMonitor.cancelMatch()
 
         stopEmbyReporter(positionMs: currentPositionMs)
         avEngine.delegate = nil
         mpvMetalView.delegate = nil
         mpvPipCoordinator.delegate = nil
+        mpvPipCoordinator.fallbackDelegate = nil
         mpvPipCoordinator.onSessionStateTransition = nil
         mpvPipCoordinator.stopPictureInPicture()
         mpvPipCoordinator.resetForStop()
@@ -487,7 +748,9 @@ public final class MarcoSharedPlaybackSession {
         isBuffering = false
         MarcoScreenAwakeGuard.shared.release(owner: screenAwakeOwnerId)
         isStreamLoaded = false
-        loadedStreamKey = ""
+        loadedStreamKey = nil
+        subtitleStreamKey = nil
+        subtitleChoice = .automatic
         currentResolvedPlayback = nil
         currentResolvedURL = nil
         currentOriginalStreamURL = ""
@@ -496,6 +759,7 @@ public final class MarcoSharedPlaybackSession {
         fallbackEscalator = nil
         syncedSite = nil
         syncedVideo = nil
+        pendingCatalogueSelection = nil
         syncedAggregatedSources = []
         syncedActiveDepotIdentifier = ""
 
@@ -507,5 +771,65 @@ public final class MarcoSharedPlaybackSession {
         if Self.currentActiveSession === self {
             Self.currentActiveSession = nil
         }
+    }
+}
+
+extension MarcoSharedPlaybackSession: MarcoMpvPiPCoordinatorDelegate {
+    public func mpvPiPCoordinator(
+        _ coordinator: MarcoMpvPiPCoordinator,
+        onStateChanged isActive: Bool,
+        isPossible: Bool,
+        phase: String,
+        error: String?
+    ) {
+        _ = coordinator
+        _ = isActive
+        _ = isPossible
+        _ = phase
+        _ = error
+    }
+
+    public func mpvPiPCoordinator(_ coordinator: MarcoMpvPiPCoordinator, didRequestSetPlaying playing: Bool) {
+        _ = coordinator
+        if playing {
+            play()
+        } else {
+            pause()
+        }
+        syncFallbackMpvPipSnapshot()
+    }
+
+    public func mpvPiPCoordinator(
+        _ coordinator: MarcoMpvPiPCoordinator,
+        didRequestSkipBySeconds deltaSeconds: Double,
+        completion: @escaping () -> Void
+    ) {
+        _ = coordinator
+        guard !currentContext.isLive else {
+            completion()
+            return
+        }
+        let deltaMs = Int64((deltaSeconds * 1000.0).rounded())
+        let rawTarget = max(0, currentPositionMs + deltaMs)
+        let targetMs = currentDurationMs > 0 ? min(rawTarget, currentDurationMs) : rawTarget
+        currentPositionMs = targetMs
+        if activeEngineMode == .mpv {
+            mpvMetalView.seek(toMs: targetMs)
+        } else {
+            avEngine.seek(toMs: targetMs)
+        }
+        syncFallbackMpvPipSnapshot()
+        completion()
+    }
+
+    public func mpvPiPCoordinatorDidRequestRestoreUserInterface(
+        _ coordinator: MarcoMpvPiPCoordinator,
+        completion: @escaping (Bool) -> Void
+    ) {
+        _ = coordinator
+        if activeEngineMode == .mpv {
+            mpvMetalView.restoreInlinePresentation()
+        }
+        completion(true)
     }
 }

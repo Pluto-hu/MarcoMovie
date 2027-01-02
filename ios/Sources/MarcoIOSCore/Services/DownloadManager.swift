@@ -126,6 +126,8 @@ public actor DownloadManager {
     private var activeTasks: [String: Task<Void, Never>] = [:]
     private var onProgress: (@Sendable (DownloadProgressEvent) -> Void)?
     private var streamResolver: StreamResolver?
+    // A retry that can save a file to the user's cloud must never survive cancellation or relaunch.
+    private var oneShotResolvers: [String: StreamResolver] = [:]
 
     public init(
         storage: IOSStorageManager,
@@ -166,6 +168,23 @@ public actor DownloadManager {
 
     public func setStreamResolver(_ resolver: StreamResolver?) {
         self.streamResolver = resolver
+    }
+
+    /// Foreground URL sessions do not survive process termination. Keep the partial
+    /// files, but never display a dead runner as active or restart it on cellular.
+    public func recoverInterruptedTasks() {
+        var tasks = storage.downloadTasks()
+        var changed = false
+        for idx in tasks.indices where tasks[idx].isActive && activeTasks[tasks[idx].id] == nil {
+            tasks[idx].status = .paused
+            changed = true
+        }
+        if changed { persistTasks(tasks) }
+    }
+
+    public static func isCloudShare(_ rawURL: String) -> Bool {
+        NetdiskShareResolver.isSharePageOrCustomScheme(rawURL)
+            || CmsClient.decodeCatPawBase64NetdiskShareUrl(rawURL) != nil
     }
 
     public static func isTaskPrivate(_ task: DownloadTask, site: CmsSite? = nil) -> Bool {
@@ -342,6 +361,7 @@ public actor DownloadManager {
         if let existing = tasks.first(where: { $0.id == task.id }) {
             if existing.status == .paused || existing.status == .failed {
                 resume(taskId: existing.id)
+                return storage.downloadTasks().first(where: { $0.id == existing.id }) ?? existing
             }
             return existing
         }
@@ -356,7 +376,8 @@ public actor DownloadManager {
     }
 
     public func pause(taskId: String) {
-        activeTasks.removeValue(forKey: taskId)?.cancel()
+        oneShotResolvers.removeValue(forKey: taskId)
+        activeTasks[taskId]?.cancel()
         updateTask(id: taskId) { task in
             if task.status == .downloading || task.status == .queued {
                 task.status = .paused
@@ -365,7 +386,7 @@ public actor DownloadManager {
         scheduleNext()
     }
 
-    public func resume(taskId: String) {
+    public func resume(taskId: String, using resolver: StreamResolver? = nil) {
         updateTask(id: taskId) { task in
             if Self.isTaskPrivate(task) {
                 task.status = .failed
@@ -373,6 +394,7 @@ public actor DownloadManager {
                 return
             }
             if task.status == .paused || task.status == .failed {
+                oneShotResolvers[taskId] = resolver
                 task.status = .queued
                 task.error = ""
             }
@@ -381,7 +403,8 @@ public actor DownloadManager {
     }
 
     public func delete(taskId: String, removeFiles: Bool = true) {
-        activeTasks.removeValue(forKey: taskId)?.cancel()
+        oneShotResolvers.removeValue(forKey: taskId)
+        activeTasks[taskId]?.cancel()
         var tasks = loadTasksWithRemappedPaths()
         if let idx = tasks.firstIndex(where: { $0.id == taskId }) {
             let removed = tasks.remove(at: idx)
@@ -448,6 +471,7 @@ public actor DownloadManager {
     /// Determines whether a download task should invoke `streamResolver` before fetching bytes
     /// (always true for spider play IDs, non-HTTP schemes, netdisk/external library sites, or web wrapper pages).
     public static func shouldResolveBeforeDirectDownload(task: DownloadTask) -> Bool {
+        if Self.isCloudShare(task.sourceUrl) { return true }
         guard let directUrl = parseDownloadURL(task.sourceUrl) else {
             return true
         }
@@ -474,7 +498,7 @@ public actor DownloadManager {
 
     public func cancelAll() {
         for (_, t) in activeTasks { t.cancel() }
-        activeTasks.removeAll()
+        oneShotResolvers.removeAll()
         var tasks = storage.downloadTasks()
         var changed = false
         for idx in tasks.indices where tasks[idx].status == .downloading || tasks[idx].status == .queued {
@@ -486,7 +510,7 @@ public actor DownloadManager {
 
     /// Waits for a specific task to leave `.queued`/`.downloading` (useful in deterministic tests).
     public func waitUntilFinished(taskId: String) async {
-        if let running = activeTasks[taskId] {
+        while let running = activeTasks[taskId] {
             await running.value
         }
     }
@@ -605,60 +629,77 @@ public actor DownloadManager {
             activeTasks.removeValue(forKey: taskId)
             scheduleNext()
         }
-        guard let task = loadTasksWithRemappedPaths().first(where: { $0.id == taskId }) else { return }
+        guard !Task.isCancelled, let task = loadTasksWithRemappedPaths().first(where: { $0.id == taskId && $0.status == .downloading }) else { return }
         if Self.isTaskPrivate(task) {
             failTask(id: taskId, message: Self.privacyBlockedMessage)
             return
         }
 
-        var effectiveTask = task
-        var resolvedUrl = Self.parseDownloadURL(task.sourceUrl)
-
-        if let resolver = streamResolver, Self.shouldResolveBeforeDirectDownload(task: task) {
-            do {
-                let resolved = try await resolver(task)
-                try Task.checkCancellation()
-                if let candidate = Self.parseDownloadURL(resolved.url) {
-                    resolvedUrl = candidate
-                    var mergedHeaders = task.headers
-                    for (k, v) in resolved.headers {
-                        mergedHeaders[k] = v
+        let oneShot = oneShotResolvers.removeValue(forKey: taskId)
+        let isShare = Self.isCloudShare(task.sourceUrl)
+        let resolver = oneShot ?? (Self.shouldResolveBeforeDirectDownload(task: task) ? streamResolver : nil)
+        let directURL = isShare ? nil : Self.parseDownloadURL(task.sourceUrl)
+        // Dual-mode UC resolution can perform a server-side save. Don't replay it
+        // automatically on a CDN failure, just as with an explicit transfer.
+        let maySaveToUC = isShare && NetdiskService.parseUcDualCredential(storage.netdiskCredential(for: "uc")).hasTvToken
+            && NetdiskShareResolver.detectDriveKey(for: CmsClient.decodeCatPawBase64NetdiskShareUrl(task.sourceUrl) ?? task.sourceUrl) == "uc"
+        var refreshing = false
+        while !Task.isCancelled {
+            var effectiveTask = task
+            var resolvedURL = directURL
+            if let resolver = resolver {
+                do {
+                    let resolved = try await resolver(task)
+                    try Task.checkCancellation()
+                    // Some providers serve files and share pages on the same
+                    // domain. Reject an unresolved share, not the entire CDN.
+                    guard let url = Self.parseDownloadURL(resolved.url),
+                          !isShare || url != Self.parseDownloadURL(task.sourceUrl) else {
+                        throw MarcoError.invalidFormat("未获得可下载的媒体直链")
                     }
-                    effectiveTask.headers = mergedHeaders
+                    resolvedURL = url
+                    effectiveTask.headers = isShare ? resolved.headers : task.headers.merging(resolved.headers) { _, new in new }
+                } catch {
+                    if Task.isCancelled { return }
+                    if error is CancellationError {
+                        updateTask(id: taskId) { if $0.status == .downloading { $0.status = .paused } }
+                        return
+                    }
+                    if directURL == nil || refreshing || oneShot != nil {
+                        failTask(id: taskId, message: "解析下载地址失败：\(error.localizedDescription)")
+                        return
+                    }
                 }
-            } catch is CancellationError {
-                updateTask(id: taskId) { t in
-                    if t.status == .downloading { t.status = .paused }
+            }
+            guard let sourceUrl = resolvedURL else {
+                failTask(id: taskId, message: "无效的下载地址")
+                return
+            }
+
+            do {
+                try FileManager.default.createDirectory(at: downloadsDirectory, withIntermediateDirectories: true)
+                let isHls = await detectHlsStream(url: sourceUrl, headers: effectiveTask.headers)
+                try Task.checkCancellation()
+                if isHls {
+                    try await downloadHls(task: effectiveTask, manifestUrl: sourceUrl)
+                } else {
+                    try await downloadDirectFile(task: effectiveTask, mediaUrl: sourceUrl)
                 }
                 return
             } catch {
-                if resolvedUrl == nil {
-                    failTask(id: taskId, message: "解析下载地址失败：\(error.localizedDescription)")
+                if Task.isCancelled { return }
+                if error is CancellationError {
+                    updateTask(id: taskId) { if $0.status == .downloading { $0.status = .paused } }
                     return
                 }
+                // Refresh a signed URL at most once. A transfer is a write, never auto-repeat it.
+                if error is ExpiredDownloadLink, resolver != nil, oneShot == nil, !maySaveToUC, !refreshing {
+                    refreshing = true
+                    continue
+                }
+                failTask(id: taskId, message: error.localizedDescription)
+                return
             }
-        }
-
-        guard let sourceUrl = resolvedUrl else {
-            failTask(id: taskId, message: "无效的下载地址")
-            return
-        }
-
-        do {
-            try FileManager.default.createDirectory(at: downloadsDirectory, withIntermediateDirectories: true)
-            let isHls = await detectHlsStream(url: sourceUrl, headers: effectiveTask.headers)
-
-            if isHls {
-                try await downloadHls(task: effectiveTask, manifestUrl: sourceUrl)
-            } else {
-                try await downloadDirectFile(task: effectiveTask, mediaUrl: sourceUrl)
-            }
-        } catch is CancellationError {
-            updateTask(id: taskId) { t in
-                if t.status == .downloading { t.status = .paused }
-            }
-        } catch {
-            failTask(id: taskId, message: error.localizedDescription)
         }
     }
 
@@ -718,6 +759,35 @@ public actor DownloadManager {
         let destUrl = dir.appendingPathComponent("\(baseName).\(ext)")
         let partUrl = dir.appendingPathComponent("\(baseName).\(ext).part")
 
+        // Some CDNs cap an open-ended request to a smaller, valid byte range.
+        // Continue from disk only after the delegate verifies that entire range.
+        var result: (receivedBytes: Int64, totalBytes: Int64)
+        repeat {
+            try Task.checkCancellation()
+            result = try await streamDirectRange(task: task, mediaUrl: mediaUrl, partUrl: partUrl)
+        } while result.receivedBytes < result.totalBytes
+        try Task.checkCancellation()
+
+        if FileManager.default.fileExists(atPath: destUrl.path) {
+            try? FileManager.default.removeItem(at: destUrl)
+        }
+        try FileManager.default.moveItem(at: partUrl, to: destUrl)
+
+        let finalSize: Int64 = ((try? FileManager.default.attributesOfItem(atPath: destUrl.path))?[.size] as? NSNumber)?.int64Value
+            ?? max(result.receivedBytes, result.totalBytes)
+        updateTask(id: task.id) { t in
+            t.status = .completed
+            t.progress = 1.0
+            t.receivedBytes = finalSize
+            t.totalBytes = finalSize
+            t.filePath = destUrl.path
+            t.error = ""
+        }
+    }
+
+    private func streamDirectRange(
+        task: DownloadTask, mediaUrl: URL, partUrl: URL
+    ) async throws -> (receivedBytes: Int64, totalBytes: Int64) {
         var existingBytes: Int64 = 0
         if FileManager.default.fileExists(atPath: partUrl.path),
            let attrs = try? FileManager.default.attributesOfItem(atPath: partUrl.path),
@@ -731,11 +801,11 @@ public actor DownloadManager {
         req.httpMethod = "GET"
         req.httpShouldHandleCookies = false
         req.setValue(CmsClient.defaultSafariUserAgent, forHTTPHeaderField: "User-Agent")
-        req.setValue("identity", forHTTPHeaderField: "Accept-Encoding")
         for (k, v) in task.headers { req.setValue(v, forHTTPHeaderField: k) }
-        if existingBytes > 0 {
-            req.setValue("bytes=\(existingBytes)-", forHTTPHeaderField: "Range")
-        }
+        // Playback may have supplied a probe range. Only the partial file
+        // determines which bytes an offline request still needs.
+        req.setValue(existingBytes > 0 ? "bytes=\(existingBytes)-" : nil, forHTTPHeaderField: "Range")
+        req.setValue("identity", forHTTPHeaderField: "Accept-Encoding")
 
         let streamCfg = session.configuration
         streamCfg.timeoutIntervalForRequest = 60
@@ -765,24 +835,7 @@ public actor DownloadManager {
             lastPersistedProgressAt.removeValue(forKey: taskId)
         }
 
-        let result = try await delegate.run(request: req, using: streamSession)
-        try Task.checkCancellation()
-
-        if FileManager.default.fileExists(atPath: destUrl.path) {
-            try? FileManager.default.removeItem(at: destUrl)
-        }
-        try FileManager.default.moveItem(at: partUrl, to: destUrl)
-
-        let finalSize: Int64 = ((try? FileManager.default.attributesOfItem(atPath: destUrl.path))?[.size] as? NSNumber)?.int64Value
-            ?? max(result.receivedBytes, result.totalBytes)
-        updateTask(id: task.id) { t in
-            t.status = .completed
-            t.progress = 1.0
-            t.receivedBytes = finalSize
-            t.totalBytes = finalSize
-            t.filePath = destUrl.path
-            t.error = ""
-        }
+        return try await delegate.run(request: req, using: streamSession)
     }
 
     // MARK: - HLS Download (AES-128-CBC Decryption & Separate-Audio Bundles)
@@ -1252,6 +1305,7 @@ public actor DownloadManager {
         for (k, v) in headers { req.setValue(v, forHTTPHeaderField: k) }
         let (data, resp) = try await session.marcoData(for: req)
         if let http = resp as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
+            if [401, 403, 410].contains(http.statusCode) { throw ExpiredDownloadLink(code: http.statusCode) }
             throw MarcoError.networkFailure("分片下载失败 (HTTP \(http.statusCode))")
         }
         return data
@@ -1340,8 +1394,12 @@ public actor DownloadManager {
 
 // MARK: - O(1)-RAM Streaming Direct File Delegate
 
-/// Streams HTTP response chunks directly into a `.part` file via `FileHandle` (constant O(1) RAM)
-/// while preserving `.part` on pause/cancellation/error for exact byte-offset HTTP 206 resumption.
+private struct ExpiredDownloadLink: LocalizedError {
+    let code: Int
+    var errorDescription: String? { "下载链接已过期或无访问权限（HTTP \(code)）" }
+}
+
+/// Streams into a partial file, preserving the exact resume offset after cancellation.
 private final class StreamingDirectFileDelegate: NSObject, URLSessionDataDelegate, @unchecked Sendable {
     private let lock = NSLock()
     private let partUrl: URL
@@ -1352,6 +1410,7 @@ private final class StreamingDirectFileDelegate: NSObject, URLSessionDataDelegat
     private var receivedBytes: Int64
     private var totalBytes: Int64 = 0
     private var writeError: Error?
+    private var expectedRangeEnd: Int64?
     private var alreadyComplete416 = false
     private var cancelledByCaller = false
     private var lastReportUptime: TimeInterval = 0
@@ -1459,7 +1518,11 @@ private final class StreamingDirectFileDelegate: NSObject, URLSessionDataDelegat
 
         guard (200...299).contains(code) else {
             lock.lock()
-            writeError = MarcoError.networkFailure("下载请求失败 (HTTP \(code))")
+            if [401, 403, 410].contains(code) {
+                writeError = ExpiredDownloadLink(code: code)
+            } else {
+                writeError = MarcoError.networkFailure("下载请求失败 (HTTP \(code))")
+            }
             lock.unlock()
             completionHandler(.cancel)
             return
@@ -1467,51 +1530,50 @@ private final class StreamingDirectFileDelegate: NSObject, URLSessionDataDelegat
 
         var reportValues: (Int64, Int64)?
         do {
-            let fm = FileManager.default
-            if code == 206 && existingBytes > 0 && fm.fileExists(atPath: partUrl.path) {
-                let fh = try FileHandle(forWritingTo: partUrl)
-                _ = try fh.seekToEnd()
-                var total: Int64 = 0
-                if let cr = http.value(forHTTPHeaderField: "Content-Range"),
-                   let slash = cr.lastIndex(of: "/"),
-                   let parsedTotal = Int64(cr[cr.index(after: slash)...].trimmingCharacters(in: .whitespaces))
-                {
-                    total = parsedTotal
-                } else if http.expectedContentLength > 0 {
-                    total = existingBytes + http.expectedContentLength
-                }
-                lock.lock()
-                fileHandle = fh
-                receivedBytes = existingBytes
-                totalBytes = total
-                lastReportUptime = ProcessInfo.processInfo.systemUptime
-                reportValues = (receivedBytes, totalBytes)
-                lock.unlock()
-            } else {
-                if !fm.fileExists(atPath: partUrl.path) {
-                    guard fm.createFile(atPath: partUrl.path, contents: nil) else {
-                        throw MarcoError.storageError("无法创建离线下载临时文件")
-                    }
-                }
-                let fh = try FileHandle(forWritingTo: partUrl)
-                try fh.truncate(atOffset: 0)
-                var total: Int64 = 0
-                if http.expectedContentLength > 0 {
-                    total = http.expectedContentLength
-                } else if let cl = http.value(forHTTPHeaderField: "Content-Length"),
-                          let parsed = Int64(cl.trimmingCharacters(in: .whitespaces)),
-                          parsed > 0
-                {
-                    total = parsed
-                }
-                lock.lock()
-                fileHandle = fh
-                receivedBytes = 0
-                totalBytes = total
-                lastReportUptime = ProcessInfo.processInfo.systemUptime
-                reportValues = (0, total)
-                lock.unlock()
+            let mime = http.mimeType?.lowercased() ?? ""
+            guard code != 204, !["text/html", "application/json", "application/xhtml+xml"].contains(mime) else {
+                throw MarcoError.networkFailure("下载地址返回了空内容或网页，请检查账号权限")
             }
+            let fm = FileManager.default
+            var total = max(0, http.expectedContentLength)
+            var rangeEnd: Int64?
+            let offset = code == 206 ? existingBytes : 0
+            if code == 206 {
+                guard let range = http.value(forHTTPHeaderField: "Content-Range")?.lowercased(),
+                      range.hasPrefix("bytes \(offset)-"),
+                      let dash = range.firstIndex(of: "-"), let slash = range.lastIndex(of: "/"),
+                      dash < slash,
+                      let end = Int64(range[range.index(after: dash)..<slash]), end >= offset,
+                      let length = Int64(range[range.index(after: slash)...].trimmingCharacters(in: .whitespaces)),
+                      length > end, total == 0 || total == end - offset + 1 else {
+                    throw MarcoError.networkFailure("服务器返回的文件范围无效，已保留下载进度")
+                }
+                total = length
+                rangeEnd = end + 1
+            }
+            if offset == 0 && !fm.fileExists(atPath: partUrl.path) {
+                guard fm.createFile(atPath: partUrl.path, contents: nil) else {
+                    throw MarcoError.storageError("无法创建离线下载临时文件")
+                }
+            }
+            let fh = try FileHandle(forWritingTo: partUrl)
+            if offset == 0 {
+                try fh.truncate(atOffset: 0)
+            } else {
+                let position = try fh.seekToEnd()
+                guard position == UInt64(offset) else {
+                    try? fh.close()
+                    throw MarcoError.storageError("临时文件大小已改变，请重新开始下载")
+                }
+            }
+            lock.lock()
+            fileHandle = fh
+            receivedBytes = offset
+            totalBytes = total
+            expectedRangeEnd = rangeEnd
+            lastReportUptime = ProcessInfo.processInfo.systemUptime
+            reportValues = (offset, total)
+            lock.unlock()
         } catch {
             lock.lock()
             writeError = error
@@ -1540,6 +1602,10 @@ private final class StreamingDirectFileDelegate: NSObject, URLSessionDataDelegat
         lock.lock()
         if let fh = fileHandle, writeError == nil {
             do {
+                let limit = expectedRangeEnd ?? totalBytes
+                if limit > 0 && Int64(data.count) > limit - receivedBytes {
+                    throw MarcoError.networkFailure("服务器返回的数据超出了请求范围")
+                }
                 try fh.write(contentsOf: data)
                 receivedBytes += Int64(data.count)
                 let now = ProcessInfo.processInfo.systemUptime
@@ -1584,8 +1650,8 @@ private final class StreamingDirectFileDelegate: NSObject, URLSessionDataDelegat
         let wErr = writeError
         let wasCancelled = cancelledByCaller
         let finalReceived = receivedBytes
-        let expectedTotal = totalBytes
-        let finalTotal = max(expectedTotal, receivedBytes)
+        let expectedTotal = expectedRangeEnd ?? totalBytes
+        let finalTotal = max(totalBytes, receivedBytes)
         lock.unlock()
 
         guard let cont = cont else { return }
@@ -1607,6 +1673,10 @@ private final class StreamingDirectFileDelegate: NSObject, URLSessionDataDelegat
             } else {
                 cont.resume(throwing: error)
             }
+            return
+        }
+        guard finalReceived > 0 else {
+            cont.resume(throwing: MarcoError.networkFailure("服务器返回了空文件"))
             return
         }
         if expectedTotal > 0 && finalReceived < expectedTotal {

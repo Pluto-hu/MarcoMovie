@@ -14,6 +14,7 @@ import android.graphics.drawable.LayerDrawable;
 import android.text.TextUtils;
 import android.view.*;
 import android.widget.*;
+
 import com.pilipala.marcomovie.hud.PlaybackStateProbe;
 import com.pilipala.marcomovie.hud.PlayerHudPrefs;
 import com.pilipala.marcomovie.hud.SkipCountdownPill;
@@ -37,9 +38,9 @@ final class PlaybackControls {
 
     final MainActivity a;
     final boolean modernTv;
-    final Cms.Site site;
+    Cms.Site site;
     final Cms.Video video;
-    final Cms.Episode resolved;
+    Cms.Episode resolved;
     final LinearLayout dockOverlay;
     final SeekBar timeline;
     final SubtitleOverlayView subtitle;
@@ -75,6 +76,10 @@ final class PlaybackControls {
     private TextView mobileSpeedLabel;
     private LinearLayout mobileSpeedPill;
     private TextView mobileKernelLabel;
+    private LinearLayout mobileSetIntroPill;
+    private TextView mobileSetIntroLabel;
+    private LinearLayout mobileSetOutroPill;
+    private TextView mobileSetOutroLabel;
     Button lastFocusedModernButton;
     TextView buttonTooltip;
     private TooltipBubbleDrawable buttonTooltipBg;
@@ -171,10 +176,6 @@ final class PlaybackControls {
 
     FrameLayout firstPlayGestureHintSlot() {
         return a.playerChrome != null ? a.playerChrome.firstPlayGestureHintSlot : null;
-    }
-
-    void setDanmuMountHook(Runnable hook) {
-        danmuMountHook = hook;
     }
 
     void updateSafeTop(int safeTopPx) {
@@ -322,6 +323,40 @@ final class PlaybackControls {
     private boolean subtitlePrefAppliedForEpisode = false;
     private boolean audioPrefAppliedForEpisode = false;
 
+    void rebindForSeamlessEpisode(Cms.Site nextSite, Cms.Episode nextResolved) {
+        if (nextSite != null) this.site = nextSite;
+        if (nextResolved != null) this.resolved = nextResolved;
+        this.transitioning = true;
+        this.activeSubtitleFile = null;
+        this.lastSubtitle = "";
+        clearLiveAiSubtitles();
+        if (subtitle != null) {
+            subtitle.setLiveOverrideText(null);
+            subtitle.setCues(Collections.emptyList());
+        }
+        resetEpisodeTransientState();
+        if (danmaku != null) {
+            danmaku.clearForNextEpisode();
+        }
+        resetMarkers();
+        updateLabels();
+    }
+
+    int effectiveEpisodeEndMs(int duration) {
+        if (duration <= 0) return 0;
+        long tailNode = outroPosition(duration);
+        if (tailNode > 0L && tailNode < duration) {
+            return (int) tailNode;
+        }
+        if (!a.isTvDevice() && a.mobilePlayerOverlay != null) {
+            int overlayEnd = a.mobilePlayerOverlay.resolveEffectiveEndMs(duration);
+            if (overlayEnd > 0 && overlayEnd < duration) {
+                return overlayEnd;
+            }
+        }
+        return duration;
+    }
+
     void resetEpisodeTransientState() {
         if (timeline != null) timeline.setSecondaryProgress(0);
         cancelPendingSkipTap();
@@ -410,7 +445,7 @@ final class PlaybackControls {
 
     private long outroPosition(int duration) {
         int tail = getVideoOutro(a, site, video) * 1000;
-        long legacy = tail > 0 && tail < duration ? duration - tail : 0;
+        long legacy = tail > 0 && duration > tail + 5000 ? duration - tail : 0;
         return a.isTvDevice() && !a.isLive() && !a.isCast()
                 ? markers().effective(false, a.player == null ? 0 : a.player.getDuration(), legacy)
                 : legacy;
@@ -1751,16 +1786,31 @@ final class PlaybackControls {
         timeline.setPadding(padH, 0, padH, 0);
     }
 
+    private GradientDrawable buildMobileDeckGlassSurface(float radiusDp) {
+        GradientDrawable bg;
+        if (a.isReducedTransparency()) {
+            bg = a.bg(0xE8161A24, radiusDp);
+        } else {
+            bg =
+                    new GradientDrawable(
+                            GradientDrawable.Orientation.TOP_BOTTOM,
+                            new int[] {0x38FFFFFF, 0x1EFFFFFF});
+            bg.setCornerRadius(a.dp(radiusDp));
+        }
+        bg.setStroke(Math.max(1, a.dp(0.75f)), a.isReducedTransparency() ? 0x30FFFFFF : 0x36FFFFFF);
+        return bg;
+    }
+
     private FrameLayout buildMobileDeckIconBtn(int icon, String desc, Runnable action) {
         FrameLayout btn = new FrameLayout(a);
         btn.setContentDescription(desc);
         btn.setClickable(true);
         btn.setFocusable(false);
-        btn.setBackground(a.bg(0x26FFFFFF, 999));
+        btn.setBackground(buildMobileDeckGlassSurface(999f));
         MobileIcons.IconView iv = MobileIcons.create(a, icon, 17f, MainActivity.WHITE);
         iv.setStrokeWidthUnits(2.0f);
         btn.addView(iv, new FrameLayout.LayoutParams(a.dp(17), a.dp(17), Gravity.CENTER));
-        MobileMotion.bindPress(btn, 0.92f);
+        MobileMotion.bindTactilePress(btn, 0.92f);
         btn.setOnClickListener(
                 v -> {
                     if (a.touchPlayerGesture != null) {
@@ -1778,21 +1828,19 @@ final class PlaybackControls {
         pill.setGravity(Gravity.CENTER_VERTICAL);
         pill.setClickable(true);
         pill.setFocusable(false);
-        float padH = currentMobileLandscape ? 10f : 7.5f;
+        float padH = currentMobileLandscape ? 10.5f : 8f;
         pill.setPadding(a.dp(padH), 0, a.dp(padH), 0);
-        GradientDrawable bg = a.bg(0x26FFFFFF, 999);
-        bg.setStroke(MobileTheme.hairlinePx(a), 0x24FFFFFF);
-        pill.setBackground(bg);
+        pill.setBackground(buildMobileDeckGlassSurface(999f));
 
         if (icon > 0) {
             float icDp = currentMobileLandscape ? 14f : 13f;
-            MobileIcons.IconView iv = MobileIcons.create(a, icon, icDp, 0xEBF3F5F9);
+            MobileIcons.IconView iv = MobileIcons.create(a, icon, icDp, 0xF2F4F7FC);
             iv.setStrokeWidthUnits(1.9f);
             LinearLayout.LayoutParams ilp = new LinearLayout.LayoutParams(a.dp(icDp), a.dp(icDp));
             ilp.rightMargin = a.dp(currentMobileLandscape ? 4 : 3);
             pill.addView(iv, ilp);
         }
-        TextView tv = a.text(text, currentMobileLandscape ? 12f : 11.5f, 0xFFF3F5F9);
+        TextView tv = a.text(text, currentMobileLandscape ? 12f : 11.5f, 0xFFF4F7FC);
         tv.setTypeface(
                 android.graphics.Typeface.create(
                         "sans-serif-medium", android.graphics.Typeface.NORMAL));
@@ -1802,7 +1850,7 @@ final class PlaybackControls {
         if (labelOut != null && labelOut.length > 0) {
             labelOut[0] = tv;
         }
-        MobileMotion.bindPress(pill, 0.92f);
+        MobileMotion.bindTactilePress(pill, 0.92f);
         pill.setOnClickListener(
                 v -> {
                     if (a.touchPlayerGesture != null) {
@@ -1815,7 +1863,47 @@ final class PlaybackControls {
     }
 
     private LinearLayout buildMobileCustomDeckPill(String key, boolean live) {
-        if ("episodes".equals(key)) {
+        if ("set-intro".equals(key)) {
+            TextView[] holder = new TextView[1];
+            LinearLayout pill =
+                    buildMobileDeckPill(
+                            key,
+                            "片头",
+                            0,
+                            holder,
+                            () -> recordMobileSeriesSkipNow(true));
+            pill.setOnLongClickListener(
+                    v -> {
+                        if (a.touchPlayerGesture != null) {
+                            a.touchPlayerGesture.cancelActiveGesture();
+                        }
+                        openSkipEditDialog(true);
+                        return true;
+                    });
+            mobileSetIntroPill = pill;
+            mobileSetIntroLabel = holder[0];
+            return pill;
+        } else if ("set-outro".equals(key)) {
+            TextView[] holder = new TextView[1];
+            LinearLayout pill =
+                    buildMobileDeckPill(
+                            key,
+                            "片尾",
+                            0,
+                            holder,
+                            () -> recordMobileSeriesSkipNow(false));
+            pill.setOnLongClickListener(
+                    v -> {
+                        if (a.touchPlayerGesture != null) {
+                            a.touchPlayerGesture.cancelActiveGesture();
+                        }
+                        openSkipEditDialog(false);
+                        return true;
+                    });
+            mobileSetOutroPill = pill;
+            mobileSetOutroLabel = holder[0];
+            return pill;
+        } else if ("episodes".equals(key)) {
             return buildMobileDeckPill(
                     key,
                     live ? "频道" : "选集",
@@ -1931,10 +2019,7 @@ final class PlaybackControls {
             pipPill.setOnLongClickListener(
                     v -> {
                         if (!PlaybackController.shrinkToFloatingMiniPlayer(a)) {
-                            a.toast(
-                                    a.prepared
-                                            ? "当前播放模式暂不支持应用内悬浮小窗"
-                                            : "视频正在加载，画面就绪后即可切换悬浮小窗");
+                            a.toast(a.prepared ? "当前播放模式暂不支持应用内悬浮小窗" : "视频正在加载，画面就绪后即可切换悬浮小窗");
                         }
                         return true;
                     });
@@ -2213,6 +2298,10 @@ final class PlaybackControls {
             mobileSpeedLabel = null;
             mobileSpeedPill = null;
             mobileKernelLabel = null;
+            mobileSetIntroPill = null;
+            mobileSetIntroLabel = null;
+            mobileSetOutroPill = null;
+            mobileSetOutroLabel = null;
             for (int i = 0; i < keys.size(); i++) {
                 String key = keys.get(i);
                 LinearLayout pill = buildMobileCustomDeckPill(key, live);
@@ -2831,9 +2920,7 @@ final class PlaybackControls {
         dlgRef[0] = openMobilePlayerSheet(title, body);
     }
 
-    /**
-     * Unified 3-in-1 Mobile Subtitle Sheet: [内封/外挂轨 | 在线字幕搜索 | AI 双语字幕] + [样式调校] footer.
-     */
+    /** Unified 3-in-1 Mobile Subtitle Sheet: [内封/外挂轨 | 在线字幕搜索 | AI 双语字幕] + [样式调校] footer. */
     void showMobileSubtitleSheet() {
         showMobileSubtitleSheet(0);
     }
@@ -3074,7 +3161,8 @@ final class PlaybackControls {
         inputBox.setPadding(a.dp(10), 0, a.dp(6), 0);
         inputBox.setBackground(a.bg(0x1CFFFFFF, 11));
 
-        MobileIcons.IconView searchIc = MobileIcons.create(a, MobileIcons.IC_SEARCH, 15f, 0xFF949BA8);
+        MobileIcons.IconView searchIc =
+                MobileIcons.create(a, MobileIcons.IC_SEARCH, 15f, 0xFF949BA8);
         LinearLayout.LayoutParams icLp = new LinearLayout.LayoutParams(a.dp(15), a.dp(15));
         icLp.rightMargin = a.dp(7);
         inputBox.addView(searchIc, icLp);
@@ -3199,7 +3287,8 @@ final class PlaybackControls {
                                                     0xFF949BA8);
                                     empty.setLineSpacing(a.dp(3), 1f);
                                     empty.setPadding(a.dp(8), a.dp(12), a.dp(8), a.dp(12));
-                                    resultsBox.addView(empty, new LinearLayout.LayoutParams(-1, -2));
+                                    resultsBox.addView(
+                                            empty, new LinearLayout.LayoutParams(-1, -2));
                                     return;
                                 }
                                 int limit = Math.min(12, list.size());
@@ -3290,7 +3379,8 @@ final class PlaybackControls {
         if (!AiAssistantService.isConfigured(a)) {
             String hintMsg =
                     AiBetaGate.isUnlocked(a)
-                            ? "尚未配置 AI 模型凭据。请前往「设置 → 媒体库、刮削与 AI」填写 API Key 或登录 OpenRouter 账号后，即可为整集在线字幕实时生成滑动窗口双语译文。"
+                            ? "尚未配置 AI 模型凭据。请前往「设置 → 媒体库、刮削与 AI」填写 API Key 或登录 OpenRouter"
+                                    + " 账号后，即可为整集在线字幕实时生成滑动窗口双语译文。"
                             : "AI 全片双语字幕属于「AI 观影实验室」内测功能。请前往「设置 → 媒体库、刮削与 AI」输入内测口令开启。";
             TextView hint = a.text(hintMsg, 12.5f, 0xFFB8C0CE);
             hint.setLineSpacing(a.dp(4), 1f);
@@ -4285,6 +4375,45 @@ final class PlaybackControls {
         }
         addMoreGroupCard(body, visualRows);
 
+        addMoreSectionLabel(body, "HDR 与色彩修复");
+        List<View> hdrRows = new ArrayList<>();
+        boolean hdrBoostOn = a.mobilePrefs().getBoolean(Prefs.HDR_BRIGHT_BOOST, true);
+        hdrRows.add(
+                buildMobileMoreToggleRow(
+                        MobileIcons.IC_SPARKLE,
+                        "HDR 画面增强提亮",
+                        hdrBoostOn,
+                        on -> {
+                            a.mobilePrefs().edit().putBoolean(Prefs.HDR_BRIGHT_BOOST, on).apply();
+                            if (a.player instanceof MpvPlayer) {
+                                ((MpvPlayer) a.player).setHdrBrightBoost(on);
+                            }
+                            a.toast(on ? "已开启 HDR 画面增强提亮" : "已恢复标准参考峰值亮度");
+                        }));
+        boolean sdrToHdrOn = a.mobilePrefs().getBoolean(Prefs.SDR_TO_HDR_ENABLED, false);
+        hdrRows.add(
+                buildMobileMoreToggleRow(
+                        MobileIcons.IC_PALETTE,
+                        "SDR 转 HDR 模式",
+                        sdrToHdrOn,
+                        on -> applyMobileSdrToHdrToggle(on)));
+        if (!live) {
+            final String curSiteKey = site != null && site.key != null ? site.key : "";
+            final String curVidKey = VideoSkipStore.videoKeyFrom(video, a.activeEpisode);
+            boolean forceDoviFixNow =
+                    MpvPlayer.isVideoForceDoviTranscodeFix(curSiteKey, curVidKey)
+                            || (resolved != null
+                                    && resolved.media != null
+                                    && resolved.media.optBoolean("_forceDoviTranscodeFix"));
+            hdrRows.add(
+                    buildMobileMoreToggleRow(
+                            MobileIcons.IC_FILTER,
+                            "修复本片杜比转码紫绿偏色",
+                            forceDoviFixNow,
+                            on -> applyMobileDoviTranscodeFixToggle(on)));
+        }
+        addMoreGroupCard(body, hdrRows);
+
         if (!live) {
             List<View> assistRows = new ArrayList<>();
             assistRows.add(
@@ -4318,7 +4447,10 @@ final class PlaybackControls {
         dlgRef[0] = openMobilePlayerSheet("画面与音轨", body, this::showMobileMoreSheet);
     }
 
-    /** Level 2 — Corner HUD switches (one-click master off incl. battery & TV-style progress), position & slim bar. */
+    /**
+     * Level 2 — Corner HUD switches (one-click master off incl. battery & TV-style progress),
+     * position & slim bar.
+     */
     private void showMobileHudDisplaySubSheet() {
         final boolean live = "live".equals(site.key);
         final Dialog[] dlgRef = new Dialog[1];
@@ -5038,6 +5170,9 @@ final class PlaybackControls {
         String hudSummary = summarizeCornerHudShort(hudMask);
 
         // Level 1 · Group 1: 画面与音频
+        int interpMode =
+                Prefs.clampMotionInterpolationMode(
+                        a.mobilePrefs().getInt(Prefs.MOTION_INTERPOLATION_MODE, 0));
         addMoreSectionLabel(body, "画面与音频");
         List<View> avRows = new ArrayList<>();
         avRows.add(
@@ -5048,6 +5183,15 @@ final class PlaybackControls {
                         () -> {
                             if (dlgRef[0] != null) dlgRef[0].dismiss();
                             showQualityAndVideoTrackSheet();
+                        }));
+        avRows.add(
+                buildMobileMoreToolRow(
+                        MobileIcons.IC_SPEED,
+                        "视频插帧 (60帧流畅)",
+                        Prefs.motionInterpolationShortLabel(interpMode),
+                        () -> {
+                            if (dlgRef[0] != null) dlgRef[0].dismiss();
+                            showMotionInterpolationSheet();
                         }));
         avRows.add(
                 buildMobileMoreToolRow(
@@ -5138,13 +5282,20 @@ final class PlaybackControls {
                                 if (a.player != null && resolved != null) {
                                     String rawUrl = resolved.url == null ? "" : resolved.url;
                                     String activeUri =
-                                            a.player.decoderDiagnostics().optString("media_uri", "");
-                                    String lowUri = activeUri == null ? "" : activeUri.toLowerCase(Locale.ROOT);
+                                            a.player
+                                                    .decoderDiagnostics()
+                                                    .optString("media_uri", "");
+                                    String lowUri =
+                                            activeUri == null
+                                                    ? ""
+                                                    : activeUri.toLowerCase(Locale.ROOT);
                                     isActiveHls =
                                             HlsStreamProxy.looksLikeHls(rawUrl, "")
-                                                    || lowUri.contains("/hls?")
+                                                    || HlsStreamProxy.isLocalHlsProxyUrl(lowUri)
                                                     || lowUri.contains(".m3u8")
-                                                    || HlsStreamProxy.adStripStatsForLocalUrl(activeUri) != null;
+                                                    || HlsStreamProxy.adStripStatsForLocalUrl(
+                                                                    activeUri)
+                                                            != null;
                                 }
                                 if (isActiveHls) {
                                     a.toast(on ? "已开启自动跳过广告，正在重载视频流…" : "已关闭自动跳过广告，正在重载视频流…");
@@ -5463,7 +5614,6 @@ final class PlaybackControls {
                     }
                     if (crossSearchIndex >= 0 && i == crossSearchIndex) {
                         clearSleepTimerOnLeave();
-                        a.leavePlayback();
                         a.crossSearch(Cms.searchTitle(video));
                         return;
                     }
@@ -5669,24 +5819,358 @@ final class PlaybackControls {
     }
 
     void speed() {
-        if (a.player == null) return;
-        float[] speeds = {.5f, .75f, 1f, 1.25f, 1.5f, 1.75f, 2f};
-        String[] labels = {"0.5×", "0.75×", "1.0×", "1.25×", "1.5×", "1.75×", "2.0×"};
+        if (a.player == null || (site != null && "live".equals(site.key))) return;
+        if (!a.isTvDevice()) {
+            showMobileSpeedSliderPanel();
+            return;
+        }
+        float[] speeds = {.5f, .75f, 1f, 1.25f, 1.5f, 1.75f, 2f, 2.5f, 3f, 4f, 5f};
+        String[] labels = {
+            "0.5×", "0.75×", "1.0×", "1.25×", "1.5×", "1.75×", "2.0×", "2.5×", "3.0×", "4.0×",
+            "5.0×"
+        };
         int current = 2;
-        for (int i = 0; i < speeds.length; i++) if (speeds[i] == a.player.getSpeed()) current = i;
+        float active = a.player.getSpeed();
+        for (int i = 0; i < speeds.length; i++) {
+            if (Math.abs(speeds[i] - active) < 0.03f) current = i;
+        }
         choose(
                 "播放速度",
                 labels,
                 current,
                 i -> {
-                    if (a.player != null) a.player.setSpeed(speeds[i]);
-                    onDanmuPlaySpeedChanged(speeds[i]);
-                    a.prefs.edit().putFloat(Prefs.PLAY_SPEED, speeds[i]).apply();
-                    if (a.touchPlayerGesture != null) {
-                        a.touchPlayerGesture.onManualSpeedChanged();
-                    }
-                    updateLabels();
+                    applyMobilePlaybackRate(speeds[i], true);
                 });
+    }
+
+    private void applyMobilePlaybackRate(float rawRate, boolean persist) {
+        float clamped = PlayerSpeedSliderMath.clampAndQuantize(rawRate);
+        if (a.player != null) {
+            try {
+                a.player.setSpeed(clamped);
+            } catch (Throwable ignored) {
+            }
+        }
+        onDanmuPlaySpeedChanged(clamped);
+        if (persist) {
+            a.prefs.edit().putFloat(Prefs.PLAY_SPEED, clamped).apply();
+            if (a.touchPlayerGesture != null) {
+                a.touchPlayerGesture.onManualSpeedChanged();
+            }
+            updateLabels();
+            if (a.foldableTabletop != null) {
+                a.foldableTabletop.syncDynamicStates();
+            }
+        }
+    }
+
+    private void performSpeedTickHaptic(View host) {
+        if (host == null) return;
+        try {
+            host.performHapticFeedback(android.view.HapticFeedbackConstants.CLOCK_TICK);
+        } catch (Throwable ignored) {
+        }
+    }
+
+    /**
+     * Compact bottom-centered continuous {@code 0.5x–5.0x} playback speed slider card aligned 1:1
+     * with iOS {@code CinemaPlayerViewController.buildSpeedAdjustPanel()}: unobstructed live video
+     * preview while dragging in {@code 0.05x} increments, {@code ±0.10x} fine-step buttons, {@code
+     * 1.0× 重置}, {@code 完成}, major-notch haptic feedback, and tappable {@code 0.5×–5×} ruler scale.
+     */
+    private void showMobileSpeedSliderPanel() {
+        if (a.isFinishing() || (android.os.Build.VERSION.SDK_INT >= 17 && a.isDestroyed())) {
+            return;
+        }
+        if (activeDialog != null) {
+            activeDialog.dismiss();
+            activeDialog = null;
+        }
+        if (skipCountdownPill != null) {
+            skipCountdownPill.dismissSilently();
+        }
+        if (a.touchPlayerGesture != null) {
+            a.touchPlayerGesture.onDialogOpened();
+        }
+        dialogOpen = true;
+        hideButtonTooltip(true);
+        if (a.hideControls != null) a.ui.removeCallbacks(a.hideControls);
+
+        final MobileTheme.Palette p = MobileTheme.of(a);
+        final int accent = p.accent;
+        final boolean solid = a.isReducedTransparency();
+        float liveSpeed =
+                a.player != null
+                        ? a.player.getSpeed()
+                        : a.prefs.getFloat(Prefs.PLAY_SPEED, PlayerSpeedSliderMath.DEFAULT_SPEED);
+        final float[] currentRateRef = {PlayerSpeedSliderMath.clampAndQuantize(liveSpeed)};
+        final float[] lastNotchRef = {PlayerSpeedSliderMath.matchingNotch(currentRateRef[0])};
+
+        final Dialog dlg = new Dialog(a);
+        dlg.requestWindowFeature(Window.FEATURE_NO_TITLE);
+        dlg.setCanceledOnTouchOutside(true);
+
+        LinearLayout card = a.vertical();
+        card.setTag("mobile-speed-adjust-panel");
+        card.setPadding(a.dp(16), a.dp(14), a.dp(16), a.dp(14));
+        GradientDrawable cardBg = a.bg(solid ? 0xF5141720 : 0xE6141720, 20);
+        cardBg.setStroke(MobileTheme.hairlinePx(a), 0x28FFFFFF);
+        card.setBackground(cardBg);
+        UiCompat.setElevation(card, a.dp(14));
+
+        // 1. Header row: [播放倍速] [1.0×] <spacer> [1.0× 重置] [完成]
+        LinearLayout headerRow = a.row();
+        headerRow.setGravity(Gravity.CENTER_VERTICAL);
+
+        TextView titleTv = a.text("播放倍速", 14.5f, MainActivity.WHITE);
+        titleTv.setTypeface(null, android.graphics.Typeface.BOLD);
+        headerRow.addView(titleTv, new LinearLayout.LayoutParams(-2, -2));
+
+        final TextView valueTv =
+                a.text(PlayerSpeedSliderMath.formatSpeed(currentRateRef[0]), 18.5f, accent);
+        valueTv.setTag("mobile-speed-value-label");
+        valueTv.setTypeface(null, android.graphics.Typeface.BOLD);
+        if (android.os.Build.VERSION.SDK_INT >= 21) {
+            valueTv.setFontFeatureSettings("tnum");
+        }
+        LinearLayout.LayoutParams valLp = new LinearLayout.LayoutParams(-2, -2);
+        valLp.leftMargin = a.dp(10);
+        headerRow.addView(valueTv, valLp);
+
+        headerRow.addView(new View(a), new LinearLayout.LayoutParams(0, 1, 1f));
+
+        final TextView resetBtn = a.text("1.0× 重置", 12f, 0xDCFFFFFF);
+        resetBtn.setTag("mobile-speed-reset-btn");
+        resetBtn.setTypeface(null, android.graphics.Typeface.BOLD);
+        resetBtn.setGravity(Gravity.CENTER);
+        resetBtn.setPadding(a.dp(10), a.dp(5), a.dp(10), a.dp(5));
+        resetBtn.setBackground(a.bg(0x22FFFFFF, 10));
+        MobileMotion.bindPress(resetBtn, 0.94f);
+        headerRow.addView(resetBtn, new LinearLayout.LayoutParams(-2, -2));
+
+        final TextView doneBtn = a.text("完成", 13.5f, accent);
+        doneBtn.setTag("mobile-speed-done-btn");
+        doneBtn.setTypeface(null, android.graphics.Typeface.BOLD);
+        doneBtn.setGravity(Gravity.CENTER);
+        doneBtn.setPadding(a.dp(10), a.dp(5), a.dp(4), a.dp(5));
+        MobileMotion.bindPress(doneBtn, 0.94f);
+        doneBtn.setOnClickListener(v -> dlg.dismiss());
+        LinearLayout.LayoutParams doneLp = new LinearLayout.LayoutParams(-2, -2);
+        doneLp.leftMargin = a.dp(6);
+        headerRow.addView(doneBtn, doneLp);
+
+        card.addView(headerRow, new LinearLayout.LayoutParams(-1, -2));
+        a.gap(card, 10);
+
+        // 2. Slider row: [ − ] [ Continuous 0.5x–5.0x SeekBar ] [ + ]
+        LinearLayout sliderRow = a.row();
+        sliderRow.setGravity(Gravity.CENTER_VERTICAL);
+
+        final TextView minusBtn = a.text("−", 18f, 0xDCFFFFFF);
+        minusBtn.setTag("mobile-speed-minus-btn");
+        minusBtn.setContentDescription("降低倍速");
+        minusBtn.setTypeface(null, android.graphics.Typeface.BOLD);
+        minusBtn.setGravity(Gravity.CENTER);
+        minusBtn.setBackground(a.bg(0x22FFFFFF, 999));
+        MobileMotion.bindPress(minusBtn, 0.92f);
+        sliderRow.addView(minusBtn, new LinearLayout.LayoutParams(a.dp(32), a.dp(32)));
+
+        final SeekBar slider = new SeekBar(a);
+        slider.setTag("mobile-speed-slider");
+        slider.setMax(PlayerSpeedSliderMath.SLIDER_MAX_PROGRESS);
+        slider.setProgress(PlayerSpeedSliderMath.speedToProgress(currentRateRef[0]));
+        UiCompat.tintSeekBar(slider, accent, MainActivity.WHITE);
+        slider.setOnTouchListener(
+                (v, ev) -> {
+                    int act = ev.getActionMasked();
+                    if (act == android.view.MotionEvent.ACTION_DOWN
+                            || act == android.view.MotionEvent.ACTION_MOVE) {
+                        if (v.getParent() != null) {
+                            v.getParent().requestDisallowInterceptTouchEvent(true);
+                        }
+                    }
+                    return false;
+                });
+        LinearLayout.LayoutParams sbLp = new LinearLayout.LayoutParams(0, a.dp(34), 1f);
+        sbLp.leftMargin = a.dp(6);
+        sbLp.rightMargin = a.dp(6);
+        sliderRow.addView(slider, sbLp);
+
+        final TextView plusBtn = a.text("+", 18f, 0xDCFFFFFF);
+        plusBtn.setTag("mobile-speed-plus-btn");
+        plusBtn.setContentDescription("提高倍速");
+        plusBtn.setTypeface(null, android.graphics.Typeface.BOLD);
+        plusBtn.setGravity(Gravity.CENTER);
+        plusBtn.setBackground(a.bg(0x22FFFFFF, 999));
+        MobileMotion.bindPress(plusBtn, 0.92f);
+        sliderRow.addView(plusBtn, new LinearLayout.LayoutParams(a.dp(32), a.dp(32)));
+
+        card.addView(sliderRow, new LinearLayout.LayoutParams(-1, -2));
+
+        // 3. Continuous ruler scale labels (0.5× – 5×) beneath track (also tappable quick jumps)
+        final TextView[] scaleViews = new TextView[PlayerSpeedSliderMath.RULER_SCALE_LABELS.length];
+        LinearLayout scaleRow = a.row();
+        scaleRow.setGravity(Gravity.CENTER_VERTICAL);
+        scaleRow.setPadding(a.dp(28), a.dp(2), a.dp(28), a.dp(2));
+        for (int i = 0; i < PlayerSpeedSliderMath.RULER_SCALE_LABELS.length; i++) {
+            if (i > 0) {
+                scaleRow.addView(new View(a), new LinearLayout.LayoutParams(0, 1, 1f));
+            }
+            final TextView stv =
+                    a.text(PlayerSpeedSliderMath.RULER_SCALE_LABELS[i], 11f, 0x99FFFFFF);
+            if (android.os.Build.VERSION.SDK_INT >= 21) {
+                stv.setFontFeatureSettings("tnum");
+            }
+            stv.setGravity(Gravity.CENTER);
+            stv.setPadding(a.dp(4), a.dp(3), a.dp(4), a.dp(3));
+            scaleViews[i] = stv;
+            scaleRow.addView(stv, new LinearLayout.LayoutParams(-2, -2));
+        }
+        card.addView(scaleRow, new LinearLayout.LayoutParams(-1, -2));
+        a.gap(card, 6);
+
+        // 4. Hidden-HUD long-press gesture tip matching iOS
+        TextView tipTv = a.text("全屏隐藏控制栏时长按画面默认 2×，左右滑调速（最高 5×），上滑锁定", 11f, 0x8FFFFFFF);
+        tipTv.setGravity(Gravity.CENTER);
+        tipTv.setSingleLine(true);
+        tipTv.setEllipsize(TextUtils.TruncateAt.END);
+        card.addView(tipTv, new LinearLayout.LayoutParams(-1, -2));
+
+        final Runnable syncPanelControls =
+                () -> {
+                    float q = currentRateRef[0];
+                    valueTv.setText(PlayerSpeedSliderMath.formatSpeed(q));
+                    boolean isDefault = Math.abs(q - PlayerSpeedSliderMath.DEFAULT_SPEED) < 0.01f;
+                    resetBtn.setAlpha(isDefault ? 0.45f : 1.0f);
+                    resetBtn.setEnabled(!isDefault);
+                    for (int i = 0; i < scaleViews.length; i++) {
+                        boolean hit =
+                                Math.abs(q - PlayerSpeedSliderMath.RULER_SCALE_VALUES[i]) < 0.015f;
+                        scaleViews[i].setTextColor(hit ? accent : 0x99FFFFFF);
+                        scaleViews[i].setTypeface(
+                                null,
+                                hit
+                                        ? android.graphics.Typeface.BOLD
+                                        : android.graphics.Typeface.NORMAL);
+                    }
+                };
+        syncPanelControls.run();
+
+        final PlayerBubble.FloatAction commitQuantizedSpeed =
+                targetSpeed -> {
+                    float q = PlayerSpeedSliderMath.clampAndQuantize(targetSpeed);
+                    currentRateRef[0] = q;
+                    lastNotchRef[0] = PlayerSpeedSliderMath.matchingNotch(q);
+                    int targetProg = PlayerSpeedSliderMath.speedToProgress(q);
+                    if (slider.getProgress() != targetProg) {
+                        slider.setProgress(targetProg);
+                    }
+                    syncPanelControls.run();
+                    applyMobilePlaybackRate(q, true);
+                };
+
+        for (int i = 0; i < scaleViews.length; i++) {
+            final float jumpVal = PlayerSpeedSliderMath.RULER_SCALE_VALUES[i];
+            scaleViews[i].setOnClickListener(
+                    v -> {
+                        performSpeedTickHaptic(v);
+                        commitQuantizedSpeed.accept(jumpVal);
+                    });
+        }
+
+        minusBtn.setOnClickListener(
+                v -> {
+                    performSpeedTickHaptic(v);
+                    commitQuantizedSpeed.accept(
+                            PlayerSpeedSliderMath.stepByDelta(
+                                    currentRateRef[0], -PlayerSpeedSliderMath.BUTTON_STEP_SIZE));
+                });
+
+        plusBtn.setOnClickListener(
+                v -> {
+                    performSpeedTickHaptic(v);
+                    commitQuantizedSpeed.accept(
+                            PlayerSpeedSliderMath.stepByDelta(
+                                    currentRateRef[0], PlayerSpeedSliderMath.BUTTON_STEP_SIZE));
+                });
+
+        resetBtn.setOnClickListener(
+                v -> {
+                    performSpeedTickHaptic(v);
+                    commitQuantizedSpeed.accept(PlayerSpeedSliderMath.DEFAULT_SPEED);
+                });
+
+        slider.setOnSeekBarChangeListener(
+                new SeekBar.OnSeekBarChangeListener() {
+                    @Override
+                    public void onProgressChanged(SeekBar sb, int progress, boolean fromUser) {
+                        if (!fromUser) return;
+                        float q = PlayerSpeedSliderMath.progressToSpeed(progress);
+                        boolean changed = Math.abs(q - currentRateRef[0]) >= 0.01f;
+                        currentRateRef[0] = q;
+                        syncPanelControls.run();
+                        if (changed) {
+                            applyMobilePlaybackRate(q, false);
+                            float notch = PlayerSpeedSliderMath.matchingNotch(q);
+                            if (notch > 0f && Math.abs(notch - lastNotchRef[0]) >= 0.01f) {
+                                lastNotchRef[0] = notch;
+                                performSpeedTickHaptic(sb);
+                            } else if (notch < 0f) {
+                                lastNotchRef[0] = -1f;
+                            }
+                        }
+                    }
+
+                    @Override
+                    public void onStartTrackingTouch(SeekBar sb) {}
+
+                    @Override
+                    public void onStopTrackingTouch(SeekBar sb) {
+                        float q = PlayerSpeedSliderMath.progressToSpeed(sb.getProgress());
+                        currentRateRef[0] = q;
+                        syncPanelControls.run();
+                        applyMobilePlaybackRate(q, true);
+                    }
+                });
+
+        int winW = Math.max(a.dp(280), a.windowWidth());
+        int cardW = Math.min(a.dp(376), winW - a.dp(32));
+        dlg.setContentView(
+                card, new ViewGroup.LayoutParams(cardW, ViewGroup.LayoutParams.WRAP_CONTENT));
+        dlg.setOnDismissListener(
+                d -> {
+                    // Ensure latest dragged rate is persisted even if dismissed mid-interaction.
+                    applyMobilePlaybackRate(currentRateRef[0], true);
+                    if (activeDialog == dlg) {
+                        activeDialog = null;
+                        dialogOpen = false;
+                        if (!a.isFinishing()
+                                && (android.os.Build.VERSION.SDK_INT < 17 || !a.isDestroyed())) {
+                            a.scheduleHide();
+                        }
+                    }
+                });
+        activeDialog = dlg;
+        Window preWindow = dlg.getWindow();
+        if (preWindow != null) {
+            preWindow.getDecorView().setTag(MobileBottomSheet.DRAWER_TAG);
+        }
+        dlg.show();
+
+        Window w = dlg.getWindow();
+        if (w != null) {
+            w.getDecorView().setTag(MobileBottomSheet.DRAWER_TAG);
+            w.getDecorView().setPadding(0, 0, 0, 0);
+            w.getDecorView().setMinimumWidth(0);
+            w.setBackgroundDrawableResource(android.R.color.transparent);
+            w.setLayout(cardW, WindowManager.LayoutParams.WRAP_CONTENT);
+            w.setGravity(Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL);
+            WindowManager.LayoutParams lp = w.getAttributes();
+            lp.y = Math.max(a.dp(18), a.navigationBarHeight() + a.dp(16));
+            lp.dimAmount = 0.12f;
+            w.addFlags(WindowManager.LayoutParams.FLAG_DIM_BEHIND);
+            w.setAttributes(lp);
+        }
     }
 
     void aspect() {
@@ -5755,11 +6239,57 @@ final class PlaybackControls {
                 });
     }
 
+    void showMotionInterpolationSheet() {
+        final int curMode =
+                Prefs.clampMotionInterpolationMode(
+                        a.mobilePrefs().getInt(Prefs.MOTION_INTERPOLATION_MODE, 0));
+        String[] labels = {"关闭（默认省电 · 原生帧率直出）", "标准 60 帧（防果冻自然顺滑 · 推荐）", "丝滑 60 帧（动态帧混合增强 · 较高功耗）"};
+        MobileBottomSheet.showPicker(
+                a,
+                "视频插帧 (60帧流畅增强)",
+                "将 24 / 25 / 30 帧影片实时插补至 60 帧平滑显示；默认关闭省电，按需随时开启",
+                labels,
+                curMode,
+                idx -> applyMotionInterpolationSelection(idx));
+    }
+
+    private void applyMotionInterpolationSelection(int rawMode) {
+        int nextMode = Prefs.clampMotionInterpolationMode(rawMode);
+        int prevMode =
+                Prefs.clampMotionInterpolationMode(
+                        a.mobilePrefs().getInt(Prefs.MOTION_INTERPOLATION_MODE, 0));
+        if (nextMode == prevMode) return;
+        a.mobilePrefs().edit().putInt(Prefs.MOTION_INTERPOLATION_MODE, nextMode).apply();
+        if (a.player instanceof MpvPlayer) {
+            ((MpvPlayer) a.player).setMotionInterpolationMode(nextMode);
+            if (a.playerChrome != null) {
+                a.playerChrome.refreshMobileHeaderBadges();
+            }
+            a.toast(
+                    nextMode == 0
+                            ? "已关闭 60 帧视频插帧"
+                            : ("已开启 " + Prefs.motionInterpolationShortLabel(nextMode) + " 插帧"));
+            if (nextMode == 0 && a.prefs.getInt(Prefs.PLAYER_ENGINE, 0) == 0) {
+                reload(true);
+            }
+        } else if (nextMode > 0 && MpvPlayer.isAvailable()) {
+            a.toast("正在启用 " + Prefs.motionInterpolationShortLabel(nextMode) + " 插帧引擎…");
+            reload(true);
+        } else {
+            a.toast(nextMode == 0 ? "已关闭 60 帧视频插帧" : "当前设备不支持 MPV 插帧渲染");
+        }
+    }
+
     void decoderMenu() {
         int decMode = a.prefs.getInt(Prefs.DECODER_MODE, 0);
         int engMode = a.prefs.getInt(Prefs.PLAYER_ENGINE, 0);
         int outMode = a.prefs.getInt(Prefs.VIDEO_OUTPUT, 0);
         boolean anime4k = a.prefs.getBoolean(Prefs.ANIME4K_ENABLED, false);
+        int interpMode =
+                a.isTvDevice()
+                        ? 0
+                        : Prefs.clampMotionInterpolationMode(
+                                a.mobilePrefs().getInt(Prefs.MOTION_INTERPOLATION_MODE, 0));
         String engLabel =
                 engMode == 3 ? "MPV" : (engMode == 2 ? "IJK" : (engMode == 1 ? "系统" : "Media3"));
         String activeLabel = a.player != null ? a.player.activeEngineShortLabel() : engLabel;
@@ -5767,17 +6297,31 @@ final class PlaybackControls {
                 activeLabel.equals(engLabel)
                         ? ("播放器与解码 (" + engLabel + ")")
                         : ("播放器与解码 (全局: " + engLabel + " · 本次: " + activeLabel + ")");
-        String[] items = {
-            (engMode == 0 ? "✓ " : "") + "播放器内核 · Exo (Media3)",
-            (engMode == 3 ? "✓ " : "") + "播放器内核 · MPV 高画质 (HDR / Anime4K / ASS)",
-            (engMode == 2 ? "✓ " : "") + "播放器内核 · IJK 兼容模式 (Media3 + FFmpeg)",
-            (engMode == 1 ? "✓ " : "") + "播放器内核 · 系统播放器",
-            (decMode == 0 ? "✓ " : "") + "解码方式 · 自动解码（默认）",
-            (decMode == 1 ? "✓ " : "") + "解码方式 · 设备硬件解码 (HW)",
-            (decMode == 2 ? "✓ " : "") + "解码方式 · 软件解码优先 (SW)",
-            "画面输出 · " + (outMode == 0 ? "保真输出 (HDR)" : "兼容输出 (调色)"),
-            "Anime4K 实时超分 (MPV) · " + (anime4k ? "已开启" : "已关闭")
-        };
+        String[] items =
+                a.isTvDevice()
+                        ? new String[] {
+                            (engMode == 0 ? "✓ " : "") + "播放器内核 · Exo (Media3)",
+                            (engMode == 3 ? "✓ " : "") + "播放器内核 · MPV 高画质 (HDR / Anime4K / ASS)",
+                            (engMode == 2 ? "✓ " : "") + "播放器内核 · IJK 兼容模式 (Media3 + FFmpeg)",
+                            (engMode == 1 ? "✓ " : "") + "播放器内核 · 系统播放器",
+                            (decMode == 0 ? "✓ " : "") + "解码方式 · 自动解码（默认）",
+                            (decMode == 1 ? "✓ " : "") + "解码方式 · 设备硬件解码 (HW)",
+                            (decMode == 2 ? "✓ " : "") + "解码方式 · 软件解码优先 (SW)",
+                            "画面输出 · " + (outMode == 0 ? "保真输出 (HDR)" : "兼容输出 (调色)"),
+                            "Anime4K 实时超分 (MPV) · " + (anime4k ? "已开启" : "已关闭")
+                        }
+                        : new String[] {
+                            (engMode == 0 ? "✓ " : "") + "播放器内核 · Exo (Media3)",
+                            (engMode == 3 ? "✓ " : "") + "播放器内核 · MPV 高画质 (HDR / 插帧 / ASS)",
+                            (engMode == 2 ? "✓ " : "") + "播放器内核 · IJK 兼容模式 (Media3 + FFmpeg)",
+                            (engMode == 1 ? "✓ " : "") + "播放器内核 · 系统播放器",
+                            (decMode == 0 ? "✓ " : "") + "解码方式 · 自动解码（默认）",
+                            (decMode == 1 ? "✓ " : "") + "解码方式 · 设备硬件解码 (HW)",
+                            (decMode == 2 ? "✓ " : "") + "解码方式 · 软件解码优先 (SW)",
+                            "画面输出 · " + (outMode == 0 ? "保真输出 (HDR)" : "兼容输出 (调色)"),
+                            "Anime4K 实时超分 (MPV) · " + (anime4k ? "已开启" : "已关闭"),
+                            "视频插帧 (60帧流畅) · " + Prefs.motionInterpolationShortLabel(interpMode)
+                        };
         int curIdx = engMode == 3 ? 1 : (engMode == 2 ? 2 : (engMode == 1 ? 3 : 0));
         choose(
                 menuTitle,
@@ -5799,6 +6343,8 @@ final class PlaybackControls {
                         a.prefs.edit().putBoolean(Prefs.ANIME4K_ENABLED, !anime4k).apply();
                         message(!anime4k ? "已开启 Anime4K 实时超分（MPV 内核生效）" : "已关闭 Anime4K 实时超分");
                         if (engMode == 3) reload(true);
+                    } else if (i == 9 && !a.isTvDevice()) {
+                        showMotionInterpolationSheet();
                     }
                 });
     }
@@ -6237,6 +6783,60 @@ final class PlaybackControls {
     }
 
     void pictureEffect() {
+        if (!a.isTvDevice()) {
+            boolean sdrToHdrOn = a.mobilePrefs().getBoolean(Prefs.SDR_TO_HDR_ENABLED, false);
+            boolean hdrBoostOn = a.mobilePrefs().getBoolean(Prefs.HDR_BRIGHT_BOOST, true);
+            String curSiteKey = site != null && site.key != null ? site.key : "";
+            String curVidKey = VideoSkipStore.videoKeyFrom(video, a.activeEpisode);
+            boolean doviFixOn =
+                    MpvPlayer.isVideoForceDoviTranscodeFix(curSiteKey, curVidKey)
+                            || (resolved != null
+                                    && resolved.media != null
+                                    && resolved.media.optBoolean("_forceDoviTranscodeFix"));
+            String[] items =
+                    new String[] {
+                        "原始画面",
+                        "明亮",
+                        "影院",
+                        "柔和",
+                        "SDR 转 HDR 模式 · " + (sdrToHdrOn ? "已开启" : "已关闭"),
+                        "HDR 画面增强提亮 · " + (hdrBoostOn ? "已开启" : "已关闭"),
+                        "杜比转码紫绿偏色修复 · " + (doviFixOn ? "本片已开启" : "点击开启")
+                    };
+            choose(
+                    "画面色彩与 HDR",
+                    items,
+                    a.prefs.getInt(Prefs.PICTURE_EFFECT, 0),
+                    i -> {
+                        if (i >= 0 && i <= 3) {
+                            if (i > 0 && !surface.supportsPicture()) {
+                                message("当前使用硬件保真输出，保留原始色彩；可在播放器设置切换兼容输出或 MPV 内核。");
+                                return;
+                            }
+                            boolean sdrHdr =
+                                    a.mobilePrefs().getBoolean(Prefs.SDR_TO_HDR_ENABLED, false)
+                                            && !(a.player instanceof MpvPlayer)
+                                            && (a.player == null || !a.player.isHdrVideo());
+                            PlaybackEffects.picture(surface, i, sdrHdr);
+                            a.prefs.edit().putInt(Prefs.PICTURE_EFFECT, i).apply();
+                        } else if (i == 4) {
+                            applyMobileSdrToHdrToggle(!sdrToHdrOn);
+                        } else if (i == 5) {
+                            boolean nextBoost = !hdrBoostOn;
+                            a.mobilePrefs()
+                                    .edit()
+                                    .putBoolean(Prefs.HDR_BRIGHT_BOOST, nextBoost)
+                                    .apply();
+                            if (a.player instanceof MpvPlayer) {
+                                ((MpvPlayer) a.player).setHdrBrightBoost(nextBoost);
+                            }
+                            a.toast(nextBoost ? "已开启 HDR 画面增强提亮" : "已恢复标准参考峰值亮度");
+                        } else if (i == 6) {
+                            applyMobileDoviTranscodeFixToggle(!doviFixOn);
+                        }
+                    });
+            return;
+        }
         choose(
                 "画面色彩",
                 new String[] {"原始画面", "明亮", "影院", "柔和"},
@@ -6249,6 +6849,103 @@ final class PlaybackControls {
                     PlaybackEffects.picture(surface, i);
                     a.prefs.edit().putInt(Prefs.PICTURE_EFFECT, i).apply();
                 });
+    }
+
+    private void applyMobileSdrToHdrToggle(boolean on) {
+        a.mobilePrefs().edit().putBoolean(Prefs.SDR_TO_HDR_ENABLED, on).apply();
+        boolean isHdr = a.player != null && a.player.isHdrVideo();
+        VideoOutput.setWindowWideColorGamutMode(a, on && !isHdr);
+        if (a.player instanceof MpvPlayer) {
+            ((MpvPlayer) a.player).setSdrToHdrEnabled(on);
+        } else if (surface != null && surface.supportsPicture()) {
+            PlaybackEffects.picture(
+                    surface, a.prefs.getInt(Prefs.PICTURE_EFFECT, 0), on && !isHdr);
+        } else if (on && MpvPlayer.isAvailable() && resolved != null && a.player != null) {
+            int pos = a.prepared ? Math.max(0, a.player.getCurrentPosition()) : 0;
+            try {
+                if (resolved.media == null) resolved.media = new org.json.JSONObject();
+                resolved.media.put(PlaybackController.MEDIA_KEY_TRY_MPV_FALLBACK, true);
+            } catch (Exception ignored) {
+            }
+            PlaybackController.swapFullscreenPlayerInPlace(a, site, video, resolved, pos, false);
+        }
+        a.toast(on ? "已开启 SDR 转 HDR 增强模式（仅对 SDR 片源生效）" : "已关闭 SDR 转 HDR 模式");
+    }
+
+    private void applyMobileDoviTranscodeFixToggle(boolean on) {
+        String curSiteKey = site != null && site.key != null ? site.key : "";
+        String curVidKey = VideoSkipStore.videoKeyFrom(video, a.activeEpisode);
+        MpvPlayer.setVideoForceDoviTranscodeFix(curSiteKey, curVidKey, on);
+        if (resolved != null && resolved.media != null) {
+            try {
+                if (on) resolved.media.put("_forceDoviTranscodeFix", true);
+                else resolved.media.remove("_forceDoviTranscodeFix");
+            } catch (Exception ignored) {
+            }
+        }
+        if (a.activeEpisode != null && a.activeEpisode.media != null) {
+            try {
+                if (on) a.activeEpisode.media.put("_forceDoviTranscodeFix", true);
+                else a.activeEpisode.media.remove("_forceDoviTranscodeFix");
+            } catch (Exception ignored) {
+            }
+        }
+        if (a.player instanceof MpvPlayer) {
+            ((MpvPlayer) a.player).setManualVideoDoviTranscodeFix(on);
+            a.toast(on ? "已开启本片杜比紫绿偏色修复" : "已关闭本片杜比紫绿偏色修复");
+        } else if (on && MpvPlayer.isAvailable() && resolved != null) {
+            int pos = a.prepared && a.player != null ? Math.max(0, a.player.getCurrentPosition()) : 0;
+            try {
+                if (resolved.media == null) resolved.media = new org.json.JSONObject();
+                resolved.media.put(PlaybackController.MEDIA_KEY_TRY_MPV_FALLBACK, true);
+                resolved.media.put("_forceDoviTranscodeFix", true);
+            } catch (Exception ignored) {
+            }
+            a.toast("正在切换 MPV 内核修复本片杜比紫绿偏色…");
+            PlaybackController.swapFullscreenPlayerInPlace(a, site, video, resolved, pos, false);
+        } else {
+            a.toast(on ? "已记录本片杜比偏色修复（切换 MPV 内核后生效）" : "已关闭本片杜比紫绿偏色修复");
+        }
+    }
+
+    private void recordMobileSeriesSkipNow(boolean intro) {
+        if (site == null || "live".equals(site.key) || video == null) {
+            a.toast("当前内容不支持记录剧集片头片尾");
+            return;
+        }
+        if (a.player == null || !a.prepared) {
+            a.toast("视频尚未就绪，长按「" + (intro ? "片头" : "片尾") + "」可手动设置");
+            return;
+        }
+        int curPos = a.player.getCurrentPosition();
+        int curDur = a.player.getDuration();
+        if (curPos <= 0) {
+            a.toast("当前处于 00:00，请播放至目标位置后点击，或长按手动微调");
+            return;
+        }
+        int sec = captureSkipSecondsFromPlayback(intro, curPos, curDur);
+        if (sec < 0) {
+            a.toast("当前距片尾超过 20 分钟，请临近片尾点击，或长按手动设置");
+            return;
+        }
+        setVideoSkip(a, site, video, intro, sec);
+        if (!intro && sec > 0) {
+            // Suppress immediate outro trigger on the current episode right under the user's
+            // finger; subsequent episodes apply the recorded series outro automatically.
+            outroSkipCancelledForEpisode = true;
+        }
+        refreshMarkerPlaybackMode();
+        updateLabels();
+        if (intro) {
+            a.toast("已记录本剧片头 " + PlaybackController.formatTime(sec * 1000) + "（仅本剧生效 · 长按可微调）");
+        } else {
+            a.toast(
+                    "已记录本剧片尾点 "
+                            + PlaybackController.formatTime(curPos)
+                            + " · 剩余 "
+                            + PlaybackController.formatTime(sec * 1000)
+                            + " 跳过（仅本剧生效 · 长按可微调）");
+        }
     }
 
     void close() {
@@ -6341,14 +7038,6 @@ final class PlaybackControls {
     String subtitleStyleLabel() {
         int style = Prefs.clampSubtitleStyle(a.prefs.getInt(Prefs.SUBTITLE_STYLE, 0));
         return SubtitleOverlayView.STYLE_LABELS[style];
-    }
-
-    void subtitleSizeDialog() {
-        showSubtitleAdjuster(a, subtitle, this::applySubtitleStyle);
-    }
-
-    void subtitleBottomDialog() {
-        showSubtitleAdjuster(a, subtitle, this::applySubtitleStyle);
     }
 
     static void showSubtitleStyleDrawer(
@@ -7456,43 +8145,52 @@ final class PlaybackControls {
     }
 
     static int resolveEffectiveSkipSeconds(int perVideoSeconds, int globalSeconds) {
-        int per = Prefs.clampSkipSeconds(perVideoSeconds);
+        if (perVideoSeconds == VideoSkipStore.EXPLICIT_ZERO) return 0;
+        int per = VideoSkipStore.clampSkipSeconds(perVideoSeconds);
         if (per > 0) return per;
         return Prefs.clampSkipSeconds(globalSeconds);
     }
 
-    static int getVideoIntro(MainActivity a, Cms.Site site, Cms.Video video) {
+    private static int rawVideoSkip(MainActivity a, Cms.Site site, Cms.Video video, boolean intro) {
         if (a == null) return 0;
         String siteKey = site == null ? "" : site.key;
         String videoId = VideoSkipStore.videoKeyFrom(video, a.activeEpisode);
-        int perVideo;
         if (a.privateMode) {
-            perVideo = VideoSkipStore.getPrivateSkip(siteKey, videoId, true);
-        } else if (a.prefs != null) {
-            perVideo =
-                    VideoSkipStore.readIntro(
-                            a.prefs.getString(Prefs.VIDEO_SKIP_RECORDS, "[]"), siteKey, videoId);
-        } else {
-            perVideo = 0;
+            return VideoSkipStore.getPrivateSkip(siteKey, videoId, intro);
         }
+        if (a.prefs == null) return 0;
+        String raw = a.prefs.getString(Prefs.VIDEO_SKIP_RECORDS, "[]");
+        return intro
+                ? VideoSkipStore.readIntro(raw, siteKey, videoId)
+                : VideoSkipStore.readOutro(raw, siteKey, videoId);
+    }
+
+    static boolean isVideoIntroSuppressed(MainActivity a, Cms.Site site, Cms.Video video) {
+        return rawVideoSkip(a, site, video, true) == VideoSkipStore.EXPLICIT_ZERO;
+    }
+
+    static boolean isVideoOutroSuppressed(MainActivity a, Cms.Site site, Cms.Video video) {
+        return rawVideoSkip(a, site, video, false) == VideoSkipStore.EXPLICIT_ZERO;
+    }
+
+    static boolean isCommunityIntroBlocked(MainActivity a, Cms.Site site, Cms.Video video) {
+        return getVideoIntro(a, site, video) > 0 || isVideoIntroSuppressed(a, site, video);
+    }
+
+    static boolean isCommunityOutroBlocked(MainActivity a, Cms.Site site, Cms.Video video) {
+        return getVideoOutro(a, site, video) > 0 || isVideoOutroSuppressed(a, site, video);
+    }
+
+    static int getVideoIntro(MainActivity a, Cms.Site site, Cms.Video video) {
+        if (a == null) return 0;
+        int perVideo = rawVideoSkip(a, site, video, true);
         int global = a.prefs != null ? a.prefs.getInt(Prefs.SKIP_INTRO, 0) : 0;
         return resolveEffectiveSkipSeconds(perVideo, global);
     }
 
     static int getVideoOutro(MainActivity a, Cms.Site site, Cms.Video video) {
         if (a == null) return 0;
-        String siteKey = site == null ? "" : site.key;
-        String videoId = VideoSkipStore.videoKeyFrom(video, a.activeEpisode);
-        int perVideo;
-        if (a.privateMode) {
-            perVideo = VideoSkipStore.getPrivateSkip(siteKey, videoId, false);
-        } else if (a.prefs != null) {
-            perVideo =
-                    VideoSkipStore.readOutro(
-                            a.prefs.getString(Prefs.VIDEO_SKIP_RECORDS, "[]"), siteKey, videoId);
-        } else {
-            perVideo = 0;
-        }
+        int perVideo = rawVideoSkip(a, site, video, false);
         int global = a.prefs != null ? a.prefs.getInt(Prefs.SKIP_OUTRO, 0) : 0;
         return resolveEffectiveSkipSeconds(perVideo, global);
     }
@@ -7878,10 +8576,18 @@ final class PlaybackControls {
             return;
         }
         final int savedSec = intro ? getVideoIntro(a, site, video) : getVideoOutro(a, site, video);
+        final int globalSec =
+                a.prefs == null
+                        ? 0
+                        : Prefs.clampSkipSeconds(
+                                a.prefs.getInt(intro ? Prefs.SKIP_INTRO : Prefs.SKIP_OUTRO, 0));
+        final boolean tv = a.isTvDevice();
+        final boolean introDbOn =
+                !tv && a.mobilePrefs().getBoolean(Prefs.THEINTRODB_AUTO_SKIP, true);
+        final boolean hasFallback = globalSec > 0 || introDbOn;
         final int captureSec =
                 captureSkipSecondsFromPlayback(intro, currentPlayerPosMs, currentPlayerDurMs);
         final boolean hasCapture = captureSec > 0;
-        final boolean tv = a.isTvDevice();
         final int skipAccent = tv ? 0xff34d399 : MobileTheme.of(a).accent;
         final int cardWidth =
                 resolveSkipDialogWidthPx(a.windowWidth(), a.dp(tv ? 452 : 368), a.dp(tv ? 96 : 36));
@@ -7933,7 +8639,7 @@ final class PlaybackControls {
                 a.text(
                         tv
                                 ? (intro ? "单击片头键直接设为当前时间，双击打开此面板微调" : "单击片尾键直接设为当前位置，双击打开此面板微调")
-                                : "仅对当前影片生效，不全局同步其他影视",
+                                : (hasFallback ? "设为 0 秒可永久关闭本片自动跳过" : "仅对当前影片生效，不全局同步其他影视"),
                         11.5f,
                         0xa8ebebf5);
         sub.setSingleLine(true);
@@ -7978,7 +8684,12 @@ final class PlaybackControls {
                     currentSecRef[0] = clamped;
                     if (bar.getProgress() != clamped) bar.setProgress(clamped);
                     if (clamped <= 0) {
-                        valueLabel.setText("未设置");
+                        boolean suppressed =
+                                hasFallback
+                                        && (intro
+                                                ? isVideoIntroSuppressed(a, site, video)
+                                                : isVideoOutroSuppressed(a, site, video));
+                        valueLabel.setText(suppressed ? "本片已关闭 (0秒)" : "未设置");
                         valueLabel.setTextColor(MainActivity.MUTED);
                     } else {
                         String fmt = PlaybackController.formatTime(clamped * 1000);
@@ -7988,9 +8699,12 @@ final class PlaybackControls {
                 };
         final PlayerBubble.IntAction commitSec =
                 sec -> {
-                    int clamped = VideoSkipStore.clampSkipSeconds(sec);
+                    int effective = resolveEffectiveSkipSeconds(sec, globalSec);
                     mutatedRef[0] = true;
-                    setVideoSkip(a, site, video, intro, clamped);
+                    setVideoSkip(a, site, video, intro, sec);
+                    if (!intro && owner != null && effective > 0) {
+                        owner.outroSkipCancelledForEpisode = false;
+                    }
                     if (a.isTvDevice() && owner != null && !a.isLive() && !a.isCast()) {
                         owner.markers().inheritLegacy(intro);
                     }
@@ -7998,10 +8712,12 @@ final class PlaybackControls {
                         if (a.isTvDevice() && owner != null) owner.refreshMarkerPlaybackMode();
                         else
                             a.player.setRepeatOne(
-                                    a.prefs.getInt(Prefs.REPEAT_MODE, 0) == 1 && clamped == 0);
+                                    a.prefs.getInt(Prefs.REPEAT_MODE, 0) == 1 && effective == 0);
                     }
-                    renderSec.accept(clamped);
+                    renderSec.accept(effective);
                 };
+        final PlayerBubble.IntAction editSec =
+                sec -> commitSec.accept(VideoSkipStore.editedSeconds(sec, hasFallback));
         renderSec.accept(savedSec);
 
         // Row 1: 6 equal-weight step buttons (mathematically guaranteed zero overflow)
@@ -8030,7 +8746,7 @@ final class PlaybackControls {
             styleSkipDialogPill(a, b, false, 0x22ffffff, MainActivity.WHITE);
             b.setOnFocusChangeListener(
                     (v, f) -> styleSkipDialogPill(a, b, f, 0x22ffffff, MainActivity.WHITE));
-            b.setOnClickListener(v -> commitSec.accept(currentSecRef[0] + delta));
+            b.setOnClickListener(v -> editSec.accept(currentSecRef[0] + delta));
             LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, a.dp(36), 1f);
             if (i + 1 < deltas.length) lp.rightMargin = a.dp(5);
             stepRow.addView(b, lp);
@@ -8071,7 +8787,12 @@ final class PlaybackControls {
 
         final TextView clearBtn =
                 makeSkipDialogAction(
-                        a, "清除本片", "skip-clear", 0x24ffffff, 0xe6f5f5f7, () -> commitSec.accept(0));
+                        a,
+                        hasFallback ? "恢复默认" : "清除本片",
+                        "skip-clear",
+                        0x24ffffff,
+                        0xe6f5f5f7,
+                        () -> commitSec.accept(0));
         LinearLayout.LayoutParams clrLp = new LinearLayout.LayoutParams(0, a.dp(38), 1f);
         clrLp.rightMargin = a.dp(8);
         actionRow.addView(clearBtn, clrLp);
@@ -8108,7 +8829,7 @@ final class PlaybackControls {
                     public void onStopTrackingTouch(SeekBar s) {}
 
                     public void onProgressChanged(SeekBar s, int progress, boolean fromUser) {
-                        if (fromUser) commitSec.accept(progress);
+                        if (fromUser) editSec.accept(progress);
                     }
                 });
 
@@ -8226,7 +8947,7 @@ final class PlaybackControls {
                 });
     }
 
-    private void triggerSleepExpiry() {
+    void triggerSleepExpiry() {
         if (sleepWarningPill != null) sleepWarningPill.hide();
         if (skipCountdownPill != null) skipCountdownPill.dismissSilently();
         if (a.player != null && a.prepared) {
@@ -8266,13 +8987,11 @@ final class PlaybackControls {
         long tailNode = outroPosition(duration);
         if (a.prefs.getInt(Prefs.REPEAT_MODE, 0) == 1) {
             int target = introPosition(duration);
-            if (a.isTvDevice()) {
-                if (tailNode > 0 && target >= tailNode) target = 0;
-                recordUserSeek(target);
-            }
+            if (tailNode > 0 && target >= tailNode) target = 0;
+            recordUserSeek(target);
             a.player.seekTo(target);
         } else if (!step(1)) {
-            transitioning = true;
+            transitioning = false;
             a.player.pause();
             a.playing = false;
             a.syncAutoPip();
@@ -8301,7 +9020,8 @@ final class PlaybackControls {
                         : "";
         if (mountedBlurayUrl.isEmpty()
                 && BlurayIsoProxy.isIsoTarget(
-                        castUrl.isEmpty() ? rawUrl : castUrl, resolved != null ? resolved : a.activeEpisode)) {
+                        castUrl.isEmpty() ? rawUrl : castUrl,
+                        resolved != null ? resolved : a.activeEpisode)) {
             a.toast("正在挂载蓝光原盘，请稍候再投屏");
             return;
         }
@@ -8540,12 +9260,22 @@ final class PlaybackControls {
                             repeat();
                             break;
                         case 12:
-                            a.prefs
-                                    .edit()
-                                    .putBoolean(
-                                            Prefs.AUTO_NEXT,
-                                            !a.prefs.getBoolean(Prefs.AUTO_NEXT, true))
-                                    .apply();
+                            boolean nextAutoNext = !a.prefs.getBoolean(Prefs.AUTO_NEXT, true);
+                            android.content.SharedPreferences.Editor autoEd =
+                                    a.prefs.edit().putBoolean(Prefs.AUTO_NEXT, nextAutoNext);
+                            boolean clearedRepeatOne =
+                                    nextAutoNext && a.prefs.getInt(Prefs.REPEAT_MODE, 0) == 1;
+                            if (clearedRepeatOne) {
+                                autoEd.putInt(Prefs.REPEAT_MODE, 0);
+                            }
+                            autoEd.apply();
+                            if (clearedRepeatOne) {
+                                if (a.player != null) {
+                                    a.player.setRepeatOne(false);
+                                }
+                                updateLabels();
+                                a.toast("已开启自动连播，已自动关闭单集循环");
+                            }
                             break;
                         case 13:
                             a.prefs.edit().putBoolean(clockKey, !alwaysClock).apply();
@@ -8577,16 +9307,19 @@ final class PlaybackControls {
     }
 
     void updateLabels() {
-        float rate = a.prefs.getFloat(Prefs.PLAY_SPEED, 1f);
+        float rate =
+                PlayerSpeedSliderMath.clampAndQuantize(
+                        a.prefs.getFloat(Prefs.PLAY_SPEED, PlayerSpeedSliderMath.DEFAULT_SPEED));
+        String formattedRate = PlayerSpeedSliderMath.formatSpeed(rate);
         Button speedBtn = buttons.get("speed");
         if (speedBtn != null) {
             if (speedBtn instanceof ModernIconButton) {
                 speedBtn.setContentDescription(
-                        Math.abs(rate - 1f) < 0.01f ? "倍速" : "倍速 " + rate + "×");
+                        Math.abs(rate - 1f) < 0.01f ? "倍速" : "倍速 " + formattedRate);
             } else if (a.isTvDevice()) {
-                speedBtn.setText(Math.abs(rate - 1f) < 0.01f ? "倍速" : rate + "×");
+                speedBtn.setText(Math.abs(rate - 1f) < 0.01f ? "倍速" : formattedRate);
             } else {
-                speedBtn.setText(rate + "×");
+                speedBtn.setText(formattedRate);
             }
         }
         Button introBtn = buttons.get("skip-intro-tool");
@@ -8638,7 +9371,7 @@ final class PlaybackControls {
         }
         if (mobileSpeedLabel != null) {
             boolean customSpeed = Math.abs(rate - 1f) >= 0.01f;
-            mobileSpeedLabel.setText(customSpeed ? (rate + "×") : "倍速");
+            mobileSpeedLabel.setText(customSpeed ? formattedRate : "倍速");
             if (mobileSpeedPill != null) {
                 int accent = MobileTheme.of(a).accent;
                 GradientDrawable spBg =
@@ -8651,6 +9384,40 @@ final class PlaybackControls {
         }
         if (mobileKernelLabel != null) {
             mobileKernelLabel.setText(engineLabel);
+        }
+        if (mobileSetIntroLabel != null) {
+            int s = (site != null && !"live".equals(site.key)) ? getVideoIntro(a, site, video) : 0;
+            boolean hasIntro = s > 0;
+            mobileSetIntroLabel.setText(
+                    hasIntro && currentMobileLandscape
+                            ? ("片头 " + PlaybackController.formatTime(s * 1000))
+                            : (hasIntro ? "片头 ✓" : "片头"));
+            if (mobileSetIntroPill != null) {
+                int accent = MobileTheme.of(a).accent;
+                GradientDrawable bg =
+                        a.bg(hasIntro ? MobileTheme.withAlpha(accent, 0x42) : 0x26FFFFFF, 999);
+                bg.setStroke(
+                        MobileTheme.hairlinePx(a),
+                        hasIntro ? MobileTheme.withAlpha(accent, 0xAA) : 0x24FFFFFF);
+                mobileSetIntroPill.setBackground(bg);
+            }
+        }
+        if (mobileSetOutroLabel != null) {
+            int s = (site != null && !"live".equals(site.key)) ? getVideoOutro(a, site, video) : 0;
+            boolean hasOutro = s > 0;
+            mobileSetOutroLabel.setText(
+                    hasOutro && currentMobileLandscape
+                            ? ("片尾 " + PlaybackController.formatTime(s * 1000))
+                            : (hasOutro ? "片尾 ✓" : "片尾"));
+            if (mobileSetOutroPill != null) {
+                int accent = MobileTheme.of(a).accent;
+                GradientDrawable bg =
+                        a.bg(hasOutro ? MobileTheme.withAlpha(accent, 0x42) : 0x26FFFFFF, 999);
+                bg.setStroke(
+                        MobileTheme.hairlinePx(a),
+                        hasOutro ? MobileTheme.withAlpha(accent, 0xAA) : 0x24FFFFFF);
+                mobileSetOutroPill.setBackground(bg);
+            }
         }
         if (!a.isTvDevice() && (mobilePrevBtn != null || mobileNextBtn != null)) {
             boolean isLive = site != null && "live".equals(site.key);
@@ -9195,6 +9962,7 @@ final class PlaybackControls {
     }
 
     void prepared(boolean skipInitialSeek) {
+        transitioning = false;
         resetEpisodeTransientState();
         if (a.isTvDevice() && !a.isLive() && !a.isCast()) {
             markerObservedPlayer = a.player;
@@ -9264,12 +10032,29 @@ final class PlaybackControls {
         timeline.setMax(duration > 0 ? duration : 100);
         if (duration <= 0) timeline.setProgress(0);
         timeline.setKeyProgressIncrement(15000);
-        if (skipInitialSeek) {
+        long prePositionedMs = a.player != null ? a.player.getAppliedInitialStartPositionMs() : 0L;
+        if (!skipInitialSeek && prePositionedMs > 0L && duration > 0) {
+            long preTailCap = outroPosition(duration);
+            if (preTailCap > 0
+                    && prePositionedMs >= Math.min((long) duration - 1000L, preTailCap - 5000L)) {
+                prePositionedMs = 0L;
+                recordUserSeek(0);
+                a.player.seekTo(0);
+            }
+        }
+        if (skipInitialSeek || prePositionedMs > 0L) {
             a.resumeAt = 0;
             pendingResumeMs = 0;
-            int curPos = Math.max(0, a.player.getCurrentPosition());
+            pendingIntroSkipMs = 0;
+            int curPos =
+                    Math.max(
+                            (int) Math.min((long) Integer.MAX_VALUE, prePositionedMs),
+                            Math.max(0, a.player.getCurrentPosition()));
             if (duration > 0) {
                 timeline.setProgress(Math.min(curPos, duration));
+            }
+            if (prePositionedMs > 0L) {
+                onDanmuSeekSettled(curPos);
             }
         } else {
             boolean live = "live".equals(site.key);
@@ -9279,7 +10064,12 @@ final class PlaybackControls {
             a.resumeAt = 0;
             if (seek > 0) {
                 if (duration > 0) {
-                    if (seek < duration - 1000) {
+                    long tailCap = outroPosition(duration);
+                    long introCap =
+                            tailCap > 0
+                                    ? Math.min((long) duration - 1000L, tailCap - 5000L)
+                                    : ((long) duration - 1000L);
+                    if (historyResume ? (seek < duration - 1000) : (seek < introCap)) {
                         pendingResumeMs = 0;
                         if (!historyResume
                                 && !a.miniMode
@@ -9309,7 +10099,10 @@ final class PlaybackControls {
         if ("live".equals(site.key)) {
             a.player.setSpeed(1.0f);
         } else {
-            float speed = a.prefs.getFloat(Prefs.PLAY_SPEED, 1);
+            float speed =
+                    PlayerSpeedSliderMath.clampAndQuantize(
+                            a.prefs.getFloat(
+                                    Prefs.PLAY_SPEED, PlayerSpeedSliderMath.DEFAULT_SPEED));
             a.player.setSpeed(speed);
             onDanmuPlaySpeedChanged(speed);
             a.player.setRepeatOne(
@@ -9414,27 +10207,31 @@ final class PlaybackControls {
         if (a.controlsVisible) {
             syncTimelineView(position, duration);
         }
+        long tailNode = outroPosition(duration);
         if (pendingIntroSkipMs > 0 && duration > 0) {
-            boolean countdown =
-                    skipCountdownPill != null && PlayerHudPrefs.isSkipCountdownEnabled(a);
-            DeferredIntro action =
-                    deferredIntro(pendingIntroSkipMs, duration, actualPosition, countdown);
-            if (action == DeferredIntro.DROP) {
+            if (tailNode > 0 && pendingIntroSkipMs >= tailNode - 5000L) {
                 clearPendingIntro();
-            } else if (action == DeferredIntro.COUNTDOWN
-                    && !skipCountdownPill.isActive()
-                    && canRunSkipCountdown()) {
-                boolean hasModalDialog = activeDialog != null && activeDialog.isShowing();
-                skipCountdownPill.start(
-                        true, pendingIntroSkipMs, !a.controlsVisible, hasModalDialog);
-            } else if (action == DeferredIntro.SEEK && canRunSkipCountdown()) {
-                int target = pendingIntroSkipMs;
-                recordUserSeek(target);
-                a.player.seekTo(target);
-                return;
+            } else {
+                boolean countdown =
+                        skipCountdownPill != null && PlayerHudPrefs.isSkipCountdownEnabled(a);
+                DeferredIntro action =
+                        deferredIntro(pendingIntroSkipMs, duration, actualPosition, countdown);
+                if (action == DeferredIntro.DROP) {
+                    clearPendingIntro();
+                } else if (action == DeferredIntro.COUNTDOWN
+                        && !skipCountdownPill.isActive()
+                        && canRunSkipCountdown()) {
+                    boolean hasModalDialog = activeDialog != null && activeDialog.isShowing();
+                    skipCountdownPill.start(
+                            true, pendingIntroSkipMs, !a.controlsVisible, hasModalDialog);
+                } else if (action == DeferredIntro.SEEK && canRunSkipCountdown()) {
+                    int target = pendingIntroSkipMs;
+                    recordUserSeek(target);
+                    a.player.seekTo(target);
+                    return;
+                }
             }
         }
-        long tailNode = outroPosition(duration);
         markerTail.node(tailNode);
         markerTail.observe(actualPosition);
         if (!transitioning
@@ -9444,6 +10241,17 @@ final class PlaybackControls {
                 && tailNode > 0
                 && tailNode < duration
                 && (a.isTvDevice() ? markerTail.take(actualPosition) : position >= tailNode)) {
+            NextEpisodePreloader.maybeScheduleOnTick(
+                    a,
+                    a.generation,
+                    a.fullscreenPlaybackSession,
+                    site,
+                    video,
+                    a.activeLine,
+                    a.activeEpisode,
+                    a.player,
+                    Math.max(actualPosition, (int) tailNode),
+                    duration);
             if (!a.miniMode
                     && skipCountdownPill != null
                     && PlayerHudPrefs.isSkipCountdownEnabled(a)) {
@@ -9464,7 +10272,23 @@ final class PlaybackControls {
             return;
         }
         if (!transitioning
-                && (a.prefs.getBoolean(Prefs.AUTO_NEXT, true)
+                && a.prefs.getInt(Prefs.REPEAT_MODE, 0) == 1
+                && a.player != null
+                && a.prepared) {
+            int duration = a.player.getDuration();
+            long tailNode = outroPosition(duration);
+            int target = introPosition(duration);
+            if (tailNode > 0 && target >= tailNode) target = 0;
+            recordUserSeek(target);
+            a.player.seekTo(target);
+            a.player.start();
+            a.playing = true;
+            a.syncAutoPip();
+            return;
+        }
+        if (!transitioning
+                && ((site != null && "download".equals(site.key))
+                        || a.prefs.getBoolean(Prefs.AUTO_NEXT, true)
                         || a.prefs.getInt(Prefs.REPEAT_MODE, 0) == 2)
                 && step(1)) return;
         a.showControls(true);

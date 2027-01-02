@@ -1,5 +1,6 @@
 // Copyright (C) 2026 Pilipala. SPDX-License-Identifier: GPL-3.0-only
 
+import CryptoKit
 import Foundation
 import XCTest
 #if canImport(CoreGraphics)
@@ -1454,5 +1455,352 @@ final class V16SourceHeroKuaiyingHudAndDolbyTests: XCTestCase {
         XCTAssertEqual(healedHash, bundleHash)
         XCTAssertTrue(FileManager.default.fileExists(atPath: catpawRoot.appendingPathComponent("\(bundleHash)/index.cjs").path))
         XCTAssertTrue(FileManager.default.fileExists(atPath: catpawRoot.appendingPathComponent("\(bundleHash)/index.config.cjs").path))
+    }
+
+    // MARK: - 7. Issue #402: CatPawOpen bundles > 16 MB (up to 64 MB) import, migrate, self-heal & reject > 64 MB
+
+    func testIssue402LargeCatpawBundleOver16MBImportAndRejection() async throws {
+        XCTAssertEqual(ChecksumSource.maxBundleBytes, 64 * 1024 * 1024)
+        XCTAssertEqual(ChecksumSource.maxBundleLimitMB, 64)
+        XCTAssertGreaterThanOrEqual(CmsClient.checksumDownloadTimeoutSeconds, 60.0)
+
+        // Zero-allocation JSON prefix check handles UTF-8 BOM (including after whitespace), comments, and large JS bundles safely
+        XCTAssertTrue(ConfigDecoder.startsWithJsonAfterComments("\u{FEFF}  // header\n/* block */\n {\"sites\":[]}"))
+        XCTAssertTrue(ConfigDecoder.startsWithJsonAfterComments("  \u{FEFF}{\"sites\":[]}"))
+        XCTAssertTrue(ConfigDecoder.startsWithJsonAfterComments("/* c */ [1,2,3]"))
+        XCTAssertFalse(ConfigDecoder.startsWithJsonAfterComments("/* unterminated {"))
+
+        // Bounded deflate rejects payloads exceeding maxBytes (prevents zip-bomb OOM)
+        let compressible = Data(repeating: 0x41, count: 128 * 1024)
+        let compressed = try XCTUnwrap(ConfigDecoder.compressDeflate(compressible))
+        XCTAssertEqual(ConfigDecoder.boundedDecompressDeflate(compressed, maxBytes: 256 * 1024)?.count, compressible.count)
+        XCTAssertNil(ConfigDecoder.boundedDecompressDeflate(compressed, maxBytes: 32 * 1024))
+
+        // Build a ~24.5 MB CatPawOpen dist/index.js bundle (exceeding the legacy 16 MB cap from Issue #402)
+        let bundleHeader = """
+        // CatPawOpen 24.5 MB mock bundle
+        function start() { return global.catServerFactory(() => {}); }
+        async function stop() {}
+        module.exports = { start, stop };
+        """
+        let padding24_5MB = String(repeating: " ", count: 24 * 1024 * 1024 + 512 * 1024)
+        let largeBundleCode = bundleHeader + "\n/*" + padding24_5MB + "*/\n"
+        let largeBundleData = Data(largeBundleCode.utf8)
+        XCTAssertGreaterThan(largeBundleData.count, 16 * 1024 * 1024)
+        XCTAssertLessThan(largeBundleData.count, ChecksumSource.maxBundleBytes)
+        XCTAssertTrue(CatpawSourceHost.isBundle(largeBundleCode))
+        XCTAssertFalse(ConfigDecoder.startsWithJsonAfterComments(largeBundleCode))
+
+        let bundleHash = CatpawSourceHost.sha256Hex(largeBundleData)
+        let bundleMd5 = CatpawSourceHost.md5Hex(largeBundleData)
+        let activeSecret = String(repeating: "f", count: 64)
+        let transportPort = 19518
+        let activeBase = "http://127.0.0.1:\(transportPort)/\(activeSecret)"
+
+        let storage = try makeTempStorage(name: "issue402_large_catpaw_storage")
+        let catpawRoot = tempRoot.appendingPathComponent("MarcoMovie/catpaw_issue402", isDirectory: true)
+        let transport = V16MockCatpawTransport(port: transportPort, secret: activeSecret)
+        let session = makeMockSession()
+        defer {
+            V16MockURLProtocol.setHandler(nil)
+            session.invalidateAndCancel()
+        }
+        let host = CatpawSourceHost(
+            transport: transport,
+            rootDirectory: catpawRoot,
+            session: session
+        )
+        let cmsClient = CmsClient(
+            timeoutSeconds: 8,
+            session: session,
+            catpawHost: host,
+            latencyTracker: SiteLatencyTracker()
+        )
+        defer { cmsClient.clearDetailCaches() }
+
+        V16MockURLProtocol.setHandler { req in
+            guard let url = req.url else { return .text("bad url", statusCode: 400) }
+            let hostStr = url.host?.lowercased() ?? ""
+            if hostStr == "cat402.test" {
+                if url.path == "/short-catpaw" {
+                    return .text("", statusCode: 302, headers: ["Location": "https://cat402.test/dist/index.js"])
+                }
+                if url.path == "/dist/index.js.md5" {
+                    return .text(bundleMd5)
+                }
+                if url.path == "/dist/index.js" {
+                    return .data(largeBundleData, statusCode: 200, contentType: "application/javascript")
+                }
+                if url.path == "/dist/index.config.js" {
+                    return .text("Not Found", statusCode: 404)
+                }
+            }
+            if hostStr == "127.0.0.1" && url.port == transportPort {
+                if url.path == "/\(activeSecret)/health" {
+                    return .json(["ok": true])
+                }
+                if url.path == "/\(activeSecret)/\(bundleHash)/t4" {
+                    return .json([
+                        "sites": [
+                            [
+                                "key": "catpawopen_main",
+                                "name": "CatPawOpen 主站",
+                                "type": 4,
+                                "api": "\(activeBase)/\(bundleHash)/api/spider/main/1",
+                            ],
+                        ],
+                    ])
+                }
+            }
+            return .text("Not Found", statusCode: 404)
+        }
+
+        // 1. Remote .js.md5 -> 24.5 MB index.js download, MD5 verify, stage, and /t4 install
+        let fromMd5 = try await cmsClient.fetchConfig(
+            from: "https://cat402.test/dist/index.js.md5",
+            subscriptionId: "sub_issue402_md5",
+            storage: storage
+        )
+        XCTAssertEqual(fromMd5.config.sites.count, 1)
+        XCTAssertEqual(fromMd5.config.sites[0].api, "catpaw://\(bundleHash)/api/spider/main/1")
+
+        // 2. Direct remote .js entry > 16 MB
+        let fromDirectJs = try await cmsClient.fetchConfig(
+            from: "https://cat402.test/dist/index.js",
+            subscriptionId: "sub_issue402_js",
+            storage: storage
+        )
+        XCTAssertEqual(fromDirectJs.config.sites.count, 1)
+
+        // 2B. .standard shortlink 302-redirecting to 24.5 MB index.js under concurrentUaRace hands off cleanly
+        let fromShortlinkRace = try await cmsClient.fetchConfig(
+            from: "https://cat402.test/short-catpaw",
+            subscriptionId: "sub_issue402_short",
+            timeoutOverride: 3.5,
+            concurrentUaRace: true,
+            storage: storage
+        )
+        XCTAssertEqual(fromShortlinkRace.config.sites.count, 1)
+        XCTAssertEqual(fromShortlinkRace.config.sites[0].api, "catpaw://\(bundleHash)/api/spider/main/1")
+
+        // 2C. resolveDepotSwitch on a CatPawOpen sub-depot resolves without 6s clamp failure
+        let switchedDepot = try await cmsClient.resolveDepotSwitch(
+            CmsDepot(name: "CatPawOpen 子仓", url: "https://cat402.test/dist/index.js.md5"),
+            existingDepots: [],
+            subscriptionId: "sub_issue402_depot",
+            storage: storage
+        )
+        XCTAssertEqual(switchedDepot.config.sites.count, 1)
+        XCTAssertEqual(switchedDepot.config.sites[0].api, "catpaw://\(bundleHash)/api/spider/main/1")
+
+        // 3. Raw local/LAN import > 16 MB via resolveSubscriptionInput
+        let fromRaw = try await cmsClient.resolveSubscriptionInput(
+            rawTextInput: largeBundleCode,
+            subscriptionId: "sub_issue402_raw",
+            storage: storage
+        )
+        XCTAssertEqual(fromRaw.config.sites.count, 1)
+
+        // 3B. AI Source Workshop ZIP containing CatPaw bundle + sibling index.config.js installs via catpawHost (never QuickJS)
+        let smallCompanion = "module.exports = { video: { sites: [] }, pan: {} };"
+        let catpawZip = MarcoZipArchiveReader.makeDeflatedZip(entries: [
+            "dist/index.js": largeBundleData,
+            "dist/index.config.js": Data(smallCompanion.utf8),
+        ])
+        let aiSvc = AiService(storage: storage, session: session)
+        let testKey = Curve25519.Signing.PrivateKey()
+        let testPubHex = testKey.publicKey.rawRepresentation.map { String(format: "%02x", $0) }.joined()
+        aiSvc.labPasscodePublicKeyHex = testPubHex
+        let labToken = try AiLabPasscodeVerifier.signForTesting(
+            payload: ["v": 1, "tag": "issue402-unit", "plat": "ios"],
+            privateKey: testKey
+        )
+        _ = try aiSvc.saveLabPasscode(labToken, publicKeyHex: testPubHex)
+        let workshop = AiMultiFormatSourceBuilderService(
+            aiService: aiSvc,
+            storage: storage,
+            cmsClient: cmsClient,
+            session: session,
+            sandboxBaseDirectory: tempRoot
+        )
+        let workshopIngest = try await workshop.ingestAndMaterialize(
+            files: [AiSourceWorkshopInputFile(fileName: "catpawopen.zip", data: catpawZip)],
+            enableAiSemanticExtraction: false,
+            isPrivateSpace: false
+        )
+        XCTAssertEqual(workshopIngest.candidates.count, 1)
+        XCTAssertEqual(workshopIngest.candidates[0].api, "catpaw://\(bundleHash)/api/spider/main/1")
+        XCTAssertNotEqual(workshopIngest.candidates[0].api, "csp_LocalScript.js")
+
+        // 4. Legacy migration preserves > 16 MB bundles
+        let legacyRoot = tempRoot.appendingPathComponent("MarcoMovie/catpaw_issue402_legacy", isDirectory: true)
+        let migratedRoot = tempRoot.appendingPathComponent("MarcoMovie/catpaw_issue402_migrated", isDirectory: true)
+        let legacyBundleDir = legacyRoot.appendingPathComponent(bundleHash, isDirectory: true)
+        try FileManager.default.createDirectory(at: legacyBundleDir, withIntermediateDirectories: true)
+        try largeBundleData.write(to: legacyBundleDir.appendingPathComponent("index.cjs"), options: [.atomic])
+        let migrateHost = CatpawSourceHost(transport: transport, rootDirectory: migratedRoot, session: session)
+        let migratedCount = await migrateHost.migrateLegacyBundlesIfNeeded(legacyRoots: [legacyRoot])
+        XCTAssertEqual(migratedCount, 1)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: migratedRoot.appendingPathComponent("\(bundleHash)/index.cjs").path))
+
+        // 5. Self-heal re-downloads and stages > 16 MB bundle when evicted from disk
+        try FileManager.default.removeItem(at: catpawRoot.appendingPathComponent(bundleHash, isDirectory: true))
+        storage.saveSubscriptions([
+            SubscriptionEntry(
+                id: "sub_issue402_heal",
+                name: "CatPawOpen",
+                url: "https://cat402.test/dist/index.js.md5",
+                group: "默认",
+                format: "json",
+                isPrivate: false,
+                enabled: true,
+                rawContent: "",
+                siteCount: 1,
+                liveCount: 0,
+                updatedAt: 1_700_000_200
+            ),
+        ])
+        let healed = try await host.healMissingBundleIfNeeded(
+            hash: bundleHash,
+            subscriptionId: "sub_issue402_heal",
+            storage: storage
+        )
+        XCTAssertEqual(healed, bundleHash)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: catpawRoot.appendingPathComponent("\(bundleHash)/index.cjs").path))
+
+        // 6. HTTP 503 bundle_size diagnostic reports dynamic 64 MB limit
+        let sizeErrText = CatpawSourceHost.formatHttpStatusError(
+            statusCode: 503,
+            responseBody: Data(#"{"error":"source_runtime_unavailable","reason":"bundle_size"}"#.utf8)
+        )
+        XCTAssertTrue(sizeErrText.contains("64 MB"), "Expected 64 MB diagnostic, got: \(sizeErrText)")
+
+        // 7. Bundles exceeding 64 MB are rejected cleanly with dynamic 64 MB error (never 16 MB)
+        let oversizedCode = String(repeating: " ", count: ChecksumSource.maxBundleBytes + 32)
+        do {
+            _ = try await host.stageCatpawBundle(code: oversizedCode)
+            XCTFail("Expected stageCatpawBundle to reject > 64 MB bundle")
+        } catch MarcoError.invalidFormat(let msg) {
+            XCTAssertTrue(msg.contains("64 MB"), "Expected 64 MB limit message, got: \(msg)")
+            XCTAssertFalse(msg.contains("16 MB"), "Must not mention legacy 16 MB limit: \(msg)")
+        }
+    }
+
+    func testHomePosterCardPresentationUnificationAndViewingJournalDailyDurations() throws {
+        // 1. Pure rating remarks ("评分: 8.9") + doubanScore 8.9 + empty year/area under "year_area" mode:
+        //    rating appears ONCE ("8.9"), top-right badge is nil (zero duplicate!), subtitle never leaks "评分: 8.9"
+        let mulhollandRaw = CmsVideo(
+            id: "vod_mulholland",
+            title: "穆赫兰道",
+            remarks: "评分: 8.9",
+            doubanScore: 8.9
+        )
+        let preHydration = HeroEditorialMetadataResolver.resolvePosterCardPresentation(
+            video: mulhollandRaw,
+            siteName: "量子资源",
+            subtitleMode: "year_area"
+        )
+        XCTAssertEqual(preHydration.rating, "8.9")
+        XCTAssertNil(preHydration.badge, "Pure rating remarks must NOT duplicate into top-right poster badge")
+        XCTAssertNil(preHydration.subtitle, "Pure rating remarks must NOT leak into year_area subtitle")
+
+        // Once Douban fast metadata hydrates year & area, subtitle updates to "2001 · 美国 / 法国"
+        let doubanMeta = StylizedTitleLogoService.DoubanFastMetadataResult(
+            subjectId: "1292217",
+            canonicalTitle: "穆赫兰道",
+            originalTitle: "Mulholland Dr.",
+            year: "2001",
+            area: "美国 / 法国",
+            mediaCategory: "电影",
+            genres: "剧情 / 悬疑 / 惊悚",
+            directors: "大卫·林奇",
+            actors: "娜奥米·沃茨",
+            intro: "好莱坞梦境迷局",
+            rating: 8.4,
+            hdPosterUrl: ""
+        )
+        let postHydration = HeroEditorialMetadataResolver.resolvePosterCardPresentation(
+            video: mulhollandRaw,
+            siteName: "量子资源",
+            subtitleMode: "year_area",
+            doubanMeta: doubanMeta
+        )
+        XCTAssertEqual(postHydration.rating, "8.9")
+        XCTAssertNil(postHydration.badge)
+        XCTAssertEqual(postHydration.subtitle, "2001 · 美国 / 法国")
+
+        // 2. Integer rating remarks ("评分: 9" like "梦响年代") must extract 9.0 into bottom-left rating and strip badge/subtitle
+        let integerScoreVid = CmsVideo(
+            id: "vod_mengxiang",
+            title: "梦响年代",
+            remarks: "评分: 9"
+        )
+        let intPres = HeroEditorialMetadataResolver.resolvePosterCardPresentation(
+            video: integerScoreVid,
+            siteName: "主力片源",
+            subtitleMode: "year_area"
+        )
+        XCTAssertEqual(intPres.rating, "9.0")
+        XCTAssertNil(intPres.badge)
+        XCTAssertNil(intPres.subtitle)
+
+        // 3. Mixed status + rating remarks ("更新至12集 | 评分: 8.8" & "全24集 ｜ 评分: 9") keep episode status in top-right badge, score in bottom-left rating, and year · area in subtitle
+        let mixedVid = CmsVideo(
+            id: "vod_series_12",
+            title: "我们生活在南京",
+            remarks: "更新至12集 | 评分: 8.8",
+            year: "2026",
+            area: "大陆"
+        )
+        let mixedPres = HeroEditorialMetadataResolver.resolvePosterCardPresentation(
+            video: mixedVid,
+            siteName: "主力片源",
+            subtitleMode: "year_area"
+        )
+        XCTAssertEqual(mixedPres.badge, "更新至12集")
+        XCTAssertEqual(mixedPres.rating, "8.8")
+        XCTAssertEqual(mixedPres.subtitle, "2026 · 中国大陆")
+
+        let fullWidthPipeVid = CmsVideo(
+            id: "vod_series_24",
+            title: "庆余年",
+            remarks: "全24集 ｜ 评分: 9",
+            year: "2024",
+            area: "中国大陆"
+        )
+        let fullWidthPres = HeroEditorialMetadataResolver.resolvePosterCardPresentation(
+            video: fullWidthPipeVid,
+            siteName: "主力片源",
+            subtitleMode: "year_area"
+        )
+        XCTAssertEqual(fullWidthPres.badge, "全24集")
+        XCTAssertEqual(fullWidthPres.rating, "9.0")
+        XCTAssertEqual(fullWidthPres.subtitle, "2024 · 中国大陆")
+
+        // 4. ViewingJournal dailyDuration(forDayID:) & dailyDurations(from:through:) for 7-day calendar strip & 28-day heatmap
+        var journal = ViewingJournal()
+        let tz = TimeZone(identifier: "Asia/Shanghai") ?? .current
+        var cal = Calendar(identifier: .gregorian)
+        cal.timeZone = tz
+        let anchorNoon = try XCTUnwrap(cal.date(from: DateComponents(year: 2026, month: 6, day: 15, hour: 14, minute: 30)))
+        journal.append(
+            key: "pub_site::vid_1",
+            credits: ViewingCredits(workID: "pub_site::vid_1", genres: ["剧情", "科幻"], actors: [], directors: []),
+            milliseconds: 60_000,
+            ending: anchorNoon,
+            timeZone: tz
+        )
+        journal.append(
+            key: "pub_site::vid_1",
+            credits: ViewingCredits(workID: "pub_site::vid_1", genres: ["剧情", "科幻"], actors: [], directors: []),
+            milliseconds: 30_000,
+            ending: anchorNoon.addingTimeInterval(60),
+            timeZone: tz
+        )
+        let dayId = 20260615
+        XCTAssertEqual(journal.dailyDuration(forDayID: dayId), 90_000)
+        let rangeMap = journal.dailyDurations(from: 20260614, through: dayId)
+        XCTAssertEqual(rangeMap[dayId], 90_000)
+        XCTAssertNil(rangeMap[20260614])
     }
 }

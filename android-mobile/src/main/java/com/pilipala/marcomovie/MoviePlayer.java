@@ -5,6 +5,7 @@ import android.net.Uri;
 import android.os.Handler;
 import android.os.Looper;
 import android.view.Surface;
+
 import androidx.media3.common.C;
 import androidx.media3.common.MediaItem;
 import androidx.media3.common.MimeTypes;
@@ -17,10 +18,10 @@ import androidx.media3.datasource.okhttp.OkHttpDataSource;
 import androidx.media3.exoplayer.DefaultRenderersFactory;
 import androidx.media3.exoplayer.ExoPlayer;
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory;
+
 import okhttp3.ConnectionPool;
 import okhttp3.OkHttpClient;
-import java.io.InputStream;
-import java.net.HttpURLConnection;
+
 import java.net.URL;
 import java.util.Collections;
 import java.util.LinkedHashMap;
@@ -31,8 +32,10 @@ import java.util.concurrent.ExecutionException;
 import java.util.concurrent.FutureTask;
 import java.util.concurrent.TimeUnit;
 
-/** Small Media3 adapter for the app's existing TV controls. All player access is
- * marshalled to the main looper, including reads made by device instrumentation. */
+/**
+ * Small Media3 adapter for the app's existing TV controls. All player access is marshalled to the
+ * main looper, including reads made by device instrumentation.
+ */
 public class MoviePlayer {
     public interface OnPreparedListener {
         void onPrepared(MoviePlayer player);
@@ -135,6 +138,16 @@ public class MoviePlayer {
     /** Called by {@link VideoOutput} or Activity lifecycle when rendering visibility changes. */
     public void onSurfaceVisibilityChanged(boolean visible) {}
 
+    /** Returns {@code true} when live temporal motion frame interpolation is currently active. */
+    public boolean isMotionInterpolationActive() {
+        return false;
+    }
+
+    /** Returns active configured motion interpolation mode (0 = off). */
+    public int activeMotionInterpolationMode() {
+        return 0;
+    }
+
     private static volatile String sDefaultUserAgent = null;
     private static volatile OkHttpClient sharedMediaHttp;
     private static final long MEDIA_DNS_TTL_NANOS = TimeUnit.MINUTES.toNanos(5);
@@ -230,7 +243,8 @@ public class MoviePlayer {
                                             String hostKey =
                                                     hostname == null
                                                             ? ""
-                                                            : hostname.trim().toLowerCase(Locale.ROOT);
+                                                            : hostname.trim()
+                                                                    .toLowerCase(Locale.ROOT);
                                             long nowNanos = System.nanoTime();
                                             CachedDnsEntry cached =
                                                     hostKey.isEmpty()
@@ -302,6 +316,27 @@ public class MoviePlayer {
                                             }
                                             if (sysErr != null) throw sysErr;
                                             throw new java.net.UnknownHostException(hostname);
+                                        })
+                                .addNetworkInterceptor(
+                                        chain -> {
+                                            okhttp3.Request req = chain.request();
+                                            String urlStr = req.url().toString();
+                                            if (isBilibiliCdnUrl(urlStr)) {
+                                                okhttp3.Request.Builder rb = null;
+                                                String ref = req.header("Referer");
+                                                if (ref == null || ref.trim().isEmpty()) {
+                                                    rb = req.newBuilder();
+                                                    rb.header(
+                                                            "Referer", "https://www.bilibili.com/");
+                                                }
+                                                String ua = req.header("User-Agent");
+                                                if (isGenericAppUserAgent(ua)) {
+                                                    if (rb == null) rb = req.newBuilder();
+                                                    rb.header("User-Agent", BILI_BROWSER_UA);
+                                                }
+                                                if (rb != null) req = rb.build();
+                                            }
+                                            return chain.proceed(req);
                                         })
                                 .addInterceptor(
                                         chain -> {
@@ -390,6 +425,231 @@ public class MoviePlayer {
     private int preparation;
     private volatile RequestScope probeScope;
     private long prepareStarted, firstFrameMs = -1;
+    private long pendingInitialStartPositionMs = 0L;
+    private long appliedInitialStartPositionMs = 0L;
+    private final VideoStallWatchdog videoStallWatchdog = new VideoStallWatchdog();
+    private final FrozenPlaybackWatchdog frozenPlaybackWatchdog = new FrozenPlaybackWatchdog();
+
+    /**
+     * Pure-JVM frozen-clock watchdog detecting mid-playback stalls where Media3 remains in {@code
+     * STATE_READY} with {@code playWhenReady == true} (no buffering spinner), yet BOTH playback
+     * clock ({@code positionMs}) and video frame output freeze simultaneously (e.g. AudioTrack HAL
+     * underrun deadlock or high-bitrate 4K HDR sample queue interleave wedge).
+     *
+     * <p>Stage 1 ({@link #ACTION_MICRO_FLUSH}) flushes renderers in place at the exact current
+     * timestamp after 3 frozen ticks (~3s) so zero dialogue is skipped; Stage 2 ({@link
+     * #ACTION_FALLBACK}) escalates to decoder/engine fallback only if the same position stays
+     * wedged for another 5 ticks after flushing.
+     */
+    static final class FrozenPlaybackWatchdog {
+        static final int ACTION_NONE = 0;
+        static final int ACTION_MICRO_FLUSH = 1;
+        static final int ACTION_FALLBACK = 2;
+        static final int FREEZE_MICRO_FLUSH_TICKS = 3;
+        static final int FREEZE_FALLBACK_TICKS = 5;
+
+        private boolean baselineValid;
+        private int lastPositionMs;
+        private int lastRenderedFrames;
+        private int frozenTicks;
+        private boolean microFlushUsedNearSpot;
+        private int lastFlushedPositionMs = -1;
+        private long lastSampleElapsedMs = -1L;
+        private boolean tripped;
+
+        void reset() {
+            baselineValid = false;
+            lastPositionMs = 0;
+            lastRenderedFrames = 0;
+            frozenTicks = 0;
+            microFlushUsedNearSpot = false;
+            lastFlushedPositionMs = -1;
+            lastSampleElapsedMs = -1L;
+            tripped = false;
+        }
+
+        void clearBaseline() {
+            baselineValid = false;
+            frozenTicks = 0;
+            lastSampleElapsedMs = -1L;
+        }
+
+        int onTick(
+                boolean playing,
+                boolean buffering,
+                boolean foreground,
+                boolean isLive,
+                int positionMs,
+                int durationMs,
+                int renderedFrames) {
+            return onTick(
+                    playing,
+                    buffering,
+                    foreground,
+                    isLive,
+                    positionMs,
+                    durationMs,
+                    renderedFrames,
+                    1.0f,
+                    -1L);
+        }
+
+        int onTick(
+                boolean playing,
+                boolean buffering,
+                boolean foreground,
+                boolean isLive,
+                int positionMs,
+                int durationMs,
+                int renderedFrames,
+                float playbackSpeed,
+                long nowElapsedMs) {
+            if (tripped) return ACTION_NONE;
+            if (!playing || buffering || !foreground || isLive || positionMs < 0) {
+                clearBaseline();
+                return ACTION_NONE;
+            }
+            if (durationMs > 0 && positionMs >= Math.max(0, durationMs - 1500)) {
+                clearBaseline();
+                return ACTION_NONE;
+            }
+            if (!baselineValid) {
+                baselineValid = true;
+                lastPositionMs = positionMs;
+                lastRenderedFrames = renderedFrames;
+                frozenTicks = 0;
+                lastSampleElapsedMs = nowElapsedMs;
+                return ACTION_NONE;
+            }
+            if (nowElapsedMs >= 0L && lastSampleElapsedMs >= 0L) {
+                long dtWallMs = nowElapsedMs - lastSampleElapsedMs;
+                if (dtWallMs >= 0L && dtWallMs < 750L) {
+                    return ACTION_NONE;
+                }
+            }
+            lastSampleElapsedMs = nowElapsedMs;
+            int deltaPos = positionMs - lastPositionMs;
+            int deltaFrames = renderedFrames - lastRenderedFrames;
+            lastPositionMs = positionMs;
+            lastRenderedFrames = renderedFrames;
+
+            if (deltaPos < -250) {
+                frozenTicks = 0;
+                if (microFlushUsedNearSpot
+                        && Math.abs((long) positionMs - (long) lastFlushedPositionMs) >= 15_000L) {
+                    microFlushUsedNearSpot = false;
+                }
+                return ACTION_NONE;
+            }
+            float effSpeed =
+                    (Float.isNaN(playbackSpeed) || playbackSpeed <= 0f) ? 1.0f : playbackSpeed;
+            int minAdvanceMs = Math.max(25, Math.round(120f * Math.min(1.0f, effSpeed)));
+            if (deltaFrames > 0 || deltaPos > minAdvanceMs) {
+                frozenTicks = 0;
+                if (microFlushUsedNearSpot
+                        && ((positionMs - lastFlushedPositionMs) >= 2000
+                                || Math.abs((long) positionMs - (long) lastFlushedPositionMs)
+                                        >= 15_000L)) {
+                    microFlushUsedNearSpot = false;
+                }
+                return ACTION_NONE;
+            }
+
+            frozenTicks++;
+            boolean nearLastFlush =
+                    microFlushUsedNearSpot
+                            && lastFlushedPositionMs >= 0
+                            && Math.abs((long) positionMs - (long) lastFlushedPositionMs) < 15_000L
+                            && (positionMs - lastFlushedPositionMs) < 2000;
+            if (!nearLastFlush && frozenTicks >= FREEZE_MICRO_FLUSH_TICKS) {
+                microFlushUsedNearSpot = true;
+                lastFlushedPositionMs = positionMs;
+                clearBaseline();
+                return ACTION_MICRO_FLUSH;
+            }
+            if (nearLastFlush && frozenTicks >= FREEZE_FALLBACK_TICKS) {
+                tripped = true;
+                return ACTION_FALLBACK;
+            }
+            return ACTION_NONE;
+        }
+    }
+
+    /**
+     * Pure-JVM audio-advancing / zero-rendered-frames watchdog detecting silent hardware MediaCodec
+     * surface stalls (e.g. audio clock advancing &ge; 7s while video rendered frame delta stays 0).
+     */
+    static final class VideoStallWatchdog {
+        static final int STALL_ADVANCE_THRESHOLD_MS = 7_000;
+        static final int MAX_CONTINUOUS_STEP_MS = 12_000;
+
+        private boolean baselineValid;
+        private int lastPositionMs;
+        private int lastRenderedFrames;
+        private int accumulatedStallMs;
+        private boolean tripped;
+
+        void reset() {
+            baselineValid = false;
+            lastPositionMs = 0;
+            lastRenderedFrames = 0;
+            accumulatedStallMs = 0;
+            tripped = false;
+        }
+
+        void clearBaseline() {
+            baselineValid = false;
+            accumulatedStallMs = 0;
+        }
+
+        boolean onTick(
+                boolean playing,
+                boolean buffering,
+                boolean hasVideoTrack,
+                boolean foreground,
+                int positionMs,
+                int renderedFrames) {
+            if (tripped) return false;
+            if (!playing || buffering || !hasVideoTrack || !foreground || positionMs < 0) {
+                clearBaseline();
+                return false;
+            }
+            if (!baselineValid) {
+                baselineValid = true;
+                lastPositionMs = positionMs;
+                lastRenderedFrames = renderedFrames;
+                accumulatedStallMs = 0;
+                return false;
+            }
+            if (renderedFrames > lastRenderedFrames) {
+                lastPositionMs = positionMs;
+                lastRenderedFrames = renderedFrames;
+                accumulatedStallMs = 0;
+                return false;
+            }
+            int deltaPos = positionMs - lastPositionMs;
+            lastPositionMs = positionMs;
+            lastRenderedFrames = renderedFrames;
+            if (deltaPos < -250 || deltaPos > MAX_CONTINUOUS_STEP_MS) {
+                // Seek or large discontinuity — reset window without tripping.
+                accumulatedStallMs = 0;
+                return false;
+            }
+            if (deltaPos > 0) {
+                accumulatedStallMs += deltaPos;
+                if (accumulatedStallMs >= STALL_ADVANCE_THRESHOLD_MS) {
+                    tripped = true;
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        int accumulatedStallMsForTest() {
+            return accumulatedStallMs;
+        }
+    }
+
     private String lastError = "";
     private String videoDecoder = "", audioDecoder = "";
     private androidx.media3.exoplayer.upstream.DefaultAllocator loadAllocator;
@@ -478,8 +738,8 @@ public class MoviePlayer {
      * targetId} is set, matches EXCLUSIVELY by exact {@code targetId} (never falling back to label)
      * so stale same-label tracks stay in {@link MountDecision#WAIT}, requests {@link
      * MountDecision#SELECT_TARGET} when the target appears unselected, and fires {@link
-     * MountDecision#CONFIRMED_CLEAR_OVERLAY} strictly once after Media3 confirms {@code
-     * selected == true} for that exact target.
+     * MountDecision#CONFIRMED_CLEAR_OVERLAY} strictly once after Media3 confirms {@code selected ==
+     * true} for that exact target.
      */
     static MountReconcileResult reconcilePendingSubtitleMount(
             PendingSubtitleMount pending, java.util.List<SubtitleTrackProbe> textTracks) {
@@ -538,6 +798,7 @@ public class MoviePlayer {
     }
 
     private CueListener cueListener;
+    private boolean hasValidVideoSurface;
 
     public static MoviePlayer createIjk(Context context) {
         return new MoviePlayer(context, true, -1, true);
@@ -632,9 +893,21 @@ public class MoviePlayer {
                                 (android.app.ActivityManager)
                                         this.context.getSystemService(Context.ACTIVITY_SERVICE);
                         if (am != null) {
-                            memoryClassMb = am.getMemoryClass();
                             lowRamDevice =
                                     android.os.Build.VERSION.SDK_INT >= 19 && am.isLowRamDevice();
+                            boolean hasLargeHeap =
+                                    this.context.getApplicationInfo() != null
+                                            && (this.context.getApplicationInfo().flags
+                                                            & android.content.pm.ApplicationInfo
+                                                                    .FLAG_LARGE_HEAP)
+                                                    != 0;
+                            memoryClassMb =
+                                    resolveEffectiveMemoryClassMb(
+                                            am.getMemoryClass(),
+                                            am.getLargeMemoryClass(),
+                                            hasLargeHeap,
+                                            lowRamDevice,
+                                            Runtime.getRuntime().maxMemory());
                         }
                     } catch (Throwable ignored) {
                     }
@@ -645,463 +918,487 @@ public class MoviePlayer {
                             new androidx.media3.exoplayer.upstream.DefaultAllocator(
                                     true, C.DEFAULT_BUFFER_SEGMENT_SIZE);
                     targetBufferBytes = loadProfile.targetBufferBytes;
+                    boolean lowRamOrSmallHeap = lowRamDevice || memoryClassMb <= 128;
+                    int backBufferMs = lowRamOrSmallHeap ? 0 : 5_000;
                     exo =
                             new ExoPlayer.Builder(this.context, renderers)
                                     .setVideoChangeFrameRateStrategy(
                                             C.VIDEO_CHANGE_FRAME_RATE_STRATEGY_OFF)
+                                    .setReleaseTimeoutMs(450L)
                                     .setLoadControl(
-                                            new androidx.media3.exoplayer.DefaultLoadControl
-                                                            .Builder()
-                                                    .setAllocator(loadAllocator)
-                                                    .setBufferDurationsMs(
-                                                            loadProfile.minBufferMs,
-                                                            loadProfile.maxBufferMs,
-                                                            loadProfile.startBufferMs,
-                                                            loadProfile.rebufferMs)
-                                                    .setPrioritizeTimeOverSizeThresholds(
-                                                            loadProfile.prioritizeTimeOverSize)
-                                                    .setTargetBufferBytes(
-                                                            loadProfile.targetBufferBytes)
-                                                    .setBackBuffer(
-                                                            lowRamDevice || memoryClassMb <= 128
-                                                                    ? 0
-                                                                    : 15_000,
-                                                            true)
-                                                    .build())
+                                            new ResilientDefaultLoadControl(
+                                                    loadAllocator,
+                                                    loadProfile,
+                                                    backBufferMs,
+                                                    lowRamOrSmallHeap))
                                     .setLooper(Looper.getMainLooper())
                                     .build();
                     try {
-                    androidx.media3.exoplayer.trackselection.DefaultTrackSelector.Parameters.Builder
-                            trackParams =
-                                    new androidx.media3.exoplayer.trackselection
-                                                    .DefaultTrackSelector.Parameters.Builder(
-                                                    this.context)
-                                            .setExceedRendererCapabilitiesIfNecessary(true)
-                                            .setExceedVideoConstraintsIfNecessary(true)
-                                            .setExceedAudioConstraintsIfNecessary(true)
-                                            .setPreferredTextLanguages(
-                                                    "zh-Hans", "zh-CN", "zh", "zho", "chi",
-                                                    "zh-Hant", "zh-TW");
-                    android.content.SharedPreferences sp =
-                            this.context.getSharedPreferences(Prefs.FILE, 0);
-                    int audioPrefMode = sp.getInt(Prefs.AUDIO_TRACK_PREFERENCE, 0);
-                    if (audioPrefMode == SubtitlePreferenceStore.AUDIO_PREF_CHINESE) {
-                        trackParams.setPreferredAudioLanguages(
-                                "zh-Hans", "zh-CN", "zh", "zho", "chi", "cmn");
-                    }
-                    if (sp.getBoolean(Prefs.PREFER_AAC, false))
-                        trackParams.setPreferredAudioMimeTypes(MimeTypes.AUDIO_AAC);
-                    if (!this.ijkMode && sp.getBoolean(Prefs.TUNNELED_PLAYBACK, false))
-                        trackParams.setTunnelingEnabled(true);
-                    exo.setTrackSelectionParameters(trackParams.build());
-                    exo.addAnalyticsListener(
-                            new androidx.media3.exoplayer.analytics.AnalyticsListener() {
-                                @Override
-                                public void onVideoDecoderInitialized(
-                                        EventTime time,
-                                        String name,
-                                        long completed,
-                                        long duration) {
-                                    videoDecoder = name;
-                                }
-
-                                @Override
-                                public void onVideoDecoderReleased(EventTime time, String name) {
-                                    if (name != null && name.equals(videoDecoder)) {
-                                        videoDecoder = "";
+                        androidx.media3.exoplayer.trackselection.DefaultTrackSelector.Parameters
+                                        .Builder
+                                trackParams =
+                                        new androidx.media3.exoplayer.trackselection
+                                                        .DefaultTrackSelector.Parameters.Builder(
+                                                        this.context)
+                                                .clearViewportSizeConstraints()
+                                                .clearVideoSizeConstraints()
+                                                .setForceHighestSupportedBitrate(true)
+                                                .setExceedRendererCapabilitiesIfNecessary(true)
+                                                .setExceedVideoConstraintsIfNecessary(true)
+                                                .setExceedAudioConstraintsIfNecessary(true)
+                                                .setPreferredTextLanguages(
+                                                        "zh-Hans", "zh-CN", "zh", "zho", "chi",
+                                                        "zh-Hant", "zh-TW");
+                        android.content.SharedPreferences sp =
+                                this.context.getSharedPreferences(Prefs.FILE, 0);
+                        int audioPrefMode = sp.getInt(Prefs.AUDIO_TRACK_PREFERENCE, 0);
+                        if (audioPrefMode == SubtitlePreferenceStore.AUDIO_PREF_CHINESE) {
+                            trackParams.setPreferredAudioLanguages(
+                                    "zh-Hans", "zh-CN", "zh", "zho", "chi", "cmn");
+                        }
+                        if (sp.getBoolean(Prefs.PREFER_AAC, false))
+                            trackParams.setPreferredAudioMimeTypes(MimeTypes.AUDIO_AAC);
+                        if (!this.ijkMode && sp.getBoolean(Prefs.TUNNELED_PLAYBACK, false))
+                            trackParams.setTunnelingEnabled(true);
+                        exo.setTrackSelectionParameters(trackParams.build());
+                        exo.addAnalyticsListener(
+                                new androidx.media3.exoplayer.analytics.AnalyticsListener() {
+                                    @Override
+                                    public void onVideoDecoderInitialized(
+                                            EventTime time,
+                                            String name,
+                                            long completed,
+                                            long duration) {
+                                        videoDecoder = name;
                                     }
-                                }
 
-                                @Override
-                                public void onAudioDecoderInitialized(
-                                        EventTime time,
-                                        String name,
-                                        long completed,
-                                        long duration) {
-                                    audioDecoder = name;
-                                }
-
-                                @Override
-                                public void onAudioDecoderReleased(EventTime time, String name) {
-                                    if (name != null && name.equals(audioDecoder)) {
-                                        audioDecoder = "";
-                                    }
-                                }
-
-                                @Override
-                                public void onVideoInputFormatChanged(
-                                        EventTime time,
-                                        androidx.media3.common.Format format,
-                                        androidx.media3.exoplayer.DecoderReuseEvaluation eval) {
-                                    if (format != null) {
-                                        selectedSourceVideoFormat = format;
-                                    }
-                                }
-
-                                @Override
-                                public void onAudioTrackInitialized(
-                                        EventTime time,
-                                        androidx.media3.exoplayer.audio.AudioSink.AudioTrackConfig
-                                                config) {
-                                    if (config != null) {
-                                        audioOutEncoding = config.encoding;
-                                        audioOutSampleRate = config.sampleRate;
-                                        audioOutChannels =
-                                                Integer.bitCount(config.channelConfig & ~0x03);
-                                        audioOutOffload = config.offload;
-                                        audioOutTunneling = config.tunneling;
-                                        audioOutBufferSize = config.bufferSize;
-                                    }
-                                }
-
-                                @Override
-                                public void onAudioTrackReleased(
-                                        EventTime time,
-                                        androidx.media3.exoplayer.audio.AudioSink.AudioTrackConfig
-                                                config) {
-                                    audioOutEncoding = -1;
-                                    audioOutSampleRate = -1;
-                                    audioOutChannels = -1;
-                                    audioOutOffload = false;
-                                    audioOutTunneling = false;
-                                    audioOutBufferSize = -1;
-                                }
-
-                                @Override
-                                public void onVideoFrameProcessingOffset(
-                                        EventTime time,
-                                        long totalProcessingOffsetUs,
-                                        int frameCount) {
-                                    if (frameCount > 0) {
-                                        lastVideoOffsetUs = totalProcessingOffsetUs;
-                                        lastVideoOffsetFrames = frameCount;
-                                    }
-                                }
-
-                                @Override
-                                public void onBandwidthEstimate(
-                                        EventTime time,
-                                        int totalLoadTimeMs,
-                                        long totalBytesLoaded,
-                                        long bitrateEstimate) {
-                                    if (bitrateEstimate > 0L) {
-                                        liveBandwidthEstimateBps = bitrateEstimate;
-                                    }
-                                }
-
-                                @Override
-                                public void onRenderedFirstFrame(
-                                        EventTime time, Object output, long renderTimeMs) {
-                                    firstFrameMs =
-                                            android.os.SystemClock.elapsedRealtime()
-                                                    - prepareStarted;
-                                    notifyCurrentVideoSizeIfValid();
-                                }
-                            });
-                    exo.addListener(
-                            new Player.Listener() {
-                                @Override
-                                public void onPositionDiscontinuity(
-                                        Player.PositionInfo oldPosition,
-                                        Player.PositionInfo newPosition,
-                                        int reason) {
-                                    if (!released
-                                            && (reason == Player.DISCONTINUITY_REASON_SEEK
-                                                    || reason
-                                                            == Player
-                                                                    .DISCONTINUITY_REASON_SEEK_ADJUSTMENT))
-                                        observeSeekPosition(newPosition.positionMs);
-                                }
-
-                                @Override
-                                public void onPlaybackStateChanged(int state) {
-                                    if (released) return;
-                                    notifyBufferingChanged(state == Player.STATE_BUFFERING);
-                                    if (state == Player.STATE_READY && !unsupportedVideo) {
-                                        if (!readySent) {
-                                            readySent = true;
-                                            notifyCurrentVideoSizeIfValid();
-                                            if (preparedListener != null)
-                                                preparedListener.onPrepared(MoviePlayer.this);
+                                    @Override
+                                    public void onVideoDecoderReleased(
+                                            EventTime time, String name) {
+                                        if (name != null && name.equals(videoDecoder)) {
+                                            videoDecoder = "";
                                         }
-                                        // If a pending subtitle mount failed to prepare (e.g.
-                                        // suppressed prepare error on dead URL/file), STATE_READY
-                                        // proves MergingMediaPeriod finished without that target
-                                        // track; release the pending mount so listeners never wedge.
-                                        if (pendingSubtitleMount != null && exo != null) {
-                                            boolean foundTarget = false;
-                                            boolean anyText = false;
-                                            String wantId = pendingSubtitleMount.targetId;
-                                            for (androidx.media3.common.Tracks.Group g :
-                                                    exo.getCurrentTracks().getGroups()) {
-                                                if (g.getType() != C.TRACK_TYPE_TEXT
-                                                        || g.length == 0) continue;
-                                                anyText = true;
-                                                for (int ti = 0; ti < g.length; ti++) {
-                                                    androidx.media3.common.Format tf =
-                                                            g.getTrackFormat(ti);
-                                                    if (tf != null
-                                                            && !wantId.isEmpty()
-                                                            && wantId.equals(tf.id)
-                                                            && g.isTrackSupported(ti)) {
-                                                        foundTarget = true;
-                                                        break;
+                                    }
+
+                                    @Override
+                                    public void onAudioDecoderInitialized(
+                                            EventTime time,
+                                            String name,
+                                            long completed,
+                                            long duration) {
+                                        audioDecoder = name;
+                                    }
+
+                                    @Override
+                                    public void onAudioDecoderReleased(
+                                            EventTime time, String name) {
+                                        if (name != null && name.equals(audioDecoder)) {
+                                            audioDecoder = "";
+                                        }
+                                    }
+
+                                    @Override
+                                    public void onVideoInputFormatChanged(
+                                            EventTime time,
+                                            androidx.media3.common.Format format,
+                                            androidx.media3.exoplayer.DecoderReuseEvaluation eval) {
+                                        if (format != null) {
+                                            selectedSourceVideoFormat = format;
+                                        }
+                                    }
+
+                                    @Override
+                                    public void onAudioTrackInitialized(
+                                            EventTime time,
+                                            androidx.media3.exoplayer.audio.AudioSink
+                                                            .AudioTrackConfig
+                                                    config) {
+                                        if (config != null) {
+                                            audioOutEncoding = config.encoding;
+                                            audioOutSampleRate = config.sampleRate;
+                                            audioOutChannels =
+                                                    Integer.bitCount(config.channelConfig & ~0x03);
+                                            audioOutOffload = config.offload;
+                                            audioOutTunneling = config.tunneling;
+                                            audioOutBufferSize = config.bufferSize;
+                                        }
+                                    }
+
+                                    @Override
+                                    public void onAudioTrackReleased(
+                                            EventTime time,
+                                            androidx.media3.exoplayer.audio.AudioSink
+                                                            .AudioTrackConfig
+                                                    config) {
+                                        audioOutEncoding = -1;
+                                        audioOutSampleRate = -1;
+                                        audioOutChannels = -1;
+                                        audioOutOffload = false;
+                                        audioOutTunneling = false;
+                                        audioOutBufferSize = -1;
+                                    }
+
+                                    @Override
+                                    public void onVideoFrameProcessingOffset(
+                                            EventTime time,
+                                            long totalProcessingOffsetUs,
+                                            int frameCount) {
+                                        if (frameCount > 0) {
+                                            lastVideoOffsetUs = totalProcessingOffsetUs;
+                                            lastVideoOffsetFrames = frameCount;
+                                        }
+                                    }
+
+                                    @Override
+                                    public void onBandwidthEstimate(
+                                            EventTime time,
+                                            int totalLoadTimeMs,
+                                            long totalBytesLoaded,
+                                            long bitrateEstimate) {
+                                        if (bitrateEstimate > 0L) {
+                                            liveBandwidthEstimateBps = bitrateEstimate;
+                                        }
+                                    }
+
+                                    @Override
+                                    public void onRenderedFirstFrame(
+                                            EventTime time, Object output, long renderTimeMs) {
+                                        firstFrameMs =
+                                                android.os.SystemClock.elapsedRealtime()
+                                                        - prepareStarted;
+                                        notifyCurrentVideoSizeIfValid();
+                                    }
+                                });
+                        exo.addListener(
+                                new Player.Listener() {
+                                    @Override
+                                    public void onPositionDiscontinuity(
+                                            Player.PositionInfo oldPosition,
+                                            Player.PositionInfo newPosition,
+                                            int reason) {
+                                        if (!released
+                                                && (reason == Player.DISCONTINUITY_REASON_SEEK
+                                                        || reason
+                                                                == Player
+                                                                        .DISCONTINUITY_REASON_SEEK_ADJUSTMENT))
+                                            observeSeekPosition(newPosition.positionMs);
+                                    }
+
+                                    @Override
+                                    public void onPlaybackStateChanged(int state) {
+                                        if (released) return;
+                                        notifyBufferingChanged(state == Player.STATE_BUFFERING);
+                                        if (state == Player.STATE_READY && !unsupportedVideo) {
+                                            if (!readySent
+                                                    && appliedInitialStartPositionMs > 0L
+                                                    && exo != null) {
+                                                long liveDur = exo.getDuration();
+                                                if (liveDur > 0L
+                                                        && liveDur != C.TIME_UNSET
+                                                        && appliedInitialStartPositionMs
+                                                                >= Math.max(
+                                                                        1000L, liveDur - 1000L)) {
+                                                    appliedInitialStartPositionMs = 0L;
+                                                    exo.seekTo(0L);
+                                                }
+                                            }
+                                            if (!readySent) {
+                                                readySent = true;
+                                                notifyCurrentVideoSizeIfValid();
+                                                if (preparedListener != null)
+                                                    preparedListener.onPrepared(MoviePlayer.this);
+                                            }
+                                            // If a pending subtitle mount failed to prepare (e.g.
+                                            // suppressed prepare error on dead URL/file),
+                                            // STATE_READY
+                                            // proves MergingMediaPeriod finished without that
+                                            // target
+                                            // track; release the pending mount so listeners never
+                                            // wedge.
+                                            if (pendingSubtitleMount != null && exo != null) {
+                                                boolean foundTarget = false;
+                                                boolean anyText = false;
+                                                String wantId = pendingSubtitleMount.targetId;
+                                                for (androidx.media3.common.Tracks.Group g :
+                                                        exo.getCurrentTracks().getGroups()) {
+                                                    if (g.getType() != C.TRACK_TYPE_TEXT
+                                                            || g.length == 0) continue;
+                                                    anyText = true;
+                                                    for (int ti = 0; ti < g.length; ti++) {
+                                                        androidx.media3.common.Format tf =
+                                                                g.getTrackFormat(ti);
+                                                        if (tf != null
+                                                                && !wantId.isEmpty()
+                                                                && wantId.equals(tf.id)
+                                                                && g.isTrackSupported(ti)) {
+                                                            foundTarget = true;
+                                                            break;
+                                                        }
+                                                    }
+                                                }
+                                                if (!foundTarget) {
+                                                    pendingSubtitleMount.completed = true;
+                                                    pendingSubtitleMount = null;
+                                                    if (anyText
+                                                            && textTracksChangedListener != null) {
+                                                        textTracksChangedListener
+                                                                .onTextTracksChanged();
                                                     }
                                                 }
                                             }
-                                            if (!foundTarget) {
-                                                pendingSubtitleMount.completed = true;
-                                                pendingSubtitleMount = null;
-                                                if (anyText && textTracksChangedListener != null) {
-                                                    textTracksChangedListener.onTextTracksChanged();
-                                                }
-                                            }
-                                        }
-                                    } else if (state == Player.STATE_ENDED
-                                            && completionListener != null)
-                                        completionListener.onCompletion(MoviePlayer.this);
-                                }
+                                        } else if (state == Player.STATE_ENDED
+                                                && completionListener != null)
+                                            completionListener.onCompletion(MoviePlayer.this);
+                                    }
 
-                                @Override
-                                public void onTracksChanged(androidx.media3.common.Tracks tracks) {
-                                    boolean video = false,
-                                            supported = false,
-                                            hasText = false,
-                                            hasAudio = false;
-                                    boolean detectedHdr = false, detectedDvP5 = false;
-                                    java.util.List<androidx.media3.common.Tracks.Group> textGroups =
-                                            new java.util.ArrayList<>();
-                                    java.util.List<SubtitleTrackProbe> textProbes =
-                                            new java.util.ArrayList<>();
-                                    for (androidx.media3.common.Tracks.Group group :
-                                            tracks.getGroups())
-                                        if (group.getType() == C.TRACK_TYPE_TEXT
-                                                && group.length > 0) {
-                                            hasText = true;
-                                            int gIdx = textGroups.size();
-                                            textGroups.add(group);
-                                            for (int ti = 0; ti < group.length; ti++) {
-                                                androidx.media3.common.Format tf =
-                                                        group.getTrackFormat(ti);
-                                                textProbes.add(
-                                                        new SubtitleTrackProbe(
-                                                                gIdx,
-                                                                ti,
-                                                                tf != null ? tf.id : "",
-                                                                tf != null ? tf.label : "",
-                                                                group.isTrackSupported(ti),
-                                                                group.isTrackSelected(ti)));
-                                            }
-                                        } else if (group.getType() == C.TRACK_TYPE_AUDIO
-                                                && group.length > 0) {
-                                            hasAudio = true;
-                                        } else if (group.getType() == C.TRACK_TYPE_VIDEO) {
-                                            video = true;
-                                            supported |=
-                                                    group.isSupported(true) || group.isSelected();
-                                            for (int i = 0; i < group.length; i++) {
-                                                androidx.media3.common.Format f =
-                                                        group.getTrackFormat(i);
-                                                if (DecoderRenderersFactory.isDolbyVisionProfile5(
-                                                        f)) {
-                                                    detectedDvP5 = true;
+                                    @Override
+                                    public void onTracksChanged(
+                                            androidx.media3.common.Tracks tracks) {
+                                        boolean video = false,
+                                                supported = false,
+                                                hasText = false,
+                                                hasAudio = false;
+                                        boolean detectedHdr = false, detectedDvP5 = false;
+                                        java.util.List<androidx.media3.common.Tracks.Group>
+                                                textGroups = new java.util.ArrayList<>();
+                                        java.util.List<SubtitleTrackProbe> textProbes =
+                                                new java.util.ArrayList<>();
+                                        for (androidx.media3.common.Tracks.Group group :
+                                                tracks.getGroups())
+                                            if (group.getType() == C.TRACK_TYPE_TEXT
+                                                    && group.length > 0) {
+                                                hasText = true;
+                                                int gIdx = textGroups.size();
+                                                textGroups.add(group);
+                                                for (int ti = 0; ti < group.length; ti++) {
+                                                    androidx.media3.common.Format tf =
+                                                            group.getTrackFormat(ti);
+                                                    textProbes.add(
+                                                            new SubtitleTrackProbe(
+                                                                    gIdx,
+                                                                    ti,
+                                                                    tf != null ? tf.id : "",
+                                                                    tf != null ? tf.label : "",
+                                                                    group.isTrackSupported(ti),
+                                                                    group.isTrackSelected(ti)));
                                                 }
-                                                if (group.isTrackSelected(i)
-                                                        && (androidx.media3.common.ColorInfo
-                                                                        .isTransferHdr(f.colorInfo)
-                                                                || MimeTypes.VIDEO_DOLBY_VISION
-                                                                        .equals(
-                                                                                f.sampleMimeType))) {
-                                                    detectedHdr = true;
+                                            } else if (group.getType() == C.TRACK_TYPE_AUDIO
+                                                    && group.length > 0) {
+                                                hasAudio = true;
+                                            } else if (group.getType() == C.TRACK_TYPE_VIDEO) {
+                                                video = true;
+                                                supported |=
+                                                        group.isSupported(true)
+                                                                || group.isSelected();
+                                                for (int i = 0; i < group.length; i++) {
+                                                    androidx.media3.common.Format f =
+                                                            group.getTrackFormat(i);
+                                                    if (DecoderRenderersFactory
+                                                            .isDolbyVisionProfile5(f)) {
+                                                        detectedDvP5 = true;
+                                                    }
+                                                    if (group.isTrackSelected(i)
+                                                            && (androidx.media3.common.ColorInfo
+                                                                            .isTransferHdr(
+                                                                                    f.colorInfo)
+                                                                    || MimeTypes.VIDEO_DOLBY_VISION
+                                                                            .equals(
+                                                                                    f.sampleMimeType))) {
+                                                        detectedHdr = true;
+                                                    }
+                                                }
+                                            }
+                                        boolean pendingMountInFlight = false;
+                                        if (hasText && pendingSubtitleMount != null) {
+                                            PendingSubtitleMount pm = pendingSubtitleMount;
+                                            MountReconcileResult rec =
+                                                    reconcilePendingSubtitleMount(pm, textProbes);
+                                            if (rec.decision == MountDecision.SELECT_TARGET
+                                                    && rec.groupIndex >= 0
+                                                    && rec.groupIndex < textGroups.size()
+                                                    && exo != null) {
+                                                androidx.media3.common.Tracks.Group targetGroup =
+                                                        textGroups.get(rec.groupIndex);
+                                                androidx.media3.common.TrackSelectionParameters
+                                                                .Builder
+                                                        tb =
+                                                                exo.getTrackSelectionParameters()
+                                                                        .buildUpon()
+                                                                        .clearOverridesOfType(
+                                                                                C.TRACK_TYPE_TEXT)
+                                                                        .setTrackTypeDisabled(
+                                                                                C.TRACK_TYPE_TEXT,
+                                                                                false)
+                                                                        .addOverride(
+                                                                                new androidx.media3
+                                                                                        .common
+                                                                                        .TrackSelectionOverride(
+                                                                                        targetGroup
+                                                                                                .getMediaTrackGroup(),
+                                                                                        rec.trackIndex));
+                                                exo.setTrackSelectionParameters(tb.build());
+                                                pendingMountInFlight = true;
+                                            } else if (rec.decision
+                                                    == MountDecision.CONFIRMED_CLEAR_OVERLAY) {
+                                                pendingSubtitleMount = null;
+                                                if (pm.onMounted != null && !pm.cancelled) {
+                                                    pm.onMounted.run();
+                                                }
+                                            } else if (rec.decision
+                                                    == MountDecision.FAILED_GIVE_UP) {
+                                                pendingSubtitleMount = null;
+                                            } else {
+                                                pendingMountInFlight = true;
+                                            }
+                                        }
+                                        if (hasText
+                                                && !pendingMountInFlight
+                                                && textTracksChangedListener != null) {
+                                            textTracksChangedListener.onTextTracksChanged();
+                                        }
+                                        if (hasAudio && audioTracksChangedListener != null) {
+                                            audioTracksChangedListener.onAudioTracksChanged();
+                                        }
+                                        if (hdrVideo != detectedHdr) {
+                                            hdrVideo = detectedHdr;
+                                            if (hdrChangedListener != null) {
+                                                hdrChangedListener.onHdrChanged(hdrVideo);
+                                            }
+                                        }
+                                        if (video && !supported && !unsupportedVideo) {
+                                            unsupportedVideo = true;
+                                            unsupportedDvProfile5 = detectedDvP5;
+                                            lastError = "ERROR_CODE_DECODING_FORMAT_UNSUPPORTED";
+                                            lastErrorTrack = C.TRACK_TYPE_VIDEO;
+                                            exo.pause();
+                                            if (errorListener != null)
+                                                errorListener.onError(
+                                                        MoviePlayer.this,
+                                                        PlaybackException
+                                                                .ERROR_CODE_DECODING_FORMAT_UNSUPPORTED,
+                                                        0);
+                                        }
+                                    }
+
+                                    @Override
+                                    public void onVideoSizeChanged(VideoSize size) {
+                                        if (!released && sizeListener != null) {
+                                            int[] dims =
+                                                    VideoAspectPolicy.effectiveDisplaySize(
+                                                            size.width,
+                                                            size.height,
+                                                            size.pixelWidthHeightRatio,
+                                                            size.unappliedRotationDegrees);
+                                            sizeListener.onVideoSizeChanged(
+                                                    MoviePlayer.this, dims[0], dims[1]);
+                                        }
+                                    }
+
+                                    @Override
+                                    public void onPlayerError(PlaybackException error) {
+                                        if (released) return;
+                                        if (!hlsFallbackAttempted
+                                                && uri != null
+                                                && mediaSourceFactory != null) {
+                                            String scheme = uri.getScheme();
+                                            if ("http".equalsIgnoreCase(scheme)
+                                                    || "https".equalsIgnoreCase(scheme)) {
+                                                String epName =
+                                                        options != null
+                                                                ? options.optString(
+                                                                        "_episodeName", "")
+                                                                : "";
+                                                if ((error.errorCode
+                                                                        == PlaybackException
+                                                                                .ERROR_CODE_PARSING_CONTAINER_UNSUPPORTED
+                                                                || error.errorCode
+                                                                        == PlaybackException
+                                                                                .ERROR_CODE_PARSING_CONTAINER_MALFORMED)
+                                                        && shouldRetryAsHlsFallback(
+                                                                mediaMime, epName, uri)) {
+                                                    hlsFallbackAttempted = true;
+                                                    mediaMime = MimeTypes.APPLICATION_M3U8;
+                                                    try {
+                                                        exo.setMediaSource(playbackSource(uri));
+                                                        exo.prepare();
+                                                        return;
+                                                    } catch (Exception ignored) {
+                                                    }
+                                                } else if ((ijkMode
+                                                                || options.optBoolean(
+                                                                        "live", false))
+                                                        && MimeTypes.APPLICATION_M3U8
+                                                                .equalsIgnoreCase(mediaMime)
+                                                        && (error.errorCode
+                                                                        == PlaybackException
+                                                                                .ERROR_CODE_PARSING_MANIFEST_MALFORMED
+                                                                || error.errorCode
+                                                                        == PlaybackException
+                                                                                .ERROR_CODE_PARSING_CONTAINER_MALFORMED)) {
+                                                    hlsFallbackAttempted = true;
+                                                    mediaMime = null;
+                                                    try {
+                                                        exo.setMediaSource(playbackSource(uri));
+                                                        exo.prepare();
+                                                        return;
+                                                    } catch (Exception ignored) {
+                                                    }
                                                 }
                                             }
                                         }
-                                    boolean pendingMountInFlight = false;
-                                    if (hasText && pendingSubtitleMount != null) {
-                                        PendingSubtitleMount pm = pendingSubtitleMount;
-                                        MountReconcileResult rec =
-                                                reconcilePendingSubtitleMount(pm, textProbes);
-                                        if (rec.decision == MountDecision.SELECT_TARGET
-                                                && rec.groupIndex >= 0
-                                                && rec.groupIndex < textGroups.size()
-                                                && exo != null) {
-                                            androidx.media3.common.Tracks.Group targetGroup =
-                                                    textGroups.get(rec.groupIndex);
-                                            androidx.media3.common.TrackSelectionParameters.Builder
-                                                    tb =
-                                                            exo.getTrackSelectionParameters()
-                                                                    .buildUpon()
-                                                                    .clearOverridesOfType(
-                                                                            C.TRACK_TYPE_TEXT)
-                                                                    .setTrackTypeDisabled(
-                                                                            C.TRACK_TYPE_TEXT,
-                                                                            false)
-                                                                    .addOverride(
-                                                                            new androidx.media3
-                                                                                    .common
-                                                                                    .TrackSelectionOverride(
-                                                                                    targetGroup
-                                                                                            .getMediaTrackGroup(),
-                                                                                    rec.trackIndex));
-                                            exo.setTrackSelectionParameters(tb.build());
-                                            pendingMountInFlight = true;
-                                        } else if (rec.decision
-                                                == MountDecision.CONFIRMED_CLEAR_OVERLAY) {
-                                            pendingSubtitleMount = null;
-                                            if (pm.onMounted != null && !pm.cancelled) {
-                                                pm.onMounted.run();
+                                        lastError = error.getErrorCodeName();
+                                        lastErrorTrack =
+                                                error
+                                                                instanceof
+                                                                androidx.media3.exoplayer
+                                                                        .ExoPlaybackException
+                                                        ? (((androidx.media3.exoplayer
+                                                                                                .ExoPlaybackException)
+                                                                                        error)
+                                                                                .rendererFormat
+                                                                        == null
+                                                                ? C.TRACK_TYPE_UNKNOWN
+                                                                : MimeTypes.getTrackType(
+                                                                        ((androidx.media3.exoplayer
+                                                                                                .ExoPlaybackException)
+                                                                                        error)
+                                                                                .rendererFormat
+                                                                                .sampleMimeType))
+                                                        : C.TRACK_TYPE_UNKNOWN;
+                                        lastHttpStatus = 0;
+                                        for (Throwable cause = error;
+                                                cause != null;
+                                                cause = cause.getCause())
+                                            if (cause
+                                                    instanceof
+                                                    androidx.media3.datasource.HttpDataSource
+                                                            .InvalidResponseCodeException) {
+                                                lastHttpStatus =
+                                                        ((androidx.media3.datasource.HttpDataSource
+                                                                                .InvalidResponseCodeException)
+                                                                        cause)
+                                                                .responseCode;
+                                                break;
                                             }
-                                        } else if (rec.decision == MountDecision.FAILED_GIVE_UP) {
-                                            pendingSubtitleMount = null;
-                                        } else {
-                                            pendingMountInFlight = true;
-                                        }
-                                    }
-                                    if (hasText
-                                            && !pendingMountInFlight
-                                            && textTracksChangedListener != null) {
-                                        textTracksChangedListener.onTextTracksChanged();
-                                    }
-                                    if (hasAudio && audioTracksChangedListener != null) {
-                                        audioTracksChangedListener.onAudioTracksChanged();
-                                    }
-                                    if (hdrVideo != detectedHdr) {
-                                        hdrVideo = detectedHdr;
-                                        if (hdrChangedListener != null) {
-                                            hdrChangedListener.onHdrChanged(hdrVideo);
-                                        }
-                                    }
-                                    if (video && !supported && !unsupportedVideo) {
-                                        unsupportedVideo = true;
-                                        unsupportedDvProfile5 = detectedDvP5;
-                                        lastError = "ERROR_CODE_DECODING_FORMAT_UNSUPPORTED";
-                                        lastErrorTrack = C.TRACK_TYPE_VIDEO;
-                                        exo.pause();
                                         if (errorListener != null)
                                             errorListener.onError(
-                                                    MoviePlayer.this,
-                                                    PlaybackException
-                                                            .ERROR_CODE_DECODING_FORMAT_UNSUPPORTED,
-                                                    0);
+                                                    MoviePlayer.this, error.errorCode, 0);
                                     }
-                                }
 
-                                @Override
-                                public void onVideoSizeChanged(VideoSize size) {
-                                    if (!released && sizeListener != null) {
-                                        int[] dims =
-                                                VideoAspectPolicy.effectiveDisplaySize(
-                                                        size.width,
-                                                        size.height,
-                                                        size.pixelWidthHeightRatio,
-                                                        size.unappliedRotationDegrees);
-                                        sizeListener.onVideoSizeChanged(
-                                                MoviePlayer.this, dims[0], dims[1]);
-                                    }
-                                }
-
-                                @Override
-                                public void onPlayerError(PlaybackException error) {
-                                    if (released) return;
-                                    if (!hlsFallbackAttempted
-                                            && uri != null
-                                            && mediaSourceFactory != null) {
-                                        String scheme = uri.getScheme();
-                                        if ("http".equalsIgnoreCase(scheme)
-                                                || "https".equalsIgnoreCase(scheme)) {
-                                            String epName =
-                                                    options != null
-                                                            ? options.optString("_episodeName", "")
-                                                            : "";
-                                            if ((error.errorCode
-                                                                    == PlaybackException
-                                                                            .ERROR_CODE_PARSING_CONTAINER_UNSUPPORTED
-                                                            || error.errorCode
-                                                                    == PlaybackException
-                                                                            .ERROR_CODE_PARSING_CONTAINER_MALFORMED)
-                                                    && shouldRetryAsHlsFallback(
-                                                            mediaMime, epName, uri)) {
-                                                hlsFallbackAttempted = true;
-                                                mediaMime = MimeTypes.APPLICATION_M3U8;
-                                                try {
-                                                    exo.setMediaSource(playbackSource(uri));
-                                                    exo.prepare();
-                                                    return;
-                                                } catch (Exception ignored) {
+                                    @Override
+                                    public void onCues(androidx.media3.common.text.CueGroup group) {
+                                        if (cueListener != null) cueListener.cues(group);
+                                        if (subtitleListener != null) {
+                                            StringBuilder text = new StringBuilder();
+                                            for (androidx.media3.common.text.Cue cue : group.cues)
+                                                if (cue.text != null) {
+                                                    if (text.length() > 0) text.append('\n');
+                                                    text.append(cue.text);
                                                 }
-                                            } else if ((ijkMode
-                                                            || options.optBoolean("live", false))
-                                                    && MimeTypes.APPLICATION_M3U8.equalsIgnoreCase(
-                                                            mediaMime)
-                                                    && (error.errorCode
-                                                                    == PlaybackException
-                                                                            .ERROR_CODE_PARSING_MANIFEST_MALFORMED
-                                                            || error.errorCode
-                                                                    == PlaybackException
-                                                                            .ERROR_CODE_PARSING_CONTAINER_MALFORMED)) {
-                                                hlsFallbackAttempted = true;
-                                                mediaMime = null;
-                                                try {
-                                                    exo.setMediaSource(playbackSource(uri));
-                                                    exo.prepare();
-                                                    return;
-                                                } catch (Exception ignored) {
-                                                }
-                                            }
+                                            subtitleListener.text(text);
                                         }
                                     }
-                                    lastError = error.getErrorCodeName();
-                                    lastErrorTrack =
-                                            error
-                                                            instanceof
-                                                            androidx.media3.exoplayer
-                                                                    .ExoPlaybackException
-                                                    ? (((androidx.media3.exoplayer
-                                                                                            .ExoPlaybackException)
-                                                                                    error)
-                                                                            .rendererFormat
-                                                                    == null
-                                                            ? C.TRACK_TYPE_UNKNOWN
-                                                            : MimeTypes.getTrackType(
-                                                                    ((androidx.media3.exoplayer
-                                                                                            .ExoPlaybackException)
-                                                                                    error)
-                                                                            .rendererFormat
-                                                                            .sampleMimeType))
-                                                    : C.TRACK_TYPE_UNKNOWN;
-                                    lastHttpStatus = 0;
-                                    for (Throwable cause = error;
-                                            cause != null;
-                                            cause = cause.getCause())
-                                        if (cause
-                                                instanceof
-                                                androidx.media3.datasource.HttpDataSource
-                                                        .InvalidResponseCodeException) {
-                                            lastHttpStatus =
-                                                    ((androidx.media3.datasource.HttpDataSource
-                                                                            .InvalidResponseCodeException)
-                                                                    cause)
-                                                            .responseCode;
-                                            break;
-                                        }
-                                    if (errorListener != null)
-                                        errorListener.onError(MoviePlayer.this, error.errorCode, 0);
-                                }
-
-                                @Override
-                                public void onCues(androidx.media3.common.text.CueGroup group) {
-                                    if (cueListener != null) cueListener.cues(group);
-                                    if (subtitleListener != null) {
-                                        StringBuilder text = new StringBuilder();
-                                        for (androidx.media3.common.text.Cue cue : group.cues)
-                                            if (cue.text != null) {
-                                                if (text.length() > 0) text.append('\n');
-                                                text.append(cue.text);
-                                            }
-                                        subtitleListener.text(text);
-                                    }
-                                }
-                            });
+                                });
                     } catch (Throwable initErr) {
                         try {
                             exo.release();
@@ -1185,6 +1482,9 @@ public class MoviePlayer {
         onMain(
                 () -> {
                     check();
+                    hasValidVideoSurface = surface != null && surface.isValid();
+                    frozenPlaybackWatchdog.clearBaseline();
+                    videoStallWatchdog.clearBaseline();
                     exo.setVideoSurface(surface);
                     return null;
                 });
@@ -1364,89 +1664,146 @@ public class MoviePlayer {
                 address != null ? address.getHost() : null, sourceHeaders);
     }
 
+    public boolean isStandardMedia3Engine() {
+        return exo != null && !ijkMode && !released;
+    }
+
+    public long getAppliedInitialStartPositionMs() {
+        return appliedInitialStartPositionMs;
+    }
+
+    /**
+     * Zero-teardown hot episode transition on the existing {@link ExoPlayer} and bound {@link
+     * Surface}: stops the outgoing {@code MediaSource} while holding the last video frame on the
+     * hardware surface (zero black flash) and starts buffering {@code nextUri} directly at {@code
+     * initialStartPositionMs} (e.g. post-intro timestamp).
+     */
+    public boolean hotTransitionToEpisode(
+            final Uri nextUri,
+            final Map<String, String> nextHeaders,
+            final org.json.JSONObject nextOptions,
+            final long initialStartPositionMs) {
+        if (!isStandardMedia3Engine() || nextUri == null) {
+            return false;
+        }
+        return onMain(
+                () -> {
+                    if (released || exo == null || ijkMode) {
+                        return false;
+                    }
+                    try {
+                        this.uri = nextUri;
+                        this.headers =
+                                nextHeaders == null
+                                        ? Collections.<String, String>emptyMap()
+                                        : Collections.unmodifiableMap(
+                                                new LinkedHashMap<>(nextHeaders));
+                        this.options =
+                                nextOptions == null
+                                        ? new org.json.JSONObject()
+                                        : new org.json.JSONObject(nextOptions.toString());
+                        this.pendingInitialStartPositionMs = Math.max(0L, initialStartPositionMs);
+                        this.appliedInitialStartPositionMs = 0L;
+                        this.unsupportedVideo = false;
+                        this.unsupportedDvProfile5 = false;
+                        this.hdrVideo = false;
+                        this.lastError = "";
+                        this.lastHttpStatus = 0;
+                        this.activeAppAiTrackId = "";
+                        if (pendingSubtitleMount != null) {
+                            pendingSubtitleMount.cancelled = true;
+                            pendingSubtitleMount = null;
+                        }
+                        try {
+                            exo.stop();
+                        } catch (Throwable ignored) {
+                        }
+                        exo.setPlayWhenReady(true);
+                        dispatchPrepareLocked();
+                        return true;
+                    } catch (Throwable t) {
+                        AppLog.w("MoviePlayer", "hotTransitionToEpisode failed", t);
+                        return false;
+                    }
+                });
+    }
+
     public void prepareAsync() {
         onMain(
                 () -> {
                     check();
                     if (uri == null) throw new IllegalStateException("No media item");
-                    final int ticket = ++preparation;
-                    RequestScope previousScope = probeScope;
-                    if (previousScope != null) previousScope.cancel();
-                    final RequestScope scope = new RequestScope();
-                    probeScope = scope;
-                    final Uri address = uri;
-                    final Map<String, String> requestHeaders =
-                            sanitizeHeadersForAddress(address, headers);
-                    final String epName =
-                            options.optString("_episodeName", "").toLowerCase(Locale.ROOT);
-                    final boolean isLive = options.optBoolean("live", false);
-                    readySent = false;
-                    hlsFallbackAttempted = false;
-                    maxKnownDurationMs = 0;
-                    prepareStarted = android.os.SystemClock.elapsedRealtime();
-                    firstFrameMs = -1;
-
-                    String declared = MediaOptions.mime(options);
-                    String fullLower = address.toString().toLowerCase(Locale.ROOT);
-                    // Query tokens and display names are not container signatures.
-                    int uriType = Util.inferContentType(address);
-                    boolean explicitHls = uriType == C.CONTENT_TYPE_HLS;
-                    boolean explicitDash = uriType == C.CONTENT_TYPE_DASH;
-                    boolean disguised = MediaContentProbe.disguisedPath(address.getPath());
-                    boolean knownContainer =
-                            !explicitHls
-                                    && !explicitDash
-                                    && !detectKnownContainer(epName, address).isEmpty();
-                    boolean cloudOrLocalProxy =
-                            !isLive
-                                    && !explicitHls
-                                    && !explicitDash
-                                    && isCloudDriveOrLocalProxyContainer(address, fullLower);
-                    if (!disguised
-                            && (isLive
-                                    || declared != null
-                                    || explicitHls
-                                    || explicitDash
-                                    || knownContainer
-                                    || cloudOrLocalProxy)) {
-                        String fastMime =
-                                declared != null
-                                        ? declared
-                                        : explicitHls
-                                                ? MimeTypes.APPLICATION_M3U8
-                                                : explicitDash ? MimeTypes.APPLICATION_MPD : null;
-                        startExoPrepare(address, requestHeaders, scope, fastMime, ticket);
-                        return null;
-                    }
-
-                    // Ambiguous extensionless HTTP URLs: inspect a bounded response prefix off the
-                    // UI thread so HLS/DASH uses the right parser without blocking main looper.
-                    PROBE_EXECUTOR.execute(
-                            () -> {
-                                String mime = null;
-                                try {
-                                    mime =
-                                            scope.call(
-                                                    () ->
-                                                            sniffMime(
-                                                                    context,
-                                                                    address,
-                                                                    requestHeaders,
-                                                                    scope));
-                                } catch (Exception ignored) {
-                                }
-                                if (scope.cancelled) return;
-                                final String resolvedMime = mime != null ? mime : declared;
-                                main.post(
-                                        () ->
-                                                startExoPrepare(
-                                                        address,
-                                                        requestHeaders,
-                                                        scope,
-                                                        resolvedMime,
-                                                        ticket));
-                            });
+                    this.pendingInitialStartPositionMs = 0L;
+                    this.appliedInitialStartPositionMs = 0L;
+                    dispatchPrepareLocked();
                     return null;
+                });
+    }
+
+    private void dispatchPrepareLocked() {
+        final int ticket = ++preparation;
+        RequestScope previousScope = probeScope;
+        if (previousScope != null) previousScope.cancel();
+        final RequestScope scope = new RequestScope();
+        probeScope = scope;
+        final Uri address = uri;
+        final Map<String, String> requestHeaders = sanitizeHeadersForAddress(address, headers);
+        final String epName = options.optString("_episodeName", "").toLowerCase(Locale.ROOT);
+        final boolean isLive = options.optBoolean("live", false);
+        readySent = false;
+        hlsFallbackAttempted = false;
+        maxKnownDurationMs = 0;
+        prepareStarted = android.os.SystemClock.elapsedRealtime();
+        firstFrameMs = -1;
+        videoStallWatchdog.reset();
+        frozenPlaybackWatchdog.reset();
+
+        String declared = MediaOptions.mime(options);
+        String fullLower = address.toString().toLowerCase(Locale.ROOT);
+        // Query tokens and display names are not container signatures.
+        int uriType = Util.inferContentType(address);
+        boolean explicitHls = uriType == C.CONTENT_TYPE_HLS;
+        boolean explicitDash = uriType == C.CONTENT_TYPE_DASH;
+        boolean disguised = MediaContentProbe.disguisedPath(address.getPath());
+        boolean knownContainer =
+                !explicitHls && !explicitDash && !detectKnownContainer(epName, address).isEmpty();
+        boolean cloudOrLocalProxy =
+                !isLive
+                        && !explicitHls
+                        && !explicitDash
+                        && isCloudDriveOrLocalProxyContainer(address, fullLower);
+        if (!disguised
+                && (isLive
+                        || declared != null
+                        || explicitHls
+                        || explicitDash
+                        || knownContainer
+                        || cloudOrLocalProxy)) {
+            String fastMime =
+                    declared != null
+                            ? declared
+                            : explicitHls
+                                    ? MimeTypes.APPLICATION_M3U8
+                                    : explicitDash ? MimeTypes.APPLICATION_MPD : null;
+            startExoPrepare(address, requestHeaders, scope, fastMime, ticket);
+            return;
+        }
+
+        // Ambiguous extensionless HTTP URLs: inspect a bounded response prefix off the
+        // UI thread so HLS/DASH uses the right parser without blocking main looper.
+        PROBE_EXECUTOR.execute(
+                () -> {
+                    String mime = null;
+                    try {
+                        mime = scope.call(() -> sniffMime(context, address, requestHeaders, scope));
+                    } catch (Exception ignored) {
+                    }
+                    if (scope.cancelled) return;
+                    final String resolvedMime = mime != null ? mime : declared;
+                    main.post(
+                            () ->
+                                    startExoPrepare(
+                                            address, requestHeaders, scope, resolvedMime, ticket));
                 });
     }
 
@@ -1534,15 +1891,29 @@ public class MoviePlayer {
                                     new ResilientLoadErrorPolicy(
                                             options.optBoolean("live", false), startupState));
             subtitleDataSourceFactory = data;
+            boolean isLiveOpt = options.optBoolean("live", false);
             boolean forceHighest =
-                    options.optBoolean("live", false)
-                            && options.optBoolean("livePreferHighQuality", true);
+                    isLiveOpt
+                            ? options.optBoolean("livePreferHighQuality", true)
+                            : (manualVideoTrackIndex < 0);
             exo.setTrackSelectionParameters(
                     exo.getTrackSelectionParameters()
                             .buildUpon()
+                            .clearViewportSizeConstraints()
+                            .clearVideoSizeConstraints()
                             .setForceHighestSupportedBitrate(forceHighest)
                             .build());
-            exo.setMediaSource(playbackSource(address));
+            long startPosMs =
+                    options.optBoolean("live", false)
+                            ? 0L
+                            : Math.max(0L, pendingInitialStartPositionMs);
+            pendingInitialStartPositionMs = 0L;
+            appliedInitialStartPositionMs = startPosMs;
+            if (startPosMs > 0L) {
+                exo.setMediaSource(playbackSource(address), startPosMs);
+            } else {
+                exo.setMediaSource(playbackSource(address));
+            }
             exo.prepare();
         } catch (Exception error) {
             lastError = error.getClass().getSimpleName();
@@ -1582,6 +1953,12 @@ public class MoviePlayer {
             return false;
         }
         String hostLower = host == null ? "" : host.toLowerCase(Locale.ROOT);
+        // MediaDiskCache (/kcache/) transparently serves rewritten #EXTM3U manifests when an
+        // extensionless URL turns out to be HLS; allow ProgressiveMediaSource -> HlsMediaSource
+        // fallback for /kcache/ while still blocking raw binary netdisk/bluray loopback proxies.
+        if (fullLower.contains("/kcache/")) {
+            return true;
+        }
         if (isCloudDriveOrLocalProxyHost(hostLower, fullLower)) return false;
         return true;
     }
@@ -1629,7 +2006,7 @@ public class MoviePlayer {
             return false;
         }
         if (("127.0.0.1".equals(h) || "localhost".equals(h))
-                && (fl.contains("/proxy")
+                && (isBinaryNetdiskLoopbackProxy(fl)
                         || fl.contains("/cloud/")
                         || fl.contains("/bluray/")
                         || fl.contains("/kcache/"))) {
@@ -1674,25 +2051,33 @@ public class MoviePlayer {
             @Override
             public androidx.media3.extractor.Extractor[] createExtractors() {
                 return reorderDisguisedMp3Extractors(
-                        appendBdavM2tsExtractor(base.createExtractors(), parserRef[0]));
+                        appendBdavM2tsExtractor(
+                                base.createExtractors(),
+                                parserRef[0],
+                                java.util.Collections.<Integer, String>emptyMap()));
             }
 
             @Override
             public androidx.media3.extractor.Extractor[] createExtractors(
                     Uri uri, Map<String, java.util.List<String>> responseHeaders) {
+                Map<Integer, String> pidLangs =
+                        BlurayIsoProxy.pidLanguagesForLocalUrl(uri != null ? uri.toString() : "");
                 return reorderDisguisedMp3Extractors(
                         appendBdavM2tsExtractor(
-                                base.createExtractors(uri, responseHeaders), parserRef[0]));
+                                base.createExtractors(uri, responseHeaders),
+                                parserRef[0],
+                                pidLangs));
             }
         };
     }
 
     private static androidx.media3.extractor.Extractor[] appendBdavM2tsExtractor(
             androidx.media3.extractor.Extractor[] list,
-            androidx.media3.extractor.text.SubtitleParser.Factory subtitleParsers) {
+            androidx.media3.extractor.text.SubtitleParser.Factory subtitleParsers,
+            Map<Integer, String> pidLanguages) {
         if (list == null) {
             return new androidx.media3.extractor.Extractor[] {
-                new BdavM2tsExtractor(subtitleParsers)
+                new BdavM2tsExtractor(subtitleParsers, pidLanguages)
             };
         }
         int insertAt = list.length;
@@ -1710,7 +2095,7 @@ public class MoviePlayer {
         androidx.media3.extractor.Extractor[] out =
                 new androidx.media3.extractor.Extractor[list.length + 1];
         System.arraycopy(list, 0, out, 0, insertAt);
-        out[insertAt] = new BdavM2tsExtractor(subtitleParsers);
+        out[insertAt] = new BdavM2tsExtractor(subtitleParsers, pidLanguages);
         System.arraycopy(list, insertAt, out, insertAt + 1, list.length - insertAt);
         return out;
     }
@@ -1754,6 +2139,77 @@ public class MoviePlayer {
         return out;
     }
 
+    static final String BILI_BROWSER_UA =
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko)"
+                    + " Chrome/124.0.0.0 Safari/537.36";
+
+    static boolean isGenericAppUserAgent(String ua) {
+        if (ua == null || ua.trim().isEmpty()) return true;
+        String t = ua.trim();
+        return t.startsWith("MarcoMovie/")
+                || t.startsWith("okhttp/")
+                || t.startsWith("Lavf/")
+                || t.startsWith("ExoPlayer");
+    }
+
+    static boolean isBilibiliCdnUrl(String url) {
+        return MediaDiskCache.isSignedBiliCdnUrl(url);
+    }
+
+    static void applyDefaultOriginHeaders(String url, Map<String, String> targetHeaders) {
+        if (url == null || targetHeaders == null || !isBilibiliCdnUrl(url)) return;
+        boolean hasRef = false;
+        String uaKey = null;
+        String uaVal = null;
+        for (Map.Entry<String, String> e : targetHeaders.entrySet()) {
+            String k = e.getKey();
+            if (k == null) continue;
+            if ("Referer".equalsIgnoreCase(k)
+                    && e.getValue() != null
+                    && !e.getValue().trim().isEmpty()) {
+                hasRef = true;
+            } else if ("User-Agent".equalsIgnoreCase(k)) {
+                uaKey = k;
+                uaVal = e.getValue();
+            }
+        }
+        if (!hasRef) {
+            targetHeaders.put("Referer", "https://www.bilibili.com/");
+        }
+        if (isGenericAppUserAgent(uaVal)) {
+            if (uaKey != null) targetHeaders.remove(uaKey);
+            targetHeaders.put("User-Agent", BILI_BROWSER_UA);
+        }
+    }
+
+    static boolean isBinaryNetdiskLoopbackProxy(String fullLower) {
+        if (fullLower == null || !fullLower.contains("/proxy")) return false;
+        int q = fullLower.indexOf('?');
+        if (q < 0) return false;
+        String query = fullLower.substring(q + 1);
+        for (String pair : query.split("&")) {
+            int eq = pair.indexOf('=');
+            if (eq <= 0) continue;
+            String k = pair.substring(0, eq);
+            if (!"do".equals(k)) continue;
+            String v = pair.substring(eq + 1);
+            return v.contains("quark")
+                    || v.contains("uc")
+                    || v.contains("baidu")
+                    || v.contains("ali")
+                    || v.contains("pan")
+                    || v.contains("115")
+                    || v.contains("189")
+                    || v.contains("123")
+                    || v.contains("139")
+                    || v.contains("pikpak")
+                    || v.contains("xunlei")
+                    || v.contains("cloud")
+                    || v.contains("webdav");
+        }
+        return false;
+    }
+
     private static String sniffMime(
             Context context, Uri address, Map<String, String> requestHeaders, RequestScope scope) {
         if (scope != null && scope.cancelled) return null;
@@ -1789,6 +2245,8 @@ public class MoviePlayer {
         onMain(
                 () -> {
                     check();
+                    frozenPlaybackWatchdog.clearBaseline();
+                    videoStallWatchdog.clearBaseline();
                     exo.setSeekParameters(androidx.media3.exoplayer.SeekParameters.DEFAULT);
                     exo.seekTo(Math.max(0, ms));
                     return null;
@@ -1803,6 +2261,8 @@ public class MoviePlayer {
         onMain(
                 () -> {
                     check();
+                    frozenPlaybackWatchdog.clearBaseline();
+                    videoStallWatchdog.clearBaseline();
                     exo.setSeekParameters(androidx.media3.exoplayer.SeekParameters.CLOSEST_SYNC);
                     exo.seekTo(Math.max(0, ms));
                     return null;
@@ -2347,6 +2807,127 @@ public class MoviePlayer {
         return firstFrameMs;
     }
 
+    /**
+     * Checks on main-thread 1s ticks whether Media3 audio/clock has advanced &ge; 7s with zero
+     * rendered video frames while foregrounded and playing, triggering seamless decoder/engine
+     * fallback.
+     */
+    void checkVideoStallOnTick(boolean appForeground) {
+        if (exo == null || released || !readySent || unsupportedVideo) return;
+        onMain(
+                () -> {
+                    if (released || exo == null || !readySent || unsupportedVideo) return null;
+                    boolean playingNow =
+                            exo.getPlayWhenReady() && exo.getPlaybackState() == Player.STATE_READY;
+                    boolean bufferingNow = exo.getPlaybackState() == Player.STATE_BUFFERING;
+                    boolean hasSelectedVideo = false;
+                    for (androidx.media3.common.Tracks.Group g :
+                            exo.getCurrentTracks().getGroups()) {
+                        if (g.getType() == C.TRACK_TYPE_VIDEO && g.isSelected()) {
+                            hasSelectedVideo = true;
+                            break;
+                        }
+                    }
+                    androidx.media3.exoplayer.DecoderCounters vc = exo.getVideoDecoderCounters();
+                    int pos = (int) Math.max(0L, exo.getCurrentPosition());
+                    long rawDur = exo.getDuration();
+                    int dur =
+                            (rawDur > 0L && rawDur != C.TIME_UNSET)
+                                    ? (int) Math.min(Integer.MAX_VALUE, rawDur)
+                                    : 0;
+                    boolean isLiveStream =
+                            (options != null && options.optBoolean("live", false))
+                                    || exo.isCurrentMediaItemLive();
+                    int renderedCount = 0;
+                    if (vc != null) {
+                        vc.ensureUpdated();
+                        renderedCount = vc.renderedOutputBufferCount;
+                    }
+                    float speedNow = exo.getPlaybackParameters().speed;
+                    long bufferedPos = Math.max(0L, exo.getBufferedPosition());
+                    boolean readaheadStarved =
+                            !isLiveStream
+                                    && dur > 0
+                                    && bufferedPos > 0L
+                                    && bufferedPos <= pos + 400L;
+                    boolean effectiveBuffering =
+                            bufferingNow
+                                    || readaheadStarved
+                                    || ChunkedProxyDataSource.ACTIVE_CHUNK_RETRIES.get() > 0;
+                    int freezeAction =
+                            frozenPlaybackWatchdog.onTick(
+                                    playingNow,
+                                    effectiveBuffering,
+                                    appForeground,
+                                    isLiveStream,
+                                    pos,
+                                    dur,
+                                    renderedCount,
+                                    speedNow,
+                                    android.os.SystemClock.elapsedRealtime());
+                    if (freezeAction == FrozenPlaybackWatchdog.ACTION_MICRO_FLUSH) {
+                        AppLog.w(
+                                "MoviePlayer",
+                                "Detected mid-playback clock+frame freeze at pos="
+                                        + pos
+                                        + "ms in STATE_READY; flushing renderers in place",
+                                null);
+                        try {
+                            exo.setSeekParameters(androidx.media3.exoplayer.SeekParameters.DEFAULT);
+                            exo.seekTo(Math.max(0L, pos));
+                            exo.setPlayWhenReady(true);
+                        } catch (Throwable ignored) {
+                        }
+                        return null;
+                    } else if (freezeAction == FrozenPlaybackWatchdog.ACTION_FALLBACK) {
+                        AppLog.w(
+                                "MoviePlayer",
+                                "Persistent mid-playback freeze at pos="
+                                        + pos
+                                        + "ms after micro-flush; triggering engine fallback",
+                                null);
+                        lastError = "PLAYBACK_CLOCK_FROZEN_STALL";
+                        lastErrorTrack = hasSelectedVideo ? C.TRACK_TYPE_VIDEO : C.TRACK_TYPE_AUDIO;
+                        exo.pause();
+                        if (errorListener != null) {
+                            errorListener.onError(
+                                    MoviePlayer.this,
+                                    PlaybackException.ERROR_CODE_DECODING_FAILED,
+                                    0);
+                        }
+                        return null;
+                    }
+                    if (vc == null) {
+                        videoStallWatchdog.onTick(false, bufferingNow, false, appForeground, 0, 0);
+                        return null;
+                    }
+                    if (videoStallWatchdog.onTick(
+                            playingNow,
+                            bufferingNow,
+                            hasSelectedVideo && hasValidVideoSurface,
+                            appForeground,
+                            pos,
+                            renderedCount)) {
+                        AppLog.w(
+                                "MoviePlayer",
+                                "Detected audio-only video render stall at pos="
+                                        + pos
+                                        + "ms; triggering decoder/engine fallback",
+                                null);
+                        lastError = "VIDEO_RENDER_STALL_0_FRAMES";
+                        lastErrorTrack = C.TRACK_TYPE_VIDEO;
+                        exo.pause();
+                        if (errorListener != null) {
+                            errorListener.onError(
+                                    MoviePlayer.this,
+                                    PlaybackException.ERROR_CODE_DECODING_FAILED,
+                                    0);
+                        }
+                    }
+                    return null;
+                });
+    }
+
     public void setCuesListener(CueListener listener) {
         onMain(
                 () -> {
@@ -2508,8 +3089,8 @@ public class MoviePlayer {
     }
 
     /**
-     * Pure-JVM helper that inserts or updates an external subtitle entry in {@code options}
-     * without ever creating duplicate tracks for the same URI or the single AI bilingual track.
+     * Pure-JVM helper that inserts or updates an external subtitle entry in {@code options} without
+     * ever creating duplicate tracks for the same URI or the single AI bilingual track.
      *
      * @return {@code true} if a new track was inserted; {@code false} if an existing entry was
      *     updated in place.
@@ -2706,7 +3287,9 @@ public class MoviePlayer {
         onMain(
                 () -> {
                     check();
-                    exo.setPlaybackSpeed(speed);
+                    float clamped =
+                            Math.max(0.25f, Math.min(PlayerSpeedSliderMath.MAX_SPEED, speed));
+                    exo.setPlaybackSpeed(clamped);
                     return null;
                 });
     }
@@ -2724,10 +3307,10 @@ public class MoviePlayer {
                 });
     }
 
-    private static String readableLanguage(String lang) {
+    static String readableLanguage(String lang) {
         if (lang == null) return "";
         String l = lang.trim().toLowerCase(Locale.ROOT);
-        if (l.isEmpty() || "und".equals(l) || "unknown".equals(l)) return "";
+        if (l.isEmpty() || "und".equals(l) || "unknown".equals(l) || "zzz".equals(l)) return "";
         if (l.equals("zh-hans") || l.equals("zh-cn") || l.equals("zh_cn") || l.equals("chs")) {
             return "简体中文";
         }
@@ -2753,9 +3336,68 @@ public class MoviePlayer {
         if (l.equals("de") || l.equals("ger") || l.equals("deu")) return "德语";
         if (l.equals("es") || l.equals("spa")) return "西班牙语";
         if (l.equals("ru") || l.equals("rus")) return "俄语";
+        if (l.equals("it") || l.equals("ita")) return "意大利语";
+        if (l.equals("pt") || l.startsWith("pt-") || l.equals("por")) return "葡萄牙语";
+        if (l.equals("ar") || l.equals("ara")) return "阿拉伯语";
+        if (l.equals("hi") || l.equals("hin")) return "印地语";
+        if (l.equals("id")
+                || l.equals("ind")
+                || l.equals("ms")
+                || l.equals("msa")
+                || l.equals("may")) {
+            return "马来/印尼语";
+        }
+        if (l.equals("nl") || l.equals("dut") || l.equals("nld")) return "荷兰语";
+        if (l.equals("pl") || l.equals("pol")) return "波兰语";
+        if (l.equals("tr") || l.equals("tur")) return "土耳其语";
         if (l.equals("th") || l.equals("tha")) return "泰语";
         if (l.equals("vi") || l.equals("vie")) return "越南语";
         return lang.trim();
+    }
+
+    static java.util.List<String> disambiguateDuplicateTrackLabels(java.util.List<String> labels) {
+        if (labels == null || labels.size() <= 1) return labels;
+        java.util.Map<String, Integer> totals = new java.util.HashMap<>();
+        for (int i = 0; i < labels.size(); i++) {
+            String raw = labels.get(i);
+            if (raw == null) continue;
+            String base = raw.startsWith("✓ ") ? raw.substring(2) : raw;
+            Integer prev = totals.get(base);
+            totals.put(base, prev == null ? 1 : prev + 1);
+        }
+        boolean anyDupe = false;
+        for (int c : totals.values()) {
+            if (c > 1) {
+                anyDupe = true;
+                break;
+            }
+        }
+        if (!anyDupe) return labels;
+        java.util.Map<String, Integer> seq = new java.util.HashMap<>();
+        java.util.List<String> out = new java.util.ArrayList<>(labels.size());
+        for (int i = 0; i < labels.size(); i++) {
+            String raw = labels.get(i);
+            if (raw == null) {
+                out.add("");
+                continue;
+            }
+            boolean sel = raw.startsWith("✓ ");
+            String base = sel ? raw.substring(2) : raw;
+            Integer count = totals.get(base);
+            if (count != null && count > 1) {
+                int next = (seq.containsKey(base) ? seq.get(base) : 0) + 1;
+                seq.put(base, next);
+                int dot = base.indexOf(" · ");
+                String numbered =
+                        dot > 0
+                                ? (base.substring(0, dot) + " #" + next + base.substring(dot))
+                                : (base + " #" + next);
+                out.add((sel ? "✓ " : "") + numbered);
+            } else {
+                out.add(raw);
+            }
+        }
+        return out;
     }
 
     public java.util.List<VideoTrackOption> listVideoTracks() {
@@ -2927,12 +3569,19 @@ public class MoviePlayer {
                                         if (f.channelCount > 0) {
                                             label += " · " + f.channelCount + " 声道";
                                         }
+                                    } else if (type == C.TRACK_TYPE_TEXT) {
+                                        if (MimeTypes.APPLICATION_PGS.equals(f.sampleMimeType)) {
+                                            label += " · PGS 图形";
+                                        } else if (MimeTypes.APPLICATION_VOBSUB.equals(
+                                                f.sampleMimeType)) {
+                                            label += " · DVD 图形";
+                                        }
                                     } else if (f.channelCount > 0) {
                                         label += " · " + f.channelCount + " 声道";
                                     }
                                     out.add((group.isTrackSelected(i) ? "✓ " : "") + label);
                                 }
-                    return out;
+                    return disambiguateDuplicateTrackLabels(out);
                 });
     }
 
@@ -2977,7 +3626,12 @@ public class MoviePlayer {
                                     && index >= 0
                                     && !exo.isCurrentMediaItemLive()
                                     && selectedVideoTrackIndex() != index;
-                    if (type == C.TRACK_TYPE_VIDEO) manualVideoTrackIndex = index;
+                    if (type == C.TRACK_TYPE_VIDEO) {
+                        manualVideoTrackIndex = index;
+                        p.clearViewportSizeConstraints()
+                                .clearVideoSizeConstraints()
+                                .setForceHighestSupportedBitrate(index < 0);
+                    }
                     exo.setTrackSelectionParameters(p.build());
                     if (reloadVideo) {
                         exo.stop();
@@ -2990,18 +3644,46 @@ public class MoviePlayer {
     public void release() {
         RequestScope activeScope = probeScope;
         if (activeScope != null) activeScope.cancel();
-        onMain(
+        Runnable detachAndScheduleRelease =
                 () -> {
-                    if (!released) {
-                        released = true;
-                        activeAppAiTrackId = "";
-                        preparation++;
-                        RequestScope current = probeScope;
-                        if (current != null) current.cancel();
-                        if (exo != null) exo.release();
+                    if (released) return;
+                    released = true;
+                    activeAppAiTrackId = "";
+                    preparation++;
+                    RequestScope current = probeScope;
+                    if (current != null) current.cancel();
+                    final ExoPlayer doomed = exo;
+                    if (doomed != null) {
+                        try {
+                            doomed.setVolume(0f);
+                            doomed.setPlayWhenReady(false);
+                            doomed.clearVideoSurface();
+                        } catch (Throwable ignored) {
+                        }
+                        // Defer synchronous MediaCodec/DataSource ConditionVariable.block() off the
+                        // immediate Back-navigation UI frame so returning from any video page
+                        // starts
+                        // its transition on the very next VSYNC (< 8ms) with zero main-thread
+                        // freeze.
+                        main.postDelayed(
+                                () -> {
+                                    try {
+                                        doomed.stop();
+                                    } catch (Throwable ignored) {
+                                    }
+                                    try {
+                                        doomed.release();
+                                    } catch (Throwable ignored) {
+                                    }
+                                },
+                                180L);
                     }
-                    return null;
-                });
+                };
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            detachAndScheduleRelease.run();
+        } else {
+            main.post(detachAndScheduleRelease);
+        }
     }
 
     private static int milliseconds(long value) {
@@ -3062,10 +3744,91 @@ public class MoviePlayer {
         }
     }
 
+    static int resolveEffectiveMemoryClassMb(
+            int normalMemoryClassMb,
+            int largeMemoryClassMb,
+            boolean hasLargeHeapFlag,
+            boolean lowRamDevice) {
+        return resolveEffectiveMemoryClassMb(
+                normalMemoryClassMb, largeMemoryClassMb, hasLargeHeapFlag, lowRamDevice, 0L);
+    }
+
+    static int resolveEffectiveMemoryClassMb(
+            int normalMemoryClassMb,
+            int largeMemoryClassMb,
+            boolean hasLargeHeapFlag,
+            boolean lowRamDevice,
+            long runtimeMaxMemoryBytes) {
+        int base = normalMemoryClassMb > 0 ? normalMemoryClassMb : 256;
+        int resolved =
+                (lowRamDevice || !hasLargeHeapFlag) ? base : Math.max(base, largeMemoryClassMb);
+        if (runtimeMaxMemoryBytes > 0L) {
+            int runtimeCapMb = (int) Math.max(16L, runtimeMaxMemoryBytes / (1024L * 1024L));
+            resolved = Math.min(resolved, runtimeCapMb);
+        }
+        return resolved;
+    }
+
+    static final class ResilientDefaultLoadControl
+            extends androidx.media3.exoplayer.DefaultLoadControl {
+        private final androidx.media3.exoplayer.upstream.DefaultAllocator allocatorRef;
+        private final long emergencyCeilingBytes;
+
+        ResilientDefaultLoadControl(
+                androidx.media3.exoplayer.upstream.DefaultAllocator allocator,
+                LoadControlProfile profile,
+                int backBufferDurationMs) {
+            this(allocator, profile, backBufferDurationMs, backBufferDurationMs <= 0);
+        }
+
+        ResilientDefaultLoadControl(
+                androidx.media3.exoplayer.upstream.DefaultAllocator allocator,
+                LoadControlProfile profile,
+                int backBufferDurationMs,
+                boolean lowRamOrSmallHeap) {
+            super(
+                    allocator,
+                    profile.minBufferMs,
+                    profile.maxBufferMs,
+                    profile.startBufferMs,
+                    profile.rebufferMs,
+                    profile.targetBufferBytes,
+                    profile.prioritizeTimeOverSize,
+                    backBufferDurationMs,
+                    false);
+            this.allocatorRef = allocator;
+            this.emergencyCeilingBytes =
+                    lowRamOrSmallHeap
+                            ? (((long) profile.targetBufferBytes * 5L) / 4L)
+                            : Math.min(
+                                    256L * 1024L * 1024L,
+                                    Math.max(
+                                            (long) profile.targetBufferBytes + 16L * 1024L * 1024L,
+                                            ((long) profile.targetBufferBytes * 3L) / 2L));
+        }
+
+        long emergencyCeilingBytesForTest() {
+            return emergencyCeilingBytes;
+        }
+
+        @Override
+        public boolean shouldContinueLoading(
+                androidx.media3.exoplayer.LoadControl.Parameters parameters) {
+            if (super.shouldContinueLoading(parameters)) {
+                return true;
+            }
+            return parameters != null
+                    && parameters.bufferedDurationUs >= 0L
+                    && parameters.bufferedDurationUs < 3_500_000L
+                    && allocatorRef != null
+                    && allocatorRef.getTotalBytesAllocated() < emergencyCeilingBytes;
+        }
+    }
+
     /**
-     * Scales Media3 buffer ceilings to device heap limits so 1GB-RAM Android 6.0.1 TVs (e.g.,
-     * MiTV OS 1.3.130 with 96–128MB heap) and 2GB TV boxes streaming multi-GB 4K MKVs never OOM
-     * from unbounded time-prioritized allocations.
+     * Scales Media3 buffer ceilings to device heap limits so 1GB-RAM Android 6.0.1 TVs (e.g., MiTV
+     * OS 1.3.130 with 96–128MB heap) and 2GB TV boxes streaming multi-GB 4K MKVs never OOM from
+     * unbounded time-prioritized allocations.
      */
     static LoadControlProfile resolveLoadControlProfile(
             int memoryClassMb, boolean lowRamDevice, int userBufferSeconds, boolean ijkMode) {
@@ -3198,6 +3961,8 @@ public class MoviePlayer {
         static final String HEADER_CHUNKED_CLIENT = "X-Movie-Chunked-Client";
         static final int MAX_CHUNK_RETRIES = 3;
         private static final long[] CHUNK_RETRY_BACKOFF_MS = {250L, 600L, 1200L};
+        static final java.util.concurrent.atomic.AtomicInteger ACTIVE_CHUNK_RETRIES =
+                new java.util.concurrent.atomic.AtomicInteger(0);
 
         static final class Factory implements androidx.media3.datasource.DataSource.Factory {
             private final androidx.media3.datasource.DataSource.Factory innerFactory;
@@ -3267,11 +4032,14 @@ public class MoviePlayer {
 
         private static void sleepRetryBackoff(int attempt) throws java.io.IOException {
             int idx = Math.max(0, Math.min(CHUNK_RETRY_BACKOFF_MS.length - 1, attempt));
+            ACTIVE_CHUNK_RETRIES.incrementAndGet();
             try {
                 Thread.sleep(CHUNK_RETRY_BACKOFF_MS[idx]);
             } catch (InterruptedException ie) {
                 Thread.currentThread().interrupt();
                 throw new java.io.InterruptedIOException("Interrupted during chunk retry");
+            } finally {
+                ACTIVE_CHUNK_RETRIES.decrementAndGet();
             }
         }
 

@@ -231,7 +231,7 @@ public final class LanConfigServer: @unchecked Sendable {
         )
     }
 
-    public static let maxLanUploadPayloadBytes = 36 * 1024 * 1024
+    public static let maxLanUploadPayloadBytes = 104 * 1024 * 1024
 
     private func readHttpMessage(
         connection: LoopbackTcpConnection,
@@ -254,7 +254,7 @@ public final class LanConfigServer: @unchecked Sendable {
                 data.append(chunk)
             }
             if data.count > Self.maxLanUploadPayloadBytes + 32_768 {
-                self.sendJsonObject(connection: connection, status: 413, obj: ["ok": false, "error": "上传文件数据超过上限（最大支持 28 MB 文本配置）"])
+                self.sendJsonObject(connection: connection, status: 413, obj: ["ok": false, "error": "上传文件数据超过上限（最大支持 \(ChecksumSource.maxBundleLimitMB) MB 文本配置）"])
                 return
             }
 
@@ -268,7 +268,7 @@ public final class LanConfigServer: @unchecked Sendable {
                 let headerStr = String(decoding: headerSlice, as: UTF8.self)
                 bodyLen = Self.extractContentLength(from: headerStr)
                 if (bodyLen ?? 0) > Self.maxLanUploadPayloadBytes {
-                    self.sendJsonObject(connection: connection, status: 413, obj: ["ok": false, "error": "上传文件数据超过上限（最大支持 28 MB 文本配置）"])
+                    self.sendJsonObject(connection: connection, status: 413, obj: ["ok": false, "error": "上传文件数据超过上限（最大支持 \(ChecksumSource.maxBundleLimitMB) MB 文本配置）"])
                     return
                 }
                 if !didSendContinue && Self.headerRequests100Continue(headerStr) {
@@ -523,6 +523,10 @@ public final class LanConfigServer: @unchecked Sendable {
                 }
 
                 let candidateRawText = !uploadedPayload.isEmpty ? uploadedPayload : rawConfig
+                if candidateRawText.utf8.count > ChecksumSource.maxBundleBytes {
+                    self.sendJsonObject(connection: connection, status: 413, obj: ["ok": false, "error": "上传文件数据超过上限（最大支持 \(ChecksumSource.maxBundleLimitMB) MB 文本配置）"])
+                    return
+                }
                 let looksLikeStandaloneLive = !candidateRawText.isEmpty && subUrl.isEmpty && (
                     fileExt == "m3u"
                         || fileExt == "m3u8"
@@ -791,8 +795,8 @@ public final class LanConfigServer: @unchecked Sendable {
           <label>2. 粘贴配置 JSON / M3U / 备份内容</label>
           <textarea id="rawText" placeholder="可直接粘贴 TVBox JSON、M3U 直播列表或 marco-movie-backup JSON"></textarea>
           <button type="button" onclick="pushRaw()">推送文本配置</button>
-          <label>3. 上传本地文件（订阅 JSON / TXT、M3U 直播源、marco-movie-backup.json）</label>
-          <input id="backupFile" type="file" accept=".json,.txt,.m3u,.m3u8,application/json,text/plain,audio/x-mpegurl,application/vnd.apple.mpegurl">
+          <label>3. 上传本地文件（订阅 JSON / TXT、猫源 JS / CJS、M3U 直播源、marco-movie-backup.json）</label>
+          <input id="backupFile" type="file" accept=".json,.txt,.js,.cjs,.m3u,.m3u8,application/json,text/plain,application/javascript,text/javascript,audio/x-mpegurl,application/vnd.apple.mpegurl">
           <button id="uploadBtn" type="button" onclick="pushFile()">上传并导入本地文件</button>
           <div id="uploadStatusBox" class="status"></div>
           <label id="netdiskSectionLabel">4. 推送 4K 网盘 Cookie / 刷新令牌（仅存系统钥匙串）</label>
@@ -880,11 +884,11 @@ public final class LanConfigServer: @unchecked Sendable {
           const btn = document.getElementById('uploadBtn');
           const f = input && input.files ? input.files[0] : null;
           if (!f) {
-            showMsg('请先点击上方文件框选择要上传的本地文件（支持 .json / .txt / .m3u / .m3u8）', true, 'uploadStatusBox');
+            showMsg('请先点击上方文件框选择要上传的本地文件（支持 .json / .txt / .js / .cjs / .m3u / .m3u8）', true, 'uploadStatusBox');
             return;
           }
-          if (f.size > 28 * 1024 * 1024) {
-            showMsg('所选文件超过 28 MB 上限，无法作为文本配置上传', true, 'uploadStatusBox');
+          if (f.size > 64 * 1024 * 1024) {
+            showMsg('所选文件超过 64 MB 上限，无法作为文本配置上传', true, 'uploadStatusBox');
             return;
           }
           const resetBtn = () => {

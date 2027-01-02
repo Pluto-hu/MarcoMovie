@@ -2258,6 +2258,14 @@ public enum CuratedDiscoveryService {
         options: []
     )
 
+    private static let unicodeRomanMap: [(String, String)] = [
+        ("viii", "8"), ("vii", "7"), ("vi", "6"), ("iv", "4"), ("iii", "3"), ("ii", "2"),
+    ]
+    private static let trailingAsciiRomanRegex = try! NSRegularExpression(
+        pattern: #"([\u4e00-\u9fff\s:：·\-—_]|part\s?)(viii|vii|vi|iv|iii|ii)[》」\s!！]*$"#,
+        options: [.caseInsensitive]
+    )
+
     public static func normalizeMatchKey(_ title: String) -> String {
         var s = title.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         guard !s.isEmpty else { return "" }
@@ -2266,6 +2274,33 @@ public enum CuratedDiscoveryService {
             range: NSRange(s.startIndex..., in: s),
             withTemplate: ""
         )
+        s = s
+            .replacingOccurrences(of: "Ⅷ", with: "8")
+            .replacingOccurrences(of: "Ⅶ", with: "7")
+            .replacingOccurrences(of: "Ⅵ", with: "6")
+            .replacingOccurrences(of: "Ⅴ", with: "5")
+            .replacingOccurrences(of: "Ⅳ", with: "4")
+            .replacingOccurrences(of: "Ⅲ", with: "3")
+            .replacingOccurrences(of: "Ⅱ", with: "2")
+            .replacingOccurrences(of: "Ⅰ", with: "1")
+            .replacingOccurrences(of: "ⅷ", with: "8")
+            .replacingOccurrences(of: "ⅶ", with: "7")
+            .replacingOccurrences(of: "ⅵ", with: "6")
+            .replacingOccurrences(of: "ⅴ", with: "5")
+            .replacingOccurrences(of: "ⅳ", with: "4")
+            .replacingOccurrences(of: "ⅲ", with: "3")
+            .replacingOccurrences(of: "ⅱ", with: "2")
+            .replacingOccurrences(of: "ⅰ", with: "1")
+        let trimmedBeforePunct = s.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let m = trailingAsciiRomanRegex.firstMatch(
+            in: trimmedBeforePunct,
+            range: NSRange(trimmedBeforePunct.startIndex..., in: trimmedBeforePunct)
+        ), let r = Range(m.range(at: 2), in: trimmedBeforePunct) {
+            let token = String(trimmedBeforePunct[r]).lowercased()
+            if let digit = unicodeRomanMap.first(where: { $0.0 == token })?.1 {
+                s = trimmedBeforePunct.replacingCharacters(in: r, with: digit)
+            }
+        }
         s = punctuationStripRegex.stringByReplacingMatches(
             in: s,
             range: NSRange(s.startIndex..., in: s),

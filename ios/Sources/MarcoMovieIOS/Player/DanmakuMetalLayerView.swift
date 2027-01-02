@@ -1,8 +1,9 @@
 // Copyright (C) 2026 Pilipala. SPDX-License-Identifier: GPL-3.0-only
-// Marco Movie iOS — 120Hz ProMotion Core Animation Danmaku Renderer
-// Uses CADisplayLink (CAFrameRateRange 60–120Hz on iOS 15+) driving a recycled CALayer pool
-// with background CoreText lookahead pre-rasterization, bounded LRU bitmap caching, lane-first
-// fast rejection, playback-rate PLL clock smoothing, and single-CATransaction position stepping.
+// Marco Movie iOS — RenderServer GPU-Animated Core Animation Danmaku Renderer
+// Offloads all per-frame bullet motion to iOS RenderServer (`CABasicAnimation` + container
+// `CAMediaTiming` pause/resume), paired with a 30Hz low-overhead spawn/recycle scheduler,
+// zero synchronous Main-Thread CoreText cache-miss renders, O(1) bitmask lane admission,
+// and lock-minimized generation-LRU bitmap caching.
 
 import CoreGraphics
 import CoreText
@@ -11,8 +12,9 @@ import MarcoIOSCore
 import QuartzCore
 import UIKit
 
-// MARK: - Weak CADisplayLink Proxy (Zero Retain Cycle)
+// MARK: - Weak CADisplayLink Proxy & Nonisolated Lifecycle Helpers (Swift 6 Safe)
 
+@MainActor
 private final class DanmakuDisplayLinkProxy: NSObject {
     weak var target: DanmakuMetalLayerView?
 
@@ -21,11 +23,83 @@ private final class DanmakuDisplayLinkProxy: NSObject {
     }
 
     @objc func handleDisplayLinkTick(_ link: CADisplayLink) {
-        target?.stepFrame(link)
+        guard let target = target else {
+            link.invalidate()
+            return
+        }
+        target.stepFrame(link)
     }
 }
 
-// MARK: - Thread-Safe CoreText Bitmap Cache
+private final class DanmakuGenerationToken: @unchecked Sendable {
+    private let lock = NSLock()
+    private var generation: UInt64 = 0
+
+    @discardableResult
+    func bump() -> UInt64 {
+        lock.lock()
+        generation &+= 1
+        let next = generation
+        lock.unlock()
+        return next
+    }
+
+    func current() -> UInt64 {
+        lock.lock()
+        let cur = generation
+        lock.unlock()
+        return cur
+    }
+}
+
+private final class DanmakuObserverBag: @unchecked Sendable {
+    private let lock = NSLock()
+    private var tokens: [NSObjectProtocol] = []
+
+    func append(_ token: NSObjectProtocol) {
+        lock.lock()
+        tokens.append(token)
+        lock.unlock()
+    }
+
+    func removeAll() {
+        lock.lock()
+        let snapshot = tokens
+        tokens.removeAll()
+        lock.unlock()
+        for token in snapshot {
+            NotificationCenter.default.removeObserver(token)
+        }
+    }
+}
+
+private final class DanmakuFontCache: @unchecked Sendable {
+    private let lock = NSLock()
+    private var semiboldFonts: [Int: CTFont] = [:]
+
+    func semiboldCTFont(ofSize fontSize: CGFloat) -> CTFont {
+        let fontDeciPt = Int((fontSize * 10.0).rounded())
+        lock.lock()
+        if let hit = semiboldFonts[fontDeciPt] {
+            lock.unlock()
+            return hit
+        }
+        lock.unlock()
+
+        let resolvedSize = CGFloat(fontDeciPt) / 10.0
+        let created = UIFont.systemFont(ofSize: resolvedSize, weight: .semibold) as CTFont
+
+        lock.lock()
+        if semiboldFonts.count >= 32 {
+            semiboldFonts.removeAll(keepingCapacity: true)
+        }
+        semiboldFonts[fontDeciPt] = created
+        lock.unlock()
+        return created
+    }
+}
+
+// MARK: - Thread-Safe Lock-Minimized Generation-LRU CoreText Bitmap Cache
 
 private struct DanmakuBitmapCacheKey: Hashable, Sendable {
     let text: String
@@ -41,62 +115,97 @@ private struct DanmakuRenderedBitmap: @unchecked Sendable {
 }
 
 private final class DanmakuBitmapCache: @unchecked Sendable {
+    private struct CacheSlot {
+        var bitmap: DanmakuRenderedBitmap
+        var accessSeq: UInt64
+    }
+
     private let lock = NSLock()
-    private var entries: [DanmakuBitmapCacheKey: DanmakuRenderedBitmap] = [:]
-    private var order: [DanmakuBitmapCacheKey] = []
+    private var entries: [DanmakuBitmapCacheKey: CacheSlot] = [:]
+    private var nextSeq: UInt64 = 1
     private var totalBytes: Int = 0
     private let maxEntries: Int
     private let maxBytes: Int
 
-    init(maxEntries: Int = 256, maxBytes: Int = 28 * 1024 * 1024) {
+    init(maxEntries: Int = 320, maxBytes: Int = 28 * 1024 * 1024) {
         self.maxEntries = maxEntries
         self.maxBytes = maxBytes
+        self.entries.reserveCapacity(maxEntries + 16)
     }
 
     func get(_ key: DanmakuBitmapCacheKey) -> DanmakuRenderedBitmap? {
         lock.lock()
-        let hit = entries[key]
+        guard var slot = entries[key] else {
+            lock.unlock()
+            return nil
+        }
+        nextSeq &+= 1
+        slot.accessSeq = nextSeq
+        entries[key] = slot
+        let hit = slot.bitmap
         lock.unlock()
         return hit
     }
 
+    func contains(_ key: DanmakuBitmapCacheKey) -> Bool {
+        lock.lock()
+        let exists = entries[key] != nil
+        lock.unlock()
+        return exists
+    }
+
     func insert(_ bitmap: DanmakuRenderedBitmap, for key: DanmakuBitmapCacheKey) {
         guard key.text.utf16.count <= 120, bitmap.byteCost <= (maxBytes / 4) else { return }
+        var evictedBitmaps: [DanmakuRenderedBitmap] = []
+
         lock.lock()
+        nextSeq &+= 1
+        let seq = nextSeq
         if let existing = entries[key] {
-            totalBytes -= existing.byteCost
-            entries[key] = bitmap
-            totalBytes += bitmap.byteCost
+            totalBytes = max(0, totalBytes - existing.bitmap.byteCost) + bitmap.byteCost
+            entries[key] = CacheSlot(bitmap: bitmap, accessSeq: seq)
             lock.unlock()
+            _ = existing.bitmap
             return
         }
-        entries[key] = bitmap
-        order.append(key)
+
+        entries[key] = CacheSlot(bitmap: bitmap, accessSeq: seq)
         totalBytes += bitmap.byteCost
-        while order.count > maxEntries || totalBytes > maxBytes {
-            let oldest = order.removeFirst()
-            if let removed = entries.removeValue(forKey: oldest) {
-                totalBytes = max(0, totalBytes - removed.byteCost)
+
+        while entries.count > maxEntries || totalBytes > maxBytes {
+            var oldestKey: DanmakuBitmapCacheKey?
+            var oldestSeq: UInt64 = .max
+            for (k, v) in entries where v.accessSeq < oldestSeq {
+                oldestSeq = v.accessSeq
+                oldestKey = k
             }
+            guard let victimKey = oldestKey, let removed = entries.removeValue(forKey: victimKey) else {
+                break
+            }
+            totalBytes = max(0, totalBytes - removed.bitmap.byteCost)
+            evictedBitmaps.append(removed.bitmap)
         }
         lock.unlock()
+
+        // Deallocate evicted CGImage buffers outside NSLock so Main-Thread cache reads never stall.
+        evictedBitmaps.removeAll()
     }
 
     func clear() {
+        var cleared: [DanmakuBitmapCacheKey: CacheSlot] = [:]
         lock.lock()
-        entries.removeAll()
-        order.removeAll()
+        swap(&cleared, &entries)
         totalBytes = 0
         lock.unlock()
+        cleared.removeAll()
     }
 }
 
-// MARK: - 120Hz Hardware-Accelerated Danmaku Overlay View
+// MARK: - RenderServer GPU-Animated Danmaku Overlay View
 
-/// Hardware-composited danmaku layer view driven at up to 120Hz by `CADisplayLink`.
-/// Pre-rasterizes each bullet comment off-main-thread via CoreText two-pass outer-only stroke +
-/// solid fill bitmaps onto recycled `CALayer` nodes so 10,000+ self-hosted `danmu_api` barrages
-/// glide smoothly without Main-Thread TextKit stalls or `time-pos` sawtooth jitter.
+/// Hardware-composited danmaku view whose scrolling motion runs 100% on iOS `RenderServer`
+/// via `CABasicAnimation(keyPath: "position.x")` and container `CAMediaTiming` (`stageLayer`),
+/// while a lightweight 30Hz scheduler spawns background-rasterized bitmaps and recycles expired layers.
 public final class DanmakuMetalLayerView: UIView {
     private struct ActiveDanmakuNode {
         let layer: CALayer
@@ -104,25 +213,35 @@ public final class DanmakuMetalLayerView: UIView {
         let laneIndex: Int
         let width: CGFloat
         let height: CGFloat
-        var x: CGFloat
+        var startX: CGFloat
         let y: CGFloat
         let velocityPxPerSec: CGFloat
-        var remainingPinnedSec: CFTimeInterval
+        let spawnStageTime: CFTimeInterval
+        let expireStageTime: CFTimeInterval
+
+        func currentX(atStageTime stageTime: CFTimeInterval) -> CGFloat {
+            guard mode == .scroll else { return startX }
+            let elapsed = max(0.0, stageTime - spawnStageTime)
+            return startX - velocityPxPerSec * CGFloat(elapsed)
+        }
     }
 
+    private static let scrollAnimationKey = "marco.danmaku.scroll.x"
     private static let maxPoolSize = 96
     private static let maxSimultaneousActive = 90
-    private static let maxSpawnsPerFrame = 4
-    private static let maxSyncCacheMissRendersPerFrame = 2
-    private static let lookaheadPreRasterCount = 36
+    private static let maxSpawnsPerFrame = 6
+    private static let lookaheadPreRasterCount = 64
     private static let sameTickStaggerStepX: CGFloat = 18.0
     private static let horizontalLaneGap: CGFloat = 28.0
     private static let topSafeInset: CGFloat = 10.0
     private static let bottomSafeInset: CGFloat = 64.0
 
-    private static let sharedColorSpace = CGColorSpaceCreateDeviceRGB()
-
     public private(set) var settings: DanmuSettings = DanmuSettings()
+
+    /// Soft top lane inset applied while the player top HUD bar is visible, avoiding Auto Layout
+    /// constraint shifts that would jump in-flight danmaku vertically.
+    public var topHudOcclusionInset: CGFloat = 0
+
     public var isDanmakuEnabled: Bool = true {
         didSet {
             guard oldValue != isDanmakuEnabled else { return }
@@ -132,7 +251,7 @@ public final class DanmakuMetalLayerView: UIView {
             } else if !comments.isEmpty {
                 seekCursor(toMs: currentInterpolatedTimeMs())
             }
-            updateDisplayLinkActivity()
+            syncStageMotionAndDisplayLink()
         }
     }
 
@@ -140,8 +259,23 @@ public final class DanmakuMetalLayerView: UIView {
         comments.count
     }
 
+    public var activeBulletCountForTesting: Int {
+        activeNodes.count
+    }
+
+    public var hasGpuScrollAnimationsForTesting: Bool {
+        activeNodes.contains {
+            $0.mode == .scroll && $0.layer.animation(forKey: Self.scrollAnimationKey) != nil
+        }
+    }
+
+    private let stageLayer = CALayer()
+    private var isStageMotionPaused: Bool = false
+
     private var comments: [DanmuComment] = []
     private var nextCommentIndex: Int = 0
+    private var deferredMissIndex: Int = -1
+    private var deferredMissTicks: Int = 0
     private var lastPreRasterEndIndex: Int = -1
     private var blockFilter = DanmuBlockFilter(rules: [])
 
@@ -150,24 +284,22 @@ public final class DanmakuMetalLayerView: UIView {
         label: "com.pilipala.marcomovie.danmaku.preraster",
         qos: .userInitiated
     )
-    private let generationLock = NSLock()
-    private var preRasterGeneration: UInt64 = 0
+    private nonisolated let generationToken = DanmakuGenerationToken()
+    private nonisolated let observerBag = DanmakuObserverBag()
 
     private var activeNodes: [ActiveDanmakuNode] = []
     private var recycledLayers: [CALayer] = []
 
     private var displayLink: CADisplayLink?
-    private var lastFrameTimestamp: CFTimeInterval = 0
 
     private var isExternallyPaused: Bool = false
     private var isAppBackgrounded: Bool = false
+    private var backgroundedAtPlaybackMs: Int64 = -1
     private var isPlaybackPlaying: Bool = false
     private var playbackRate: Float = 1.0
     private var playbackAnchorMs: Int64 = 0
     private var playbackAnchorHostTime: CFTimeInterval = 0
     private var lastSubmittedPlaybackMs: Int64 = -1
-
-    private var lifecycleObservers: [NSObjectProtocol] = []
 
     // MARK: - Init & Lifecycle
 
@@ -182,12 +314,8 @@ public final class DanmakuMetalLayerView: UIView {
     }
 
     deinit {
-        bumpPreRasterGeneration()
-        invalidateDisplayLink()
-        for token in lifecycleObservers {
-            NotificationCenter.default.removeObserver(token)
-        }
-        lifecycleObservers.removeAll()
+        generationToken.bump()
+        observerBag.removeAll()
     }
 
     private func commonInit() {
@@ -197,37 +325,87 @@ public final class DanmakuMetalLayerView: UIView {
         clipsToBounds = true
         layer.allowsGroupOpacity = false
 
+        stageLayer.anchorPoint = .zero
+        stageLayer.frame = bounds
+        stageLayer.allowsGroupOpacity = false
+        layer.addSublayer(stageLayer)
+
         let center = NotificationCenter.default
-        lifecycleObservers.append(
+        observerBag.append(
             center.addObserver(
                 forName: UIApplication.didEnterBackgroundNotification,
                 object: nil,
                 queue: .main
             ) { [weak self] _ in
-                self?.isAppBackgrounded = true
-                self?.updateDisplayLinkActivity()
+                MainActor.assumeIsolated {
+                    guard let self = self else { return }
+                    self.isAppBackgrounded = true
+                    self.backgroundedAtPlaybackMs = self.playbackAnchorMs
+                    self.syncStageMotionAndDisplayLink()
+                }
             }
         )
-        lifecycleObservers.append(
+        observerBag.append(
             center.addObserver(
                 forName: UIApplication.willEnterForegroundNotification,
                 object: nil,
                 queue: .main
             ) { [weak self] _ in
-                self?.isAppBackgrounded = false
-                self?.lastFrameTimestamp = 0
-                self?.updateDisplayLinkActivity()
+                MainActor.assumeIsolated {
+                    guard let self = self else { return }
+                    self.isAppBackgrounded = false
+                    self.rebaseAfterForegroundRestoreIfNeeded()
+                    self.syncStageMotionAndDisplayLink()
+                }
             }
         )
-        lifecycleObservers.append(
+        observerBag.append(
+            center.addObserver(
+                forName: UIApplication.didBecomeActiveNotification,
+                object: nil,
+                queue: .main
+            ) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    guard let self = self else { return }
+                    self.isAppBackgrounded = false
+                    self.rebaseAfterForegroundRestoreIfNeeded()
+                    self.syncStageMotionAndDisplayLink()
+                }
+            }
+        )
+        observerBag.append(
             center.addObserver(
                 forName: UIApplication.didReceiveMemoryWarningNotification,
                 object: nil,
                 queue: .main
             ) { [weak self] _ in
-                self?.bitmapCache.clear()
+                MainActor.assumeIsolated {
+                    self?.bitmapCache.clear()
+                }
             }
         )
+    }
+
+    private func rebaseAfterForegroundRestoreIfNeeded() {
+        let now = CACurrentMediaTime()
+        playbackAnchorHostTime = now
+        if backgroundedAtPlaybackMs >= 0 {
+            let bgMs = backgroundedAtPlaybackMs
+            backgroundedAtPlaybackMs = -1
+            let latestMs = lastSubmittedPlaybackMs >= 0 ? lastSubmittedPlaybackMs : playbackAnchorMs
+            if abs(latestMs - bgMs) > 2_000 {
+                playbackAnchorMs = latestMs
+                recycleAllActiveNodes()
+                seekCursor(toMs: latestMs)
+            }
+        }
+    }
+
+    public override func willMove(toWindow newWindow: UIWindow?) {
+        super.willMove(toWindow: newWindow)
+        if newWindow == nil {
+            invalidateDisplayLink()
+        }
     }
 
     public override func didMoveToWindow() {
@@ -235,6 +413,7 @@ public final class DanmakuMetalLayerView: UIView {
         let scale = resolvedScreenScale()
         CATransaction.begin()
         CATransaction.setDisableActions(true)
+        stageLayer.frame = bounds
         for node in activeNodes {
             node.layer.contentsScale = scale
         }
@@ -242,11 +421,15 @@ public final class DanmakuMetalLayerView: UIView {
             pooled.contentsScale = scale
         }
         CATransaction.commit()
-        updateDisplayLinkActivity()
+        syncStageMotionAndDisplayLink()
     }
 
     public override func layoutSubviews() {
         super.layoutSubviews()
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        stageLayer.frame = bounds
+        CATransaction.commit()
         realignPinnedNodesAfterBoundsChange()
     }
 
@@ -264,13 +447,15 @@ public final class DanmakuMetalLayerView: UIView {
     /// Installs an already off-main-thread prepared (`prepareCommentsForPlayback`) danmaku track
     /// in O(1) main-thread time and kicks off background lookahead glyph pre-rasterization.
     public func loadPrepared(comments preparedComments: [DanmuComment]) {
-        bumpPreRasterGeneration()
+        generationToken.bump()
         recycleAllActiveNodes()
         blockFilter = DanmuBlockFilter(rules: settings.blockRules)
         comments = preparedComments
+        deferredMissIndex = -1
+        deferredMissTicks = 0
         lastPreRasterEndIndex = -1
         seekCursor(toMs: currentInterpolatedTimeMs())
-        updateDisplayLinkActivity()
+        syncStageMotionAndDisplayLink()
     }
 
     /// Updates active playback rate (`0.5x–3.0x`) while preserving smooth monotonic interpolation.
@@ -283,6 +468,19 @@ public final class DanmakuMetalLayerView: UIView {
         playbackRate = safeRate
     }
 
+    /// Immediately flushes in-flight bullets and repositions the danmaku cursor for an explicit seek.
+    public func handleSeek(toMs ms: Int64, isPlaying: Bool) {
+        let now = CACurrentMediaTime()
+        let clampedMs = max(0, ms)
+        lastSubmittedPlaybackMs = clampedMs
+        isPlaybackPlaying = isPlaying
+        playbackAnchorMs = clampedMs
+        playbackAnchorHostTime = now
+        recycleAllActiveNodes()
+        seekCursor(toMs: clampedMs)
+        syncStageMotionAndDisplayLink()
+    }
+
     /// Synchronizes playback clock with the active player engine using monotonic PLL drift slewing
     /// so 80ms–250ms `time-pos` main-thread dispatch jitter never causes backward/forward danmaku bursts.
     public func updatePlaybackTime(ms: Int64, isPlaying: Bool, playbackRate: Float? = nil) {
@@ -291,48 +489,48 @@ public final class DanmakuMetalLayerView: UIView {
         let prevMs = lastSubmittedPlaybackMs
         let wasPlaying = isPlaybackPlaying
 
+        let effectiveRate: Float
+        if let explicitRate = playbackRate, explicitRate.isFinite, explicitRate > 0.1 {
+            effectiveRate = min(max(explicitRate, 0.25), 5.0)
+        } else {
+            effectiveRate = self.playbackRate
+        }
+        let elapsedSinceAnchorSec = playbackAnchorHostTime > 0 ? min(max(0.0, now - playbackAnchorHostTime), 2.0) : 0.0
+        let expectedStepMs = Int64((elapsedSinceAnchorSec * Double(effectiveRate) * 1000.0).rounded())
+
         let didJumpBackward = prevMs >= 0 && clampedMs < prevMs - 1_200
-        let didJumpForward = prevMs >= 0 && clampedMs > prevMs + 2_500
+        let didJumpForward = prevMs >= 0 && clampedMs > prevMs + expectedStepMs + 2_500
+        let didPausedSeek = !isPlaying && !wasPlaying && prevMs >= 0 && abs(clampedMs - prevMs) > 250
 
         lastSubmittedPlaybackMs = clampedMs
         isPlaybackPlaying = isPlaying
+        self.playbackRate = effectiveRate
 
-        if didJumpBackward || didJumpForward {
+        if didJumpBackward || didJumpForward || didPausedSeek {
             playbackAnchorMs = clampedMs
             playbackAnchorHostTime = now
-            if let explicitRate = playbackRate, explicitRate.isFinite, explicitRate > 0.1 {
-                self.playbackRate = min(max(explicitRate, 0.25), 5.0)
-            }
             recycleAllActiveNodes()
             seekCursor(toMs: clampedMs)
         } else if prevMs < 0 || !wasPlaying || !isPlaying {
             playbackAnchorMs = clampedMs
             playbackAnchorHostTime = now
-            if let explicitRate = playbackRate, explicitRate.isFinite, explicitRate > 0.1 {
-                self.playbackRate = min(max(explicitRate, 0.25), 5.0)
-            }
             if prevMs < 0 {
                 seekCursor(toMs: clampedMs)
             }
         } else {
             let predictedMs = currentInterpolatedTimeMs(atHostTime: now)
             let driftMs = clampedMs - predictedMs
-            if abs(driftMs) > 380 {
+            if abs(driftMs) > 650 {
                 playbackAnchorMs = clampedMs
             } else if driftMs >= 0 {
-                // Gently pull forward by 1/3 of positive drift
-                playbackAnchorMs = predictedMs + (driftMs / 3)
+                playbackAnchorMs = predictedMs + (driftMs / 4)
             } else {
-                // Never snap backward during normal forward playback; hold/slow gently
-                playbackAnchorMs = predictedMs + (driftMs / 5)
+                playbackAnchorMs = predictedMs + (driftMs / 6)
             }
             playbackAnchorHostTime = now
-            if let explicitRate = playbackRate, explicitRate.isFinite, explicitRate > 0.1 {
-                self.playbackRate = min(max(explicitRate, 0.25), 5.0)
-            }
         }
 
-        updateDisplayLinkActivity()
+        syncStageMotionAndDisplayLink()
     }
 
     public func setPaused(_ paused: Bool) {
@@ -342,33 +540,36 @@ public final class DanmakuMetalLayerView: UIView {
             playbackAnchorMs = currentInterpolatedTimeMs(atHostTime: now)
             playbackAnchorHostTime = now
         } else {
-            lastFrameTimestamp = 0
             playbackAnchorHostTime = now
         }
         isExternallyPaused = paused
-        updateDisplayLinkActivity()
+        syncStageMotionAndDisplayLink()
     }
 
     public func clear() {
-        bumpPreRasterGeneration()
+        generationToken.bump()
         comments.removeAll()
         nextCommentIndex = 0
+        deferredMissIndex = -1
+        deferredMissTicks = 0
         lastPreRasterEndIndex = -1
         lastSubmittedPlaybackMs = -1
+        backgroundedAtPlaybackMs = -1
         playbackAnchorMs = 0
         recycleAllActiveNodes()
         bitmapCache.clear()
-        updateDisplayLinkActivity()
+        syncStageMotionAndDisplayLink()
     }
 
     public func applySettings(_ newSettings: DanmuSettings) {
         let offsetChanged = newSettings.timeOffsetMs != settings.timeOffsetMs
         let blockRulesChanged = newSettings.blockRules != settings.blockRules
         let fontChanged = abs(newSettings.fontSize - settings.fontSize) > 0.05
+        let speedChanged = abs(newSettings.speedMultiplier - settings.speedMultiplier) > 0.02
         settings = newSettings
         blockFilter = DanmuBlockFilter(rules: newSettings.blockRules)
         if fontChanged {
-            bumpPreRasterGeneration()
+            generationToken.bump()
             bitmapCache.clear()
             lastPreRasterEndIndex = -1
         }
@@ -395,8 +596,10 @@ public final class DanmakuMetalLayerView: UIView {
             seekCursor(toMs: currentInterpolatedTimeMs())
         } else if offsetChanged || fontChanged {
             seekCursor(toMs: currentInterpolatedTimeMs())
+        } else if speedChanged {
+            // New comments adopt the updated speedMultiplier while existing RenderServer animations finish smoothly.
         }
-        updateDisplayLinkActivity()
+        syncStageMotionAndDisplayLink()
     }
 
     /// Injects an immediate on-screen comment (useful for user-sent or demo preview danmaku).
@@ -413,29 +616,58 @@ public final class DanmakuMetalLayerView: UIView {
             colorRgb: colorRgb,
             text: text
         )
-        var syncMisses = 0
+        let stageNow = currentStageMediaTime()
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         _ = spawnCommentIfPossible(
             comment,
+            stageNow: stageNow,
             allowOverflowFallback: true,
-            staggerIndex: 0,
-            syncCacheMissCount: &syncMisses
+            allowSyncRasterFallback: true,
+            staggerIndex: 0
         )
         CATransaction.commit()
-        updateDisplayLinkActivity()
+        syncStageMotionAndDisplayLink()
     }
 
-    // MARK: - DisplayLink Management
+    // MARK: - RenderServer Container Timing & 30Hz Scheduler DisplayLink
+
+    private func currentStageMediaTime(atHostTime hostTime: CFTimeInterval = CACurrentMediaTime()) -> CFTimeInterval {
+        if isStageMotionPaused {
+            return stageLayer.timeOffset
+        }
+        return stageLayer.convertTime(hostTime, from: nil)
+    }
+
+    private func pauseStageMotionIfNeeded() {
+        guard !isStageMotionPaused else { return }
+        let pausedTime = stageLayer.convertTime(CACurrentMediaTime(), from: nil)
+        stageLayer.speed = 0.0
+        stageLayer.timeOffset = pausedTime
+        isStageMotionPaused = true
+    }
+
+    private func resumeStageMotionIfNeeded() {
+        guard isStageMotionPaused else { return }
+        let pausedTime = stageLayer.timeOffset
+        stageLayer.speed = 1.0
+        stageLayer.timeOffset = 0.0
+        stageLayer.beginTime = 0.0
+        let timeSincePause = stageLayer.convertTime(CACurrentMediaTime(), from: nil) - pausedTime
+        stageLayer.beginTime = timeSincePause
+        isStageMotionPaused = false
+    }
 
     private func ensureDisplayLink() {
         guard displayLink == nil else { return }
         let proxy = DanmakuDisplayLinkProxy(target: self)
         let link = CADisplayLink(target: proxy, selector: #selector(DanmakuDisplayLinkProxy.handleDisplayLinkTick(_:)))
+        // Motion is interpolated at native 60–120Hz on RenderServer; 30Hz on Main Thread is
+        // strictly for spawning due layers & recycling off-screen layers without fighting video vsync.
         if #available(iOS 15.0, *) {
-            link.preferredFrameRateRange = CAFrameRateRange(minimum: 60, maximum: 120, preferred: 120)
+            link.preferredFrameRateRange = CAFrameRateRange(minimum: 20, maximum: 30, preferred: 30)
         } else {
-            link.preferredFramesPerSecond = 60
+            link.preferredFramesPerSecond = 30
         }
         link.add(to: .main, forMode: .common)
         displayLink = link
@@ -444,81 +676,69 @@ public final class DanmakuMetalLayerView: UIView {
     private func invalidateDisplayLink() {
         displayLink?.invalidate()
         displayLink = nil
-        lastFrameTimestamp = 0
     }
 
-    private func updateDisplayLinkActivity() {
-        let shouldRun = isDanmakuEnabled
+    private func syncStageMotionAndDisplayLink() {
+        let shouldAnimateMotion = isDanmakuEnabled
             && !isExternallyPaused
             && !isAppBackgrounded
-            && window != nil
-            && (isPlaybackPlaying || !activeNodes.isEmpty)
+            && isPlaybackPlaying
 
-        if shouldRun {
+        if shouldAnimateMotion {
+            resumeStageMotionIfNeeded()
+        } else {
+            pauseStageMotionIfNeeded()
+        }
+
+        let shouldRunScheduler = shouldAnimateMotion
+            && window != nil
+            && (!comments.isEmpty || !activeNodes.isEmpty)
+
+        if shouldRunScheduler {
             ensureDisplayLink()
             if displayLink?.isPaused == true {
-                lastFrameTimestamp = 0
                 displayLink?.isPaused = false
             }
         } else {
             displayLink?.isPaused = true
-            lastFrameTimestamp = 0
         }
     }
 
-    // MARK: - Frame Stepping (60–120Hz Single-CATransaction Pipeline)
+    /// Manually advances one scheduler tick in unit/simulator tests when `window == nil` or CADisplayLink hasn't fired yet.
+    public func stepSchedulerForTesting() {
+        runSchedulerStep(hostTargetTime: CACurrentMediaTime())
+    }
+
+    // MARK: - 30Hz Spawn & Recycle Scheduler (Zero Per-Frame Layer Position Mutation)
 
     fileprivate func stepFrame(_ link: CADisplayLink) {
         let frameTargetTime = link.targetTimestamp > 0 ? link.targetTimestamp : link.timestamp
-        let dt: CFTimeInterval
-        if lastFrameTimestamp <= 0 {
-            let nominal = link.targetTimestamp > link.timestamp
-                ? (link.targetTimestamp - link.timestamp)
-                : (1.0 / 60.0)
-            dt = min(max(nominal, 1.0 / 140.0), 0.033)
-        } else {
-            dt = min(max(frameTargetTime - lastFrameTimestamp, 0.002), 0.04)
-        }
-        lastFrameTimestamp = frameTargetTime
+        runSchedulerStep(hostTargetTime: frameTargetTime)
+    }
 
+    private func runSchedulerStep(hostTargetTime: CFTimeInterval) {
         guard isDanmakuEnabled && !isExternallyPaused && !isAppBackgrounded else {
-            updateDisplayLinkActivity()
+            syncStageMotionAndDisplayLink()
             return
         }
 
         let viewWidth = bounds.width
         guard viewWidth > 40 && bounds.height > 40 else { return }
 
+        let stageNow = currentStageMediaTime(atHostTime: hostTargetTime)
+
         CATransaction.begin()
         CATransaction.setDisableActions(true)
 
-        // 1. Advance existing nodes first so newly vacated right-edge lane slots are immediately reusable.
+        // 1. Recycle finished RenderServer layers (zero position updates on still-flying layers!).
         var writeIdx = 0
         for readIdx in 0..<activeNodes.count {
-            var node = activeNodes[readIdx]
-            var alive = true
-
-            switch node.mode {
-            case .scroll:
-                node.x -= node.velocityPxPerSec * CGFloat(dt)
-                if node.x + node.width < -16.0 {
-                    alive = false
-                } else {
-                    node.layer.position = CGPoint(x: node.x, y: node.y)
-                }
-
-            case .top, .bottom:
-                node.remainingPinnedSec -= dt
-                if node.remainingPinnedSec <= 0 {
-                    alive = false
-                }
-            }
-
-            if alive {
+            let node = activeNodes[readIdx]
+            if stageNow >= node.expireStageTime {
+                recycleLayer(node.layer)
+            } else {
                 activeNodes[writeIdx] = node
                 writeIdx += 1
-            } else {
-                recycleLayer(node.layer)
             }
         }
         if writeIdx < activeNodes.count {
@@ -527,7 +747,7 @@ public final class DanmakuMetalLayerView: UIView {
 
         // 2. Emit due comments up to current interpolated playback timestamp.
         if isPlaybackPlaying && !comments.isEmpty {
-            let currentMs = currentInterpolatedTimeMs(atHostTime: frameTargetTime)
+            let currentMs = currentInterpolatedTimeMs(atHostTime: hostTargetTime)
             let effectiveMs = Int64(
                 DanmuSegmentCache.computeEffectiveMs(
                     rawPositionMs: Int(currentMs),
@@ -535,42 +755,70 @@ public final class DanmakuMetalLayerView: UIView {
                 )
             )
             var spawnedThisFrame = 0
-            var syncMissRenders = 0
             var inspectedThisFrame = 0
 
             while nextCommentIndex < comments.count
                 && spawnedThisFrame < Self.maxSpawnsPerFrame
-                && inspectedThisFrame < 16
+                && inspectedThisFrame < 18
             {
                 let candidate = comments[nextCommentIndex]
                 let commentTimeMs = Int64(candidate.timeMs)
                 if commentTimeMs > effectiveMs {
                     break
                 }
-                inspectedThisFrame += 1
 
-                // Drop stale comments older than 1.2s behind the effective playhead immediately.
-                if effectiveMs < 0 || (effectiveMs - commentTimeMs) > 1_200 {
-                    nextCommentIndex += 1
+                // Fast-forward large stale gaps (e.g. after background/PiP or high-rate burst) in O(log N)
+                // without consuming inspectedThisFrame budget.
+                if effectiveMs < 0 || (effectiveMs - commentTimeMs) > 3_000 {
+                    let prevIdx = nextCommentIndex
+                    seekCursor(toMs: currentMs)
+                    if nextCommentIndex <= prevIdx {
+                        nextCommentIndex = prevIdx + 1
+                    }
                     continue
                 }
 
+                // Drop stale comments older than 1.2s behind the effective playhead without burning budget.
+                if (effectiveMs - commentTimeMs) > 1_200 {
+                    nextCommentIndex += 1
+                    continue
+                }
+                inspectedThisFrame += 1
+
                 let outcome = spawnCommentIfPossible(
                     candidate,
+                    stageNow: stageNow,
                     allowOverflowFallback: false,
-                    staggerIndex: spawnedThisFrame,
-                    syncCacheMissCount: &syncMissRenders
+                    allowSyncRasterFallback: false,
+                    staggerIndex: spawnedThisFrame
                 )
                 switch outcome {
                 case .spawned:
                     nextCommentIndex += 1
                     spawnedThisFrame += 1
+                    deferredMissIndex = -1
+                    deferredMissTicks = 0
                 case .skippedNoLaneOrDisabled:
                     nextCommentIndex += 1
+                    deferredMissIndex = -1
+                    deferredMissTicks = 0
                 case .deferredForBackgroundPreRaster:
-                    // Leave `nextCommentIndex` on `candidate` so the very next vsync picks up
-                    // the background-rasterized bitmap without spiking Main-Thread frame time.
-                    inspectedThisFrame = 16
+                    // Never block Main Thread with CoreText CGContext allocations during playback:
+                    // wait up to 2 scheduler ticks (~66ms) for preRasterQueue, then skip if still uncached.
+                    if deferredMissIndex == nextCommentIndex {
+                        deferredMissTicks += 1
+                    } else {
+                        deferredMissIndex = nextCommentIndex
+                        deferredMissTicks = 1
+                        scheduleLookaheadPreRasterizationIfNeeded(force: true)
+                    }
+                    if deferredMissTicks >= 3 || (effectiveMs - commentTimeMs) > 900 {
+                        nextCommentIndex += 1
+                        deferredMissIndex = -1
+                        deferredMissTicks = 0
+                    } else {
+                        inspectedThisFrame = 18
+                    }
                 }
             }
 
@@ -580,11 +828,11 @@ public final class DanmakuMetalLayerView: UIView {
         CATransaction.commit()
 
         if !isPlaybackPlaying && activeNodes.isEmpty {
-            updateDisplayLinkActivity()
+            syncStageMotionAndDisplayLink()
         }
     }
 
-    // MARK: - Spawning, Lane-First Rejection & Background Pre-Rasterization
+    // MARK: - Spawning, Bitmask Lane Rejection & Background Pre-Rasterization
 
     private enum SpawnAttemptOutcome {
         case spawned
@@ -594,11 +842,16 @@ public final class DanmakuMetalLayerView: UIView {
 
     private func spawnCommentIfPossible(
         _ comment: DanmuComment,
+        stageNow: CFTimeInterval,
         allowOverflowFallback: Bool,
-        staggerIndex: Int,
-        syncCacheMissCount: inout Int
+        allowSyncRasterFallback: Bool,
+        staggerIndex: Int
     ) -> SpawnAttemptOutcome {
         guard activeNodes.count < Self.maxSimultaneousActive else {
+            return .skippedNoLaneOrDisabled
+        }
+        let cappedText = DanmakuGlyphRasterizer.cappedCommentText(comment.text)
+        guard !cappedText.isEmpty else {
             return .skippedNoLaneOrDisabled
         }
         switch comment.mode {
@@ -611,33 +864,61 @@ public final class DanmakuMetalLayerView: UIView {
         let fontSize = CGFloat(settings.fontSize)
         let laneHeight = ceil(fontSize * 1.42) + 6.0
         let usableHeight = max(laneHeight, bounds.height * CGFloat(settings.displayArea) - Self.topSafeInset)
-        let maxLanes = min(settings.maxRows, max(1, Int(floor(usableHeight / laneHeight))))
+        let maxLanes = min(64, min(settings.maxRows, max(1, Int(floor(usableHeight / laneHeight)))))
+        let minTopLane = topHudOcclusionInset > 1.0
+            ? min(max(0, maxLanes - 1), Int(ceil(topHudOcclusionInset / laneHeight)))
+            : 0
         let viewWidth = bounds.width
 
-        // Fast lane-availability pre-check BEFORE touching CoreText or bitmap cache!
+        // 1. O(1) bitmask lane-availability pre-check BEFORE touching bitmap cache!
         var preAllocatedPinnedLane: Int?
         switch comment.mode {
         case .scroll:
-            if !allowOverflowFallback && !hasPotentiallyOpenScrollLane(maxLanes: maxLanes, viewWidth: viewWidth) {
+            if !allowOverflowFallback && !hasPotentiallyOpenScrollLane(
+                minLane: minTopLane,
+                maxLanes: maxLanes,
+                viewWidth: viewWidth,
+                stageNow: stageNow
+            ) {
                 return .skippedNoLaneOrDisabled
             }
+            // Fast width estimate rejects overtaking collisions before cache lookup / pre-raster wait.
+            if !allowOverflowFallback {
+                let estWidth = Self.estimateCommentPointWidth(text: cappedText, fontSize: fontSize)
+                let baseDuration = max(4.2, min(11.0, (7.6 / max(0.5, settings.speedMultiplier))))
+                let estVelocity = (viewWidth + estWidth) / CGFloat(baseDuration)
+                let estStartX = viewWidth + 8.0 + CGFloat(max(0, staggerIndex)) * Self.sameTickStaggerStepX
+                if allocateScrollLane(
+                    minLane: minTopLane,
+                    maxLanes: maxLanes,
+                    incomingStartX: estStartX,
+                    incomingWidth: estWidth,
+                    incomingVelocity: estVelocity,
+                    viewWidth: viewWidth,
+                    stageNow: stageNow,
+                    allowOverflowFallback: false
+                ) == nil {
+                    return .skippedNoLaneOrDisabled
+                }
+            }
         case .top:
-            let pinnedLanes = max(1, min(maxLanes, 5))
-            guard let lane = allocatePinnedLane(mode: .top, maxLanes: pinnedLanes) else {
+            let pinnedLanes = max(minTopLane + 1, min(maxLanes, 5 + minTopLane))
+            guard let lane = allocatePinnedLane(mode: .top, minLane: minTopLane, maxLanes: min(maxLanes, pinnedLanes)) else {
                 return .skippedNoLaneOrDisabled
             }
             preAllocatedPinnedLane = lane
         case .bottom:
-            let bottomMaxLanes = max(1, min(settings.maxRows, 4))
-            guard let lane = allocatePinnedLane(mode: .bottom, maxLanes: bottomMaxLanes) else {
+            let bottomMaxLanes = max(1, min(64, min(settings.maxRows, 4)))
+            guard let lane = allocatePinnedLane(mode: .bottom, minLane: 0, maxLanes: bottomMaxLanes) else {
                 return .skippedNoLaneOrDisabled
             }
             preAllocatedPinnedLane = lane
         }
 
+        // 2. Fetch pre-rasterized bitmap from generation-LRU cache (zero Main-Thread rasterization during playback).
         let screenScale = resolvedScreenScale()
-        let cacheKey = Self.makeBitmapCacheKey(
-            text: comment.text,
+        let cacheKey = DanmakuGlyphRasterizer.makeBitmapCacheKey(
+            text: cappedText,
             colorRgb: comment.colorRgb,
             fontSize: fontSize,
             scale: screenScale
@@ -645,13 +926,9 @@ public final class DanmakuMetalLayerView: UIView {
         let rendered: DanmakuRenderedBitmap
         if let cached = bitmapCache.get(cacheKey) {
             rendered = cached
-        } else {
-            if !allowOverflowFallback && syncCacheMissCount >= Self.maxSyncCacheMissRendersPerFrame {
-                return .deferredForBackgroundPreRaster
-            }
-            syncCacheMissCount += 1
-            guard let fresh = Self.renderOutlinedCommentBitmap(
-                text: comment.text,
+        } else if allowSyncRasterFallback {
+            guard let fresh = DanmakuGlyphRasterizer.renderOutlinedCommentBitmap(
+                text: cappedText,
                 colorRgb: comment.colorRgb,
                 fontSize: fontSize,
                 scale: screenScale
@@ -660,6 +937,8 @@ public final class DanmakuMetalLayerView: UIView {
             }
             bitmapCache.insert(fresh, for: cacheKey)
             rendered = fresh
+        } else {
+            return .deferredForBackgroundPreRaster
         }
 
         let itemWidth = rendered.pointSize.width
@@ -668,27 +947,41 @@ public final class DanmakuMetalLayerView: UIView {
         switch comment.mode {
         case .scroll:
             let baseDuration = max(4.2, min(11.0, (7.6 / max(0.5, settings.speedMultiplier))))
-            let velocity = (viewWidth + itemWidth) / CGFloat(baseDuration)
+            let velocity = max(20.0, (viewWidth + itemWidth) / CGFloat(baseDuration))
             let startX = viewWidth + 8.0 + CGFloat(max(0, staggerIndex)) * Self.sameTickStaggerStepX
             guard let lane = allocateScrollLane(
+                minLane: minTopLane,
                 maxLanes: maxLanes,
                 incomingStartX: startX,
                 incomingWidth: itemWidth,
                 incomingVelocity: velocity,
                 viewWidth: viewWidth,
+                stageNow: stageNow,
                 allowOverflowFallback: allowOverflowFallback
             ) else {
                 return .skippedNoLaneOrDisabled
             }
             let y = Self.topSafeInset + CGFloat(lane) * laneHeight
+            let endX = -itemWidth - 20.0
+            let travelSec = CFTimeInterval((startX - endX) / velocity)
             let bitmapLayer = dequeueLayer()
             configureInActiveTransaction(
                 layer: bitmapLayer,
                 bitmap: rendered,
                 scale: screenScale,
-                x: startX,
+                x: endX,
                 y: y
             )
+            let anim = CABasicAnimation(keyPath: "position.x")
+            anim.fromValue = startX
+            anim.toValue = endX
+            anim.beginTime = stageNow
+            anim.duration = travelSec
+            anim.timingFunction = CAMediaTimingFunction(name: .linear)
+            anim.fillMode = .both
+            anim.isRemovedOnCompletion = false
+            bitmapLayer.add(anim, forKey: Self.scrollAnimationKey)
+
             activeNodes.append(
                 ActiveDanmakuNode(
                     layer: bitmapLayer,
@@ -696,10 +989,11 @@ public final class DanmakuMetalLayerView: UIView {
                     laneIndex: lane,
                     width: itemWidth,
                     height: itemHeight,
-                    x: startX,
+                    startX: startX,
                     y: y,
                     velocityPxPerSec: velocity,
-                    remainingPinnedSec: 0
+                    spawnStageTime: stageNow,
+                    expireStageTime: stageNow + travelSec
                 )
             )
             return .spawned
@@ -724,10 +1018,11 @@ public final class DanmakuMetalLayerView: UIView {
                     laneIndex: lane,
                     width: itemWidth,
                     height: itemHeight,
-                    x: x,
+                    startX: x,
                     y: y,
                     velocityPxPerSec: 0,
-                    remainingPinnedSec: holdSec
+                    spawnStageTime: stageNow,
+                    expireStageTime: stageNow + holdSec
                 )
             )
             return .spawned
@@ -755,64 +1050,100 @@ public final class DanmakuMetalLayerView: UIView {
                     laneIndex: lane,
                     width: itemWidth,
                     height: itemHeight,
-                    x: x,
+                    startX: x,
                     y: y,
                     velocityPxPerSec: 0,
-                    remainingPinnedSec: holdSec
+                    spawnStageTime: stageNow,
+                    expireStageTime: stageNow + holdSec
                 )
             )
             return .spawned
         }
     }
 
-    private func hasPotentiallyOpenScrollLane(maxLanes: Int, viewWidth: CGFloat) -> Bool {
-        guard maxLanes > 0 else { return false }
+    private static func estimateCommentPointWidth(text: String, fontSize: CGFloat) -> CGFloat {
+        var units: CGFloat = 0
+        for scalar in text.unicodeScalars {
+            units += (scalar.value < 0x02E0) ? 0.56 : 1.02
+        }
+        return min(2_048.0, max(16.0, units * fontSize + 12.0))
+    }
+
+    private func hasPotentiallyOpenScrollLane(
+        minLane: Int = 0,
+        maxLanes: Int,
+        viewWidth: CGFloat,
+        stageNow: CFTimeInterval
+    ) -> Bool {
+        let clampedMax = min(64, maxLanes)
+        let clampedMin = max(0, min(minLane, clampedMax))
+        let totalCandidateLanes = clampedMax - clampedMin
+        guard totalCandidateLanes > 0 else { return false }
+
         let thresholdX = viewWidth - Self.horizontalLaneGap
-        var blockedLanes = 0
-        var seenBlocked = Set<Int>()
-        for node in activeNodes where node.mode == .scroll && node.laneIndex < maxLanes {
-            if (node.x + node.width) > thresholdX {
-                if seenBlocked.insert(node.laneIndex).inserted {
-                    blockedLanes += 1
-                    if blockedLanes >= maxLanes {
+        var blockedMask: UInt64 = 0
+        var blockedCount = 0
+
+        for node in activeNodes where node.mode == .scroll && node.laneIndex >= clampedMin && node.laneIndex < clampedMax {
+            let bit: UInt64 = 1 << UInt64(node.laneIndex)
+            if (blockedMask & bit) == 0 {
+                let tailX = node.currentX(atStageTime: stageNow) + node.width
+                if tailX > thresholdX {
+                    blockedMask |= bit
+                    blockedCount += 1
+                    if blockedCount >= totalCandidateLanes {
                         return false
                     }
                 }
             }
         }
-        return blockedLanes < maxLanes
+        return blockedCount < totalCandidateLanes
     }
 
     private func allocateScrollLane(
+        minLane: Int,
         maxLanes: Int,
         incomingStartX: CGFloat,
         incomingWidth: CGFloat,
         incomingVelocity: CGFloat,
         viewWidth: CGFloat,
+        stageNow: CFTimeInterval,
         allowOverflowFallback: Bool
     ) -> Int? {
-        for lane in 0..<maxLanes {
-            var rightmost: ActiveDanmakuNode?
-            for node in activeNodes where node.mode == .scroll && node.laneIndex == lane {
-                if let existing = rightmost {
-                    if (node.x + node.width) > (existing.x + existing.width) {
-                        rightmost = node
-                    }
-                } else {
-                    rightmost = node
-                }
+        let clampedMax = min(64, maxLanes)
+        let clampedMin = max(0, min(minLane, clampedMax))
+        guard clampedMax > clampedMin else { return nil }
+
+        // Build per-lane rightmost tail snapshot in a single O(activeNodes) pass.
+        var laneTailX = [CGFloat](repeating: -.greatestFiniteMagnitude, count: clampedMax)
+        var laneVelocity = [CGFloat](repeating: 0, count: clampedMax)
+        var laneOccupiedMask: UInt64 = 0
+
+        for node in activeNodes where node.mode == .scroll && node.laneIndex >= clampedMin && node.laneIndex < clampedMax {
+            let idx = node.laneIndex
+            let tailX = node.currentX(atStageTime: stageNow) + node.width
+            let bit: UInt64 = 1 << UInt64(idx)
+            if (laneOccupiedMask & bit) == 0 || tailX > laneTailX[idx] {
+                laneOccupiedMask |= bit
+                laneTailX[idx] = tailX
+                laneVelocity[idx] = node.velocityPxPerSec
             }
-            guard let prev = rightmost else {
+        }
+
+        for lane in clampedMin..<clampedMax {
+            let bit: UInt64 = 1 << UInt64(lane)
+            if (laneOccupiedMask & bit) == 0 {
                 return lane
             }
-            let prevTailX = prev.x + prev.width
+            let prevTailX = laneTailX[lane]
             guard prevTailX <= incomingStartX - Self.horizontalLaneGap else {
                 continue
             }
-            if incomingVelocity > prev.velocityPxPerSec {
-                let prevRemainingExitSec = max(0, prevTailX) / max(1.0, prev.velocityPxPerSec)
+            let prevVel = laneVelocity[lane]
+            if incomingVelocity > prevVel {
+                let prevRemainingExitSec = max(0, prevTailX) / max(1.0, prevVel)
                 let catchupDistance = max(0, incomingStartX - prevTailX - Self.horizontalLaneGap)
-                let catchupTime = catchupDistance / (incomingVelocity - prev.velocityPxPerSec)
+                let catchupTime = catchupDistance / (incomingVelocity - prevVel)
                 if catchupTime < prevRemainingExitSec {
                     continue
                 }
@@ -821,31 +1152,21 @@ public final class DanmakuMetalLayerView: UIView {
         }
         let _ = incomingWidth
         let _ = viewWidth
-        return allowOverflowFallback ? Int.random(in: 0..<max(1, maxLanes)) : nil
+        return allowOverflowFallback ? Int.random(in: clampedMin..<clampedMax) : nil
     }
 
-    private func allocatePinnedLane(mode: DanmuMode, maxLanes: Int) -> Int? {
-        var occupied = Set<Int>()
-        for node in activeNodes where node.mode == mode {
-            occupied.insert(node.laneIndex)
+    private func allocatePinnedLane(mode: DanmuMode, minLane: Int = 0, maxLanes: Int) -> Int? {
+        let clampedMax = min(64, maxLanes)
+        let clampedMin = max(0, min(minLane, clampedMax))
+        guard clampedMax > clampedMin else { return nil }
+        var occupiedMask: UInt64 = 0
+        for node in activeNodes where node.mode == mode && node.laneIndex >= 0 && node.laneIndex < 64 {
+            occupiedMask |= (1 << UInt64(node.laneIndex))
         }
-        for lane in 0..<maxLanes where !occupied.contains(lane) {
+        for lane in clampedMin..<clampedMax where (occupiedMask & (1 << UInt64(lane))) == 0 {
             return lane
         }
         return nil
-    }
-
-    private func bumpPreRasterGeneration() {
-        generationLock.lock()
-        preRasterGeneration &+= 1
-        generationLock.unlock()
-    }
-
-    private func currentPreRasterGeneration() -> UInt64 {
-        generationLock.lock()
-        let gen = preRasterGeneration
-        generationLock.unlock()
-        return gen
     }
 
     private func resolvedScreenScale() -> CGFloat {
@@ -865,29 +1186,39 @@ public final class DanmakuMetalLayerView: UIView {
         let slice = Array(comments[startIdx..<endIdx])
         let fontSize = CGFloat(settings.fontSize)
         let scale = resolvedScreenScale()
-        let expectedGen = currentPreRasterGeneration()
+        let genToken = generationToken
+        let expectedGen = genToken.current()
         let cache = bitmapCache
+        let showScroll = settings.showScroll
+        let showTop = settings.showTop
+        let showBottom = settings.showBottom
 
-        preRasterQueue.async { [weak self] in
+        preRasterQueue.async {
             for item in slice {
-                if let self = self {
-                    if self.currentPreRasterGeneration() != expectedGen {
-                        return
-                    }
-                } else {
+                if genToken.current() != expectedGen {
                     return
                 }
-                let key = Self.makeBitmapCacheKey(
-                    text: item.text,
+                switch item.mode {
+                case .scroll where !showScroll: continue
+                case .top where !showTop: continue
+                case .bottom where !showBottom: continue
+                default: break
+                }
+                let cappedText = DanmakuGlyphRasterizer.cappedCommentText(item.text)
+                if cappedText.isEmpty {
+                    continue
+                }
+                let key = DanmakuGlyphRasterizer.makeBitmapCacheKey(
+                    text: cappedText,
                     colorRgb: item.colorRgb,
                     fontSize: fontSize,
                     scale: scale
                 )
-                if cache.get(key) != nil {
+                if cache.contains(key) {
                     continue
                 }
-                if let rendered = Self.renderOutlinedCommentBitmap(
-                    text: item.text,
+                if let rendered = DanmakuGlyphRasterizer.renderOutlinedCommentBitmap(
+                    text: cappedText,
                     colorRgb: item.colorRgb,
                     fontSize: fontSize,
                     scale: scale
@@ -898,24 +1229,11 @@ public final class DanmakuMetalLayerView: UIView {
         }
     }
 
-    private static func makeBitmapCacheKey(
-        text: String,
-        colorRgb: UInt32,
-        fontSize: CGFloat,
-        scale: CGFloat
-    ) -> DanmakuBitmapCacheKey {
-        DanmakuBitmapCacheKey(
-            text: text,
-            colorRgb: colorRgb & 0x00FF_FFFF,
-            fontDeciPt: Int((fontSize * 10.0).rounded()),
-            scaleDeci: Int((scale * 10.0).rounded())
-        )
-    }
-
-    // MARK: - Layer Pool & Thread-Safe CoreText Two-Pass Outer-Stroke Rasterization
+    // MARK: - Layer Pool & Pinned Realignment
 
     private func dequeueLayer() -> CALayer {
         if let reused = recycledLayers.popLast() {
+            reused.removeAnimation(forKey: Self.scrollAnimationKey)
             reused.isHidden = false
             return reused
         }
@@ -924,7 +1242,7 @@ public final class DanmakuMetalLayerView: UIView {
         bitmapLayer.contentsScale = resolvedScreenScale()
         bitmapLayer.contentsGravity = .resize
         bitmapLayer.drawsAsynchronously = false
-        layer.addSublayer(bitmapLayer)
+        stageLayer.addSublayer(bitmapLayer)
         return bitmapLayer
     }
 
@@ -944,6 +1262,7 @@ public final class DanmakuMetalLayerView: UIView {
     }
 
     private func recycleLayer(_ bitmapLayer: CALayer) {
+        bitmapLayer.removeAnimation(forKey: Self.scrollAnimationKey)
         bitmapLayer.isHidden = true
         bitmapLayer.contents = nil
         if recycledLayers.count < Self.maxPoolSize {
@@ -972,38 +1291,122 @@ public final class DanmakuMetalLayerView: UIView {
         for idx in 0..<activeNodes.count {
             if activeNodes[idx].mode == .top || activeNodes[idx].mode == .bottom {
                 let centeredX = floor((viewWidth - activeNodes[idx].width) * 0.5)
-                activeNodes[idx].x = centeredX
+                activeNodes[idx].startX = centeredX
                 activeNodes[idx].layer.position = CGPoint(x: centeredX, y: activeNodes[idx].y)
             }
         }
         CATransaction.commit()
     }
 
-    private static let fontCacheLock = NSLock()
-    private static var semiboldCtFontCache: [Int: CTFont] = [:]
-
-    private static func cachedSemiboldCTFont(ofSize fontSize: CGFloat) -> CTFont {
-        let fontDeciPt = Int((fontSize * 10.0).rounded())
-        fontCacheLock.lock()
-        if let hit = semiboldCtFontCache[fontDeciPt] {
-            fontCacheLock.unlock()
-            return hit
+    /// Renders a single bullet comment using true two-pass outer-only stroke compositing:
+    /// Pass 1 strokes the outer rounded contour in black, and Pass 2 paints 100% opaque solid RGB
+    /// fill on top so variable-font CJK component seams never appear inside glyphs on iOS 17–26.
+    public static func renderOutlinedCommentImage(
+        text: String,
+        colorRgb: UInt32,
+        fontSize: CGFloat,
+        scale: CGFloat
+    ) -> UIImage {
+        let safeScale = max(1.0, scale)
+        if let bitmap = DanmakuGlyphRasterizer.renderOutlinedCommentBitmap(
+            text: DanmakuGlyphRasterizer.cappedCommentText(text),
+            colorRgb: colorRgb,
+            fontSize: fontSize,
+            scale: safeScale
+        ) {
+            return UIImage(cgImage: bitmap.cgImage, scale: safeScale, orientation: .up)
         }
-        fontCacheLock.unlock()
-
-        let resolvedSize = CGFloat(fontDeciPt) / 10.0
-        let created = UIFont.systemFont(ofSize: resolvedSize, weight: .semibold) as CTFont
-
-        fontCacheLock.lock()
-        if semiboldCtFontCache.count >= 32 {
-            semiboldCtFontCache.removeAll(keepingCapacity: true)
-        }
-        semiboldCtFontCache[fontDeciPt] = created
-        fontCacheLock.unlock()
-        return created
+        return UIImage()
     }
 
-    private static func renderOutlinedCommentBitmap(
+    public static func renderOutlinedDanmakuImageForTesting(
+        text: String,
+        colorRgb: UInt32 = 0xFFFFFF,
+        fontSize: CGFloat = 20.0,
+        scale: CGFloat = 2.0
+    ) -> UIImage {
+        renderOutlinedCommentImage(text: text, colorRgb: colorRgb, fontSize: fontSize, scale: scale)
+    }
+
+    // MARK: - Playback-Rate-Aware PLL Clock & Binary Search Cursor
+
+    private func currentInterpolatedTimeMs(atHostTime hostTime: CFTimeInterval = CACurrentMediaTime()) -> Int64 {
+        guard isPlaybackPlaying && !isExternallyPaused else {
+            return playbackAnchorMs
+        }
+        let elapsedSec = max(0, hostTime - playbackAnchorHostTime)
+        let scaledSec = min(elapsedSec, 1.5) * Double(playbackRate)
+        let clampedElapsedMs = Int64((scaledSec * 1000.0).rounded())
+        return playbackAnchorMs + clampedElapsedMs
+    }
+
+    private func seekCursor(toMs targetMs: Int64) {
+        let effectiveTargetMs = Int64(
+            DanmuSegmentCache.computeEffectiveMs(
+                rawPositionMs: Int(targetMs),
+                timeOffsetMs: settings.timeOffsetMs
+            )
+        )
+        var low = 0
+        var high = comments.count
+        while low < high {
+            let mid = (low + high) >> 1
+            let commentTimeMs = Int64(comments[mid].timeMs)
+            if commentTimeMs < effectiveTargetMs {
+                low = mid + 1
+            } else {
+                high = mid
+            }
+        }
+        nextCommentIndex = low
+        deferredMissIndex = -1
+        deferredMissTicks = 0
+        lastPreRasterEndIndex = -1
+        scheduleLookaheadPreRasterizationIfNeeded(force: true)
+    }
+}
+
+// MARK: - Nonisolated Thread-Safe CoreText Two-Pass Outer-Stroke Rasterizer
+
+private enum DanmakuGlyphRasterizer {
+    private static let maxUtf16Length = 120
+    private static let sharedColorSpace = CGColorSpaceCreateDeviceRGB()
+    private static let fontCache = DanmakuFontCache()
+
+    static func cappedCommentText(_ raw: String) -> String {
+        guard !raw.isEmpty else { return "" }
+        if raw.utf16.count <= maxUtf16Length {
+            return raw
+        }
+        var out = String()
+        out.reserveCapacity(maxUtf16Length)
+        var count = 0
+        for ch in raw {
+            let len = ch.utf16.count
+            if count + len > maxUtf16Length {
+                break
+            }
+            out.append(ch)
+            count += len
+        }
+        return out
+    }
+
+    static func makeBitmapCacheKey(
+        text: String,
+        colorRgb: UInt32,
+        fontSize: CGFloat,
+        scale: CGFloat
+    ) -> DanmakuBitmapCacheKey {
+        DanmakuBitmapCacheKey(
+            text: text,
+            colorRgb: colorRgb & 0x00FF_FFFF,
+            fontDeciPt: Int((fontSize * 10.0).rounded()),
+            scaleDeci: Int((scale * 10.0).rounded())
+        )
+    }
+
+    static func renderOutlinedCommentBitmap(
         text: String,
         colorRgb: UInt32,
         fontSize: CGFloat,
@@ -1012,7 +1415,7 @@ public final class DanmakuMetalLayerView: UIView {
         guard !text.isEmpty else { return nil }
         let safeFontSize = max(10.0, min(fontSize, 64.0))
         let safeScale = max(1.0, min(scale, 4.0))
-        let ctFont = cachedSemiboldCTFont(ofSize: safeFontSize)
+        let ctFont = fontCache.semiboldCTFont(ofSize: safeFontSize)
 
         let attrs: [CFString: Any] = [
             kCTFontAttributeName: ctFont,
@@ -1094,70 +1497,5 @@ public final class DanmakuMetalLayerView: UIView {
             pointSize: pointSize,
             byteCost: pxW * pxH * 4
         )
-    }
-
-    /// Renders a single bullet comment using true two-pass outer-only stroke compositing:
-    /// Pass 1 strokes the outer rounded contour in black, and Pass 2 paints 100% opaque solid RGB
-    /// fill on top so variable-font CJK component seams never appear inside glyphs on iOS 17–26.
-    public static func renderOutlinedCommentImage(
-        text: String,
-        colorRgb: UInt32,
-        fontSize: CGFloat,
-        scale: CGFloat
-    ) -> UIImage {
-        let safeScale = max(1.0, scale)
-        if let bitmap = renderOutlinedCommentBitmap(
-            text: text,
-            colorRgb: colorRgb,
-            fontSize: fontSize,
-            scale: safeScale
-        ) {
-            return UIImage(cgImage: bitmap.cgImage, scale: safeScale, orientation: .up)
-        }
-        return UIImage()
-    }
-
-    public static func renderOutlinedDanmakuImageForTesting(
-        text: String,
-        colorRgb: UInt32 = 0xFFFFFF,
-        fontSize: CGFloat = 20.0,
-        scale: CGFloat = 2.0
-    ) -> UIImage {
-        renderOutlinedCommentImage(text: text, colorRgb: colorRgb, fontSize: fontSize, scale: scale)
-    }
-
-    // MARK: - Playback-Rate-Aware PLL Clock & Binary Search Cursor
-
-    private func currentInterpolatedTimeMs(atHostTime hostTime: CFTimeInterval = CACurrentMediaTime()) -> Int64 {
-        guard isPlaybackPlaying && !isExternallyPaused else {
-            return playbackAnchorMs
-        }
-        let elapsedSec = max(0, hostTime - playbackAnchorHostTime)
-        let scaledSec = min(elapsedSec, 1.5) * Double(playbackRate)
-        let clampedElapsedMs = Int64((scaledSec * 1000.0).rounded())
-        return playbackAnchorMs + clampedElapsedMs
-    }
-
-    private func seekCursor(toMs targetMs: Int64) {
-        let effectiveTargetMs = Int64(
-            DanmuSegmentCache.computeEffectiveMs(
-                rawPositionMs: Int(targetMs),
-                timeOffsetMs: settings.timeOffsetMs
-            )
-        )
-        var low = 0
-        var high = comments.count
-        while low < high {
-            let mid = (low + high) >> 1
-            let commentTimeMs = Int64(comments[mid].timeMs)
-            if commentTimeMs < effectiveTargetMs {
-                low = mid + 1
-            } else {
-                high = mid
-            }
-        }
-        nextCommentIndex = low
-        lastPreRasterEndIndex = -1
-        scheduleLookaheadPreRasterizationIfNeeded(force: true)
     }
 }

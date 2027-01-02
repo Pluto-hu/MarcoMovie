@@ -66,20 +66,32 @@ final class OnlineSubtitleDanmakuService {
         String baseUrl;
         boolean enabled = true;
         long latencyMs = -1;
+        String statusText = "";
 
         DanmakuSource(String name, String baseUrl, boolean enabled, long latencyMs) {
+            this(name, baseUrl, enabled, latencyMs, "");
+        }
+
+        DanmakuSource(
+                String name, String baseUrl, boolean enabled, long latencyMs, String statusText) {
             this.name = name;
             this.baseUrl = baseUrl;
             this.enabled = enabled;
             this.latencyMs = latencyMs;
+            this.statusText = statusText == null ? "" : statusText.trim();
         }
 
         JSONObject toJson() throws Exception {
-            return new JSONObject()
-                    .put("name", name)
-                    .put("url", baseUrl)
-                    .put("enabled", enabled)
-                    .put("latencyMs", latencyMs);
+            JSONObject out =
+                    new JSONObject()
+                            .put("name", name)
+                            .put("url", baseUrl)
+                            .put("enabled", enabled)
+                            .put("latencyMs", latencyMs);
+            if (statusText != null && !statusText.isEmpty()) {
+                out.put("status", statusText);
+            }
+            return out;
         }
     }
 
@@ -98,33 +110,101 @@ final class OnlineSubtitleDanmakuService {
     }
 
     /**
-     * Pure-JVM testable protocol-aware benchmark: only counts sources passing real Dandanplay v2
-     * JSON validation (rejecting HTTP 404/401/403 and business auth failures).
+     * Pure-JVM testable protocol-aware benchmark: probes all configured sources concurrently across
+     * BOTH {@code /api/v2/search/episodes} and {@code /api/v2/search/anime} (supporting Dandanplay
+     * v2, {@code logvar/danmu_api}, and {@code huangxd-/danmu_api}) while recording exact failure
+     * diagnostics.
      */
     static List<DanmakuSource> benchmarkSourcesSync(
             List<DanmakuSource> sources, String sampleKeyword) {
+        return benchmarkSourcesSync(sources, sampleKeyword, "", "");
+    }
+
+    static final long FAILED_LATENCY_MS = 99_999L;
+
+    static List<DanmakuSource> benchmarkSourcesSync(
+            List<DanmakuSource> sources, String sampleKeyword, String appId, String appSecret) {
         if (sources == null || sources.isEmpty()) return new ArrayList<>();
-        String kw =
+        List<DanmakuSource> valid = new ArrayList<>(sources.size());
+        for (DanmakuSource src : sources) {
+            if (src != null) valid.add(src);
+        }
+        if (valid.isEmpty()) return valid;
+        final String kw =
                 sampleKeyword == null || sampleKeyword.trim().isEmpty()
                         ? "三体"
                         : sampleKeyword.trim();
-        for (DanmakuSource src : sources) {
-            if (src == null) continue;
-            DanmuSourceManager.ProbeResult probe =
-                    DanmuSourceManager.probeSingleOrigin(src.baseUrl, kw);
-            src.latencyMs = probe.ok ? Math.max(1L, probe.latencyMs) : 9999L;
+        int threads = Math.max(1, Math.min(4, valid.size()));
+        java.util.concurrent.ExecutorService pool =
+                java.util.concurrent.Executors.newFixedThreadPool(
+                        threads,
+                        r -> {
+                            Thread t = new Thread(r, "danmu-bench");
+                            t.setDaemon(true);
+                            return t;
+                        });
+        try {
+            List<java.util.concurrent.Future<?>> futures = new ArrayList<>(valid.size());
+            for (final DanmakuSource src : valid) {
+                futures.add(
+                        pool.submit(
+                                () -> {
+                                    DanmuSourceManager.ProbeResult probe =
+                                            DanmuSourceManager.probeSingleOrigin(
+                                                    src.baseUrl, kw, appId, appSecret);
+                                    if (probe.ok) {
+                                        src.latencyMs = Math.max(1L, probe.latencyMs);
+                                        src.statusText = "";
+                                    } else {
+                                        src.latencyMs = FAILED_LATENCY_MS;
+                                        src.statusText =
+                                                probe.statusTag.isEmpty() ? "不可用" : probe.statusTag;
+                                    }
+                                }));
+            }
+            for (java.util.concurrent.Future<?> f : futures) {
+                try {
+                    f.get();
+                } catch (Exception ignored) {
+                }
+            }
+        } finally {
+            pool.shutdownNow();
         }
-        Collections.sort(
-                sources,
+        Comparator<DanmakuSource> cmp =
                 new Comparator<DanmakuSource>() {
                     @Override
                     public int compare(DanmakuSource a1, DanmakuSource b1) {
-                        long la = a1.latencyMs < 0 ? 9998L : a1.latencyMs;
-                        long lb = b1.latencyMs < 0 ? 9998L : b1.latencyMs;
+                        if (a1 == b1) return 0;
+                        if (a1 == null) return 1;
+                        if (b1 == null) return -1;
+                        long la = a1.latencyMs < 0 ? (FAILED_LATENCY_MS - 1L) : a1.latencyMs;
+                        long lb = b1.latencyMs < 0 ? (FAILED_LATENCY_MS - 1L) : b1.latencyMs;
                         return Long.compare(la, lb);
                     }
-                });
-        return sources;
+                };
+        Collections.sort(valid, cmp);
+        if (valid.size() == sources.size()) {
+            try {
+                for (int i = 0; i < valid.size(); i++) {
+                    sources.set(i, valid.get(i));
+                }
+            } catch (UnsupportedOperationException ignored) {
+            }
+        } else {
+            try {
+                sources.clear();
+                sources.addAll(valid);
+            } catch (UnsupportedOperationException ignored) {
+                try {
+                    for (int i = 0; i < sources.size(); i++) {
+                        sources.set(i, i < valid.size() ? valid.get(i) : null);
+                    }
+                } catch (UnsupportedOperationException ignored2) {
+                }
+            }
+        }
+        return valid;
     }
 
     /** Benchmarks all user-configured Danmaku sources and sorts fastest reachable endpoints first. */
@@ -135,9 +215,10 @@ final class OnlineSubtitleDanmakuService {
             if (callback != null) callback.onResult(sources);
             return;
         }
+        final DanmuSettingsPanel.DanmuConfig cfg = DanmuSettingsPanel.loadConfig(a, a.isTvDevice());
         a.worker.execute(
                 () -> {
-                    benchmarkSourcesSync(sources, "三体");
+                    benchmarkSourcesSync(sources, "庆余年", cfg.appId, cfg.appSecret);
                     saveDanmakuSources(a, sources);
                     a.ui.post(
                             () -> {
@@ -145,106 +226,6 @@ final class OnlineSubtitleDanmakuService {
                                     callback.onResult(sources);
                             });
                 });
-    }
-
-    /** Resolves Danmaku JSON text from the unified configured Danmaku sources via DandanplayProvider. */
-    static void searchAndLoadDanmakuAsync(
-            final MainActivity a,
-            final String videoTitle,
-            final String episodeName,
-            final Callback<String> onDanmakuBody) {
-        if (a == null || videoTitle == null || onDanmakuBody == null) return;
-        final SeasonParser.SeasonMeta sm = SeasonParser.parseSeasonMeta(videoTitle);
-        final String cleanSeries = EpisodeNameCleaner.cleanSearchTitle(sm.baseTitle);
-        final EpisodeNameCleaner.CleanedEpisode cleanEp =
-                EpisodeNameCleaner.clean(episodeName, cleanSeries, 0);
-
-        a.worker.execute(
-                () -> {
-                    try {
-                        DanmuSettingsPanel.DanmuConfig cfg =
-                                DanmuSettingsPanel.loadConfig(a, a.isTvDevice());
-                        List<DanmakuSource> unified = loadDanmakuSources(a);
-                        String origins = DanmuSourceManager.enabledOriginsMultiline(unified);
-                        if (!origins.isEmpty()) {
-                            String appId = cfg.appId;
-                            String appSecret = cfg.appSecret;
-                            if (appId.isEmpty()) {
-                                appId =
-                                        a.secretsPrefs()
-                                                .getString(Prefs.SECRET_DANDAN_APP_ID, "")
-                                                .trim();
-                            }
-                            if (appSecret.isEmpty()) {
-                                appSecret =
-                                        a.secretsPrefs()
-                                                .getString(Prefs.SECRET_DANDAN_SECRET, "")
-                                                .trim();
-                            }
-                            DandanplayProvider provider =
-                                    new DandanplayProvider(origins, appId, appSecret);
-                            DanmuProvider.MatchQuery query =
-                                    new DanmuProvider.MatchQuery(
-                                            cleanSeries,
-                                            episodeName == null ? "" : episodeName,
-                                            sm.seasonNumber,
-                                            cleanEp.episodeNumber,
-                                            0L);
-                            DanmuProvider.CancellationToken token =
-                                    new DanmuProvider.CancellationToken();
-                            List<DanmuProvider.Candidate> candidates =
-                                    provider.matchOrSearch(query, token);
-                            if (candidates != null && !candidates.isEmpty()) {
-                                DanmuProvider.EpisodeSession session =
-                                        provider.openSession(
-                                                candidates.get(0).boundEpisodeId, token);
-                                List<DanmuProvider.DanmuItem> items = session.preloadComments;
-                                if (items != null && !items.isEmpty()) {
-                                    JSONArray commentsArr = new JSONArray();
-                                    for (DanmuProvider.DanmuItem item : items) {
-                                        String pField =
-                                                String.format(
-                                                        Locale.US,
-                                                        "%.2f,%d,%d",
-                                                        item.timeMs / 1000.0,
-                                                        item.mode,
-                                                        item.rgbColor & 0xFFFFFF);
-                                        commentsArr.put(
-                                                new JSONObject()
-                                                        .put("cid", item.id)
-                                                        .put("p", pField)
-                                                        .put("m", item.text));
-                                    }
-                                    final String payload =
-                                            new JSONObject()
-                                                    .put("comments", commentsArr)
-                                                    .toString();
-                                    a.ui.post(() -> onDanmakuBody.onResult(payload));
-                                    return;
-                                }
-                            }
-                        }
-                    } catch (Exception ignored) {
-                    }
-                    a.ui.post(() -> onDanmakuBody.onResult(null));
-                });
-    }
-
-    private static String extractDandanComments(String base, String searchRaw) throws Exception {
-        return extractDandanCommentsWithHeaders(base, searchRaw, Collections.emptyMap());
-    }
-
-    private static String extractDandanCommentsWithHeaders(
-            String base, String searchRaw, Map<String, String> headers) throws Exception {
-        if (searchRaw == null || !searchRaw.startsWith("{")) return null;
-        JSONArray animes = new JSONObject(searchRaw).optJSONArray("animes");
-        if (animes == null || animes.length() == 0) return null;
-        JSONArray eps = animes.getJSONObject(0).optJSONArray("episodes");
-        if (eps == null || eps.length() == 0) return null;
-        long epId = eps.getJSONObject(0).optLong("episodeId", 0);
-        if (epId <= 0) return null;
-        return TmdbService.httpGet(
-                base + "/api/v2/comment/" + epId + "?withRelated=true&chConvert=1", headers);
     }
 
     private static final Pattern EXTRA_SUBTITLE_MODIFIER_BRACKETS =
@@ -831,7 +812,8 @@ final class OnlineSubtitleDanmakuService {
                                     if (!isSelectionStillActive(selection, stateProbe)) return;
                                     if (a.player instanceof SystemPlayer
                                             && !"application/x-subrip".equals(stagedMime)) {
-                                        a.notice("系统播放器仅支持外挂 SRT 字幕；请切换 Media3 或 MPV 播放 ASS/VTT 字幕。");
+                                        a.notice(
+                                                "系统播放器仅支持外挂 SRT 字幕；请切换 Media3 或 MPV 播放 ASS/VTT 字幕。");
                                         return;
                                     }
                                     if (a.playbackControls != null) {
@@ -1362,13 +1344,9 @@ final class OnlineSubtitleDanmakuService {
                 && (bytes[1] & 0xFF) == 0xBB
                 && (bytes[2] & 0xFF) == 0xBF) {
             raw = new String(bytes, 3, bytes.length - 3, StandardCharsets.UTF_8);
-        } else if (bytes.length >= 2
-                && (bytes[0] & 0xFF) == 0xFF
-                && (bytes[1] & 0xFF) == 0xFE) {
+        } else if (bytes.length >= 2 && (bytes[0] & 0xFF) == 0xFF && (bytes[1] & 0xFF) == 0xFE) {
             raw = new String(bytes, 2, bytes.length - 2, StandardCharsets.UTF_16LE);
-        } else if (bytes.length >= 2
-                && (bytes[0] & 0xFF) == 0xFE
-                && (bytes[1] & 0xFF) == 0xFF) {
+        } else if (bytes.length >= 2 && (bytes[0] & 0xFF) == 0xFE && (bytes[1] & 0xFF) == 0xFF) {
             raw = new String(bytes, 2, bytes.length - 2, StandardCharsets.UTF_16BE);
         } else {
             Charset bomlessUtf16 = detectBomlessUtf16(bytes);
@@ -1525,9 +1503,7 @@ final class OnlineSubtitleDanmakuService {
                 isolatedWestern++;
             }
         }
-        return isolatedWestern > 0
-                && cjkHighHighPairs == 0
-                && asciiLetters >= isolatedWestern * 4;
+        return isolatedWestern > 0 && cjkHighHighPairs == 0 && asciiLetters >= isolatedWestern * 4;
     }
 
     private static Charset detectBomlessUtf16(byte[] bytes) {

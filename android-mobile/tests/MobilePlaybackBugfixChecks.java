@@ -1,5 +1,7 @@
 package com.pilipala.marcomovie;
 
+import org.json.JSONObject;
+
 import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.InputStream;
@@ -13,17 +15,15 @@ import java.util.List;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.zip.Deflater;
-import org.json.JSONObject;
 
 /**
- * Pure-JVM regression suite covering the 4 real-device mobile playback & episode UI bugfixes:
- * 1. Dolby Vision color accuracy (MPV libplacebo mediacodec-copy + target-colorspace-hint=no +
- *    colormatrix=dolbyvision + DV5 direct-to-MPV routing skipping SystemPlayer + HDR base-layer
- *    normalization).
- * 2. Episode number tile tap bounce vertical clipping prevention.
- * 3. Zero-stall live MoviePlayer handoff across portrait inline <-> landscape fullscreen.
- * 4. Zero drama title flashing during player engine switches (in-place engine swap + manual
- *    fallback-flag clearing + PlayerChrome relayout/status stability + ClearLogo preservation).
+ * Pure-JVM regression suite covering the 4 real-device mobile playback & episode UI bugfixes: 1.
+ * Dolby Vision color accuracy (MPV libplacebo mediacodec-copy + target-colorspace-hint=no +
+ * colormatrix=dolbyvision + DV5 direct-to-MPV routing skipping SystemPlayer + HDR base-layer
+ * normalization). 2. Episode number tile tap bounce vertical clipping prevention. 3. Zero-stall
+ * live MoviePlayer handoff across portrait inline <-> landscape fullscreen. 4. Zero drama title
+ * flashing during player engine switches (in-place engine swap + manual fallback-flag clearing +
+ * PlayerChrome relayout/status stability + ClearLogo preservation).
  */
 public final class MobilePlaybackBugfixChecks {
     private static int passed = 0;
@@ -182,7 +182,8 @@ public final class MobilePlaybackBugfixChecks {
                                 PlaybackController.MEDIA_KEY_FORCE_MPV_SOFTWARE_DOVI)
                         && !dv5FsMedia.optBoolean("_systemFallback")
                         && !dv5FsMedia.optBoolean("_softwareFallback"),
-                "Bug1: fullscreen DV5 skips SystemPlayer & SW, jumps directly to MPV with software DOVI flag");
+                "Bug1: fullscreen DV5 skips SystemPlayer & SW, jumps directly to MPV with software"
+                        + " DOVI flag");
 
         // DV Profile 5 inline fallback must also skip SW and SystemPlayer, jumping straight to MPV!
         JSONObject dv5InlineMedia = new JSONObject();
@@ -205,7 +206,8 @@ public final class MobilePlaybackBugfixChecks {
                                 PlaybackController.MEDIA_KEY_FORCE_MPV_SOFTWARE_DOVI)
                         && !dv5InlineMedia.optBoolean("_systemFallback")
                         && !dv5InlineMedia.optBoolean("_softwareFallback"),
-                "Bug1: inline 7-arg advanceFallbackPlan routes DV5 straight to MPV with software DOVI flag");
+                "Bug1: inline 7-arg advanceFallbackPlan routes DV5 straight to MPV with software"
+                        + " DOVI flag");
 
         // Android hevc_mediacodec strips DV RPUs & turns Profile 5 purple/blue -> auto hwdec=no!
         check(
@@ -247,7 +249,8 @@ public final class MobilePlaybackBugfixChecks {
                                 false)
                         && MpvPlayer.requiresSoftwareDecodeForDolbyVision(
                                 -1, "", "", "", "", "", "mediacodec-copy", true),
-                "Bug1: requiresSoftwareDecodeForDolbyVision triggers hwdec=no for DV5, DV7/8 on mediacodec, and stripped DV5 nv12+bt.2020+bt.1886+full signature");
+                "Bug1: requiresSoftwareDecodeForDolbyVision triggers hwdec=no for DV5, DV7/8 on"
+                        + " mediacodec, and stripped DV5 nv12+bt.2020+bt.1886+full signature");
         check(
                 !MpvPlayer.requiresSoftwareDecodeForDolbyVision(
                                 -1,
@@ -267,7 +270,8 @@ public final class MobilePlaybackBugfixChecks {
                                 "nv12",
                                 "mediacodec-copy",
                                 false),
-                "Bug1: requiresSoftwareDecodeForDolbyVision keeps HW decode for standard SDR and non-DV HDR10");
+                "Bug1: requiresSoftwareDecodeForDolbyVision keeps HW decode for standard SDR and"
+                        + " non-DV HDR10");
 
         // Static wiring checks for MPV / MoviePlayer / PlaybackController / DecoderRenderersFactory
         String mpvSrc = readUtf8(new File(srcRoot, "MpvPlayer.java"));
@@ -278,17 +282,20 @@ public final class MobilePlaybackBugfixChecks {
                         && mpvSrc.contains("public boolean outputsHdrSurface()")
                         && mpvSrc.contains("resolveTargetColorspaceHint(eglHdrPassthrough)")
                         && mpvSrc.contains("ensureDolbyVisionPipeline()"),
-                "Bug1 wiring: MpvPlayer observes DV profile + colormatrix, switches to hwdec=no for DV, disables EGL HDR hint");
+                "Bug1 wiring: MpvPlayer observes DV profile + colormatrix, switches to hwdec=no for"
+                        + " DV, disables EGL HDR hint");
 
         String pcSrc = readUtf8(new File(srcRoot, "PlaybackController.java"));
         check(
                 pcSrc.contains("outputsHdrSurface()"),
-                "Bug1 wiring: PlaybackController checks mp.outputsHdrSurface() before window COLOR_MODE_HDR");
+                "Bug1 wiring: PlaybackController checks mp.outputsHdrSurface() before window"
+                        + " COLOR_MODE_HDR");
 
         String decSrc = readUtf8(new File(srcRoot, "DecoderRenderersFactory.java"));
         check(
                 decSrc.contains("forceHdr10Base") && decSrc.contains("Prefs.VIDEO_OUTPUT"),
-                "Bug1 wiring: DecoderRenderersFactory enforces HDR10/HLG base layer and TextureView SDR tone-map");
+                "Bug1 wiring: DecoderRenderersFactory enforces HDR10/HLG base layer and TextureView"
+                        + " SDR tone-map");
     }
 
     private static void testBug2EpisodeNumberBounceClipping(File srcRoot) throws Exception {
@@ -312,7 +319,8 @@ public final class MobilePlaybackBugfixChecks {
                         && detailSrc.contains("numScroll.setPadding(a.dp(4), numBouncePadV")
                         && detailSrc.contains("disableClippingCompat(bodyHost)")
                         && detailSrc.contains("disableClippingCompat(grid)"),
-                "Bug2 wiring: MobileDetailScreen disables clipping & adds vertical bounce padding on episode rows");
+                "Bug2 wiring: MobileDetailScreen disables clipping & adds vertical bounce padding"
+                        + " on episode rows");
 
         String sheetSrc = readUtf8(new File(srcRoot, "InlineDetailSheet.java"));
         check(
@@ -349,19 +357,22 @@ public final class MobilePlaybackBugfixChecks {
                         && pcSrc.contains("consumeMatchingLiveHandoff(")
                         && pcSrc.contains("inline.adoptLivePlayer(")
                         && pcSrc.contains("controls.prepared(true);"),
-                "Bug3 wiring: PlaybackController adopts live player in fullscreen and hands off back to inline without release/seek");
+                "Bug3 wiring: PlaybackController adopts live player in fullscreen and hands off"
+                        + " back to inline without release/seek");
 
         String mainSrc = readUtf8(new File(srcRoot, "MainActivity.java"));
         check(
                 mainSrc.contains("pendingLiveHandoff == null"),
-                "Bug3 wiring: MainActivity.open bypasses blocking detailToPlayer transition during live handoff");
+                "Bug3 wiring: MainActivity.open bypasses blocking detailToPlayer transition during"
+                        + " live handoff");
 
         String detailSrc = readUtf8(new File(srcRoot, "MobileDetailScreen.java"));
         check(
                 detailSrc.contains("inlineSheetRef[0].getParent() == stageFrame")
                         && detailSrc.contains(
                                 "rebindLiveInlinePlayer(a, inlineSlot, targetInlineW"),
-                "Bug3 wiring: MobileDetailScreen preserves inline SurfaceView in place on orientation settle");
+                "Bug3 wiring: MobileDetailScreen preserves inline SurfaceView in place on"
+                        + " orientation settle");
 
         // Bug3 + DV5 continuity: MpvPlayer uses TextureView + RetainedSurface handoff so toggling
         // portrait inline <-> landscape fullscreen never triggers vo="null" / HEVC decoder flush /
@@ -373,7 +384,8 @@ public final class MobilePlaybackBugfixChecks {
                 PlaybackController.shouldUseCompatibleVideoOutput(1, false, false)
                         && PlaybackController.shouldUseCompatibleVideoOutput(0, true, false)
                         && PlaybackController.shouldUseCompatibleVideoOutput(0, false, true),
-                "Bug3+DV5: MPV / software / explicit compatible mode uses transferable TextureView");
+                "Bug3+DV5: MPV / software / explicit compatible mode uses transferable"
+                        + " TextureView");
 
         String voSrc = readUtf8(new File(srcRoot, "VideoOutput.java"));
         check(
@@ -381,7 +393,8 @@ public final class MobilePlaybackBugfixChecks {
                         && voSrc.contains("RetainedSurface detachTextureForHandoff()")
                         && voSrc.contains("texture.setSurfaceTexture(adopted.surfaceTexture)")
                         && voSrc.contains("return false;"),
-                "Bug3+DV5 wiring: VideoOutput detaches and adopts live SurfaceTexture without destroying Surface");
+                "Bug3+DV5 wiring: VideoOutput detaches and adopts live SurfaceTexture without"
+                        + " destroying Surface");
         check(
                 inlineSrc.contains("surfaceView.detachTextureForHandoff()")
                         && inlineSrc.contains("new VideoOutput(a, true, retainedSurface)")
@@ -392,7 +405,8 @@ public final class MobilePlaybackBugfixChecks {
                         && pcSrc.contains("a.playbackControls.surface.detachTextureForHandoff()")
                         && pcSrc.contains("new VideoOutput(a, useCompatibleOutput, adoptedSurface)")
                         && pcSrc.contains("retainedSurface.releaseIfUnconsumed()"),
-                "Bug3+DV5 wiring: Bidirectional MpvPlayer handoff & rotation reparenting transfer live SurfaceTexture without vo=null");
+                "Bug3+DV5 wiring: Bidirectional MpvPlayer handoff & rotation reparenting transfer"
+                        + " live SurfaceTexture without vo=null");
     }
 
     private static void testBug4NoTitleFlashOnEngineSwitch(File srcRoot) throws Exception {
@@ -436,7 +450,8 @@ public final class MobilePlaybackBugfixChecks {
                 controlsSrc.contains("PlaybackController.clearAllManualSwitchFlags(")
                         && controlsSrc.contains("PlaybackController.swapFullscreenPlayerInPlace(")
                         && controlsSrc.contains("void replaceSurface(VideoOutput nextSurface)"),
-                "Bug4 wiring: PlaybackControls.reload swaps engine in place without tearing down PlayerChrome");
+                "Bug4 wiring: PlaybackControls.reload swaps engine in place without tearing down"
+                        + " PlayerChrome");
 
         String chromeSrc = readUtf8(new File(srcRoot, "PlayerChrome.java"));
         check(
@@ -445,13 +460,15 @@ public final class MobilePlaybackBugfixChecks {
                         && chromeSrc.contains("boolean headingSteady =")
                         && chromeSrc.contains(
                                 "if (!nextHeaderTitle.contentEquals(titleView.getText()))"),
-                "Bug4 wiring: PlayerChrome guards titleView textSize/text, overlay padding, and heading animation");
+                "Bug4 wiring: PlayerChrome guards titleView textSize/text, overlay padding, and"
+                        + " heading animation");
 
         String titleViewSrc = readUtf8(new File(srcRoot, "MobileArtisticTitleView.java"));
         check(
                 titleViewSrc.contains("workKey.equals(this.boundWorkKey)")
                         && titleViewSrc.contains("showingClearLogo"),
-                "Bug4 wiring: MobileArtisticTitleView preserves ClearLogo across same-work relayouts");
+                "Bug4 wiring: MobileArtisticTitleView preserves ClearLogo across same-work"
+                        + " relayouts");
     }
 
     private static void testBug5QuarkDeadProxyAndInlineFallback(File srcRoot) throws Exception {
@@ -593,17 +610,20 @@ public final class MobilePlaybackBugfixChecks {
         String cspSrc = readUtf8(new File(srcRoot, "CspEngine.java"));
         check(
                 cspSrc.contains(".selectedQuarkFile(parsedSpec, grant, guard)")
-                        && readUtf8(new File(srcRoot, "PlaybackController.java")).contains("library.openQuarkDestination(")
+                        && readUtf8(new File(srcRoot, "PlaybackController.java"))
+                                .contains(".openQuarkDestination(")
                         && cspSrc.contains("recoverQuarkShare(")
                         && cspSrc.contains("isFtyLocalProxyUrl(")
                         && cspSrc.contains("deliversLocalProxyBytes("),
-                "Bug5 wiring: CspEngine detects dead FTY Quark local proxy and recovers via CloudMediaProxy");
+                "Bug5 wiring: CspEngine detects dead FTY Quark local proxy and recovers via"
+                        + " CloudMediaProxy");
 
         String proxySrc = readUtf8(new File(srcRoot, "LocalProxy.java"));
         check(
                 proxySrc.contains("TrackingOutputStream")
                         && proxySrc.contains("Upstream probe read failed"),
-                "Bug5 wiring: LocalProxy returns 502 instead of silent 0-byte EOF on route/probe errors");
+                "Bug5 wiring: LocalProxy returns 502 instead of silent 0-byte EOF on route/probe"
+                        + " errors");
 
         String cacheSrc = readUtf8(new File(srcRoot, "MediaDiskCache.java"));
         check(
@@ -617,7 +637,8 @@ public final class MobilePlaybackBugfixChecks {
                         && netdiskSrc.contains("if (lastStatus == 2)")
                         && netdiskSrc.contains("fetchQuarkTranscodedFmp4Url(")
                         && !netdiskSrc.contains("saveAs.optJSONArray(\"save_as_select_top_fids\")"),
-                "Bug5 wiring: PersonalNetdiskLibrary isolates marco_temp, handles .iso fMP4 fallback, and never uses save_as_select_top_fids");
+                "Bug5 wiring: PersonalNetdiskLibrary isolates marco_temp, handles .iso fMP4"
+                        + " fallback, and never uses save_as_select_top_fids");
 
         String inlineSrc = readUtf8(new File(srcRoot, "MobileInlinePlayer.java"));
         check(
@@ -625,7 +646,8 @@ public final class MobilePlaybackBugfixChecks {
                         && inlineSrc.contains("showInlineLoading(\"正在解析播放地址…\")")
                         && inlineSrc.contains("showInlineLoading(\"正在解析并进入全屏…\")")
                         && inlineSrc.contains("a.clearPlaybackLoading()"),
-                "Bug5 wiring: MobileInlinePlayer shows resolving status and keeps player visible when expanding mid-resolve");
+                "Bug5 wiring: MobileInlinePlayer shows resolving status and keeps player visible"
+                        + " when expanding mid-resolve");
     }
 
     private static void testBug6DolbyVisionFrame0ShaderAndProactiveRouting(
@@ -680,7 +702,8 @@ public final class MobilePlaybackBugfixChecks {
         check(
                 autoPlan.engine == PlaybackController.ENGINE_MPV
                         && autoPlan.fallbackReason.isEmpty(),
-                "Bug6: Auto (ENGINE_MEDIA3) proactively plans MPV on attempt #1 without fallback toast");
+                "Bug6: Auto (ENGINE_MEDIA3) proactively plans MPV on attempt #1 without fallback"
+                        + " toast");
 
         // Explicit ENGINE_SYSTEM / ENGINE_IJK remain respected
         PlaybackController.EnginePlan sysPlan =
@@ -733,14 +756,17 @@ public final class MobilePlaybackBugfixChecks {
         // 3. DV Profile 5 GPU fallback shader activation policy (STRICTLY Profile 5 + missing RPU)
         check(
                 MpvPlayer.shouldEnableDolbyVisionP5FallbackShader(5, "bt.709", "no", "gpu-next"),
-                "Bug6: enables DV5 IPT fallback shader when profile=5, cm=bt.709, hwdec=no, vo=gpu-next");
+                "Bug6: enables DV5 IPT fallback shader when profile=5, cm=bt.709, hwdec=no,"
+                        + " vo=gpu-next");
         check(
                 MpvPlayer.shouldEnableDolbyVisionP5FallbackShader(5, "", "no", "gpu-next"),
-                "Bug6: enables DV5 IPT fallback shader pre-first-frame when profile=5 and cm is empty");
+                "Bug6: enables DV5 IPT fallback shader pre-first-frame when profile=5 and cm is"
+                        + " empty");
         check(
                 MpvPlayer.shouldEnableDolbyVisionP5FallbackShader(
                         5, "dolbyvision", "no", "gpu-next"),
-                "Bug6: keeps DV5 GPU shader armed across RPU transitions (shader's GPU-synchronous PQ guard passes RPU frames through with zero race)");
+                "Bug6: keeps DV5 GPU shader armed across RPU transitions (shader's GPU-synchronous"
+                        + " PQ guard passes RPU frames through with zero race)");
         check(
                 !MpvPlayer.shouldEnableDolbyVisionP5FallbackShader(
                         5, "bt.2020-ncl", "mediacodec-copy", "gpu-next"),
@@ -792,7 +818,8 @@ public final class MobilePlaybackBugfixChecks {
                         && shaderSrc.contains("linearize(vec4(1.0)).r > 2.0")
                         && shaderSrc.contains("0.0975689")
                         && shaderSrc.contains("0.658555"),
-                "Bug6: DV5 GLSL shader contains HOOK MAIN, Adreno-safe textureLod, GPU-synchronous PQ pass-through guard, IPT-PQ-C2 matrix, and BT.2390 EETF");
+                "Bug6: DV5 GLSL shader contains HOOK MAIN, Adreno-safe textureLod, GPU-synchronous"
+                        + " PQ pass-through guard, IPT-PQ-C2 matrix, and BT.2390 EETF");
 
         String mpvSrc = readUtf8(new File(srcRoot, "MpvPlayer.java"));
         check(
@@ -800,7 +827,8 @@ public final class MobilePlaybackBugfixChecks {
                         && mpvSrc.contains("syncDolbyVisionFallbackShader()")
                         && mpvSrc.contains("postAtFrontOfQueue")
                         && mpvSrc.contains("setOptionString(\"ytdl\", \"no\")"),
-                "Bug6 wiring: MpvPlayer manages DV5 GPU fallback shader with front-of-queue updates and ytdl=no");
+                "Bug6 wiring: MpvPlayer manages DV5 GPU fallback shader with front-of-queue updates"
+                        + " and ytdl=no");
 
         // 6. Disguised Quark .iso container magic-byte detection
         byte[] mkvHdr = new byte[] {0x1A, 0x45, (byte) 0xDF, (byte) 0xA3, 0x01, 0x00, 0x00, 0x00};
@@ -913,12 +941,16 @@ public final class MobilePlaybackBugfixChecks {
     private static byte[] buildMplsBytes(String[] clips, long[] durationsSec) {
         ByteArrayOutputStream itemsBuf = new ByteArrayOutputStream();
         for (int i = 0; i < clips.length; i++) {
-            byte[] item = new byte[24];
-            putU16BE(item, 0, 22);
+            byte[] item = new byte[30];
+            putU16BE(item, 0, 28);
             byte[] c = clips[i].getBytes(StandardCharsets.ISO_8859_1);
             System.arraycopy(c, 0, item, 2, Math.min(5, c.length));
-            putU32BE(item, 16, 45000L);
-            putU32BE(item, 20, 45000L + durationsSec[i] * 45000L);
+            byte[] codec = "M2TS".getBytes(StandardCharsets.ISO_8859_1);
+            System.arraycopy(codec, 0, item, 7, 4);
+            // Official BD-ROM PlayItem layout: IN_time at base+12 (pos+14), OUT_time at base+16
+            // (pos+18).
+            putU32BE(item, 14, 27_000_000L);
+            putU32BE(item, 18, 27_000_000L + durationsSec[i] * 45000L);
             itemsBuf.write(item, 0, item.length);
         }
         byte[] items = itemsBuf.toByteArray();
@@ -1162,7 +1194,8 @@ public final class MobilePlaybackBugfixChecks {
                                 PlaybackController.ENGINE_MEDIA3, 2001)
                         && !MobileInlinePlayer.isNetdiskRecoverableError(
                                 PlaybackController.ENGINE_MEDIA3, 4001),
-                "Bug7: netdisk error recovery covers both Media3 IO (2xxx) and MPV load/interrupt (-1)");
+                "Bug7: netdisk error recovery covers both Media3 IO (2xxx) and MPV load/interrupt"
+                        + " (-1)");
 
         // 4. End-to-end BlurayIsoProxy: ISO-9660 + MPLS fake-loop filter + HTTP 206 streaming
         byte[] clip1 = new byte[3000];
@@ -1201,7 +1234,8 @@ public final class MobilePlaybackBugfixChecks {
                     isoLease != null
                             && "00001.MPLS".equalsIgnoreCase(isoLease.resolution.playlistName)
                             && isoLease.resolution.totalBytes == expectedConcat.length,
-                    "Bug7: ISO-9660 Blu-ray filters fake-loop MPLS and picks clean 2-clip main feature");
+                    "Bug7: ISO-9660 Blu-ray filters fake-loop MPLS and picks clean 2-clip main"
+                            + " feature");
             String streamUrl = proxy.leaseUrl(isoLease);
 
             // Cross-segment HTTP 206 Range read spanning end of clip1 into clip2
@@ -1292,7 +1326,8 @@ public final class MobilePlaybackBugfixChecks {
                         && pcSrc.contains("resolveVodPrepareTimeoutMs")
                         && inlineSrc.contains("isNetdiskRecoverableError")
                         && netdiskSrc.contains("hasDiscImageVolumeDescriptors"),
-                "Bug7 wiring: BlurayIsoProxy, Quark UDF detection, MPV raw-iso guard, and prepare timeouts wired across inline & fullscreen");
+                "Bug7 wiring: BlurayIsoProxy, Quark UDF detection, MPV raw-iso guard, and prepare"
+                        + " timeouts wired across inline & fullscreen");
     }
 
     private static void testBug8WatermarkHudAndRecentIssues(File srcRoot) throws Exception {
@@ -1338,7 +1373,8 @@ public final class MobilePlaybackBugfixChecks {
                                         Prefs.PLAYER_CORNER_HUD_FOLLOW_CONTROLS, true))
                         && Boolean.TRUE.equals(
                                 Prefs.sanitizeMobileSetting(Prefs.UPDATE_PREFER_GITHUB, true)),
-                "Bug8: Prefs.sanitizeMobileSetting validates watermark, HUD follow-controls, and update source priority ranges");
+                "Bug8: Prefs.sanitizeMobileSetting validates watermark, HUD follow-controls, and"
+                        + " update source priority ranges");
 
         // 2. Persistent transparent artistic title watermark: modes, corners, linear scale,
         // visibility
@@ -1365,7 +1401,8 @@ public final class MobilePlaybackBugfixChecks {
                         && box50[1] < box100[1]
                         && box100[1] < box180[1]
                         && Math.abs(box100[0] - box50[0] * 2) <= 2,
-                "Bug8: watermark linear scale slider scales bounding box monotonically from 50% to 180%");
+                "Bug8: watermark linear scale slider scales bounding box monotonically from 50% to"
+                        + " 180%");
 
         MobilePlayerOverlay.CornerPlacement tl =
                 MobilePlayerOverlay.computeWatermarkPlacement(
@@ -1416,7 +1453,8 @@ public final class MobilePlaybackBugfixChecks {
                         && bl.topPx == 1080 - 16 - 24 - 16 - 88
                         && br.leftPx == 1920 - 24 - 28 - 288
                         && br.topPx == bl.topPx,
-                "Bug8: watermark placement honors safe insets and bottom clearance across all 3 corners");
+                "Bug8: watermark placement honors safe insets and bottom clearance across all 3"
+                        + " corners");
 
         check(
                 !MobilePlayerOverlay.shouldWatermarkRender(
@@ -1443,7 +1481,8 @@ public final class MobilePlaybackBugfixChecks {
                                 false,
                                 false,
                                 false),
-                "Bug8: watermark visibility handles 常显, 渐隐 timeout, 不显, expanded controls avoidance, and miniMode");
+                "Bug8: watermark visibility handles 常显, 渐隐 timeout, 不显, expanded controls"
+                        + " avoidance, and miniMode");
 
         // 3. Corner HUD one-click master off (including battery) + Issue #243 follow-controls hide
         int allOn =
@@ -1453,7 +1492,8 @@ public final class MobilePlaybackBugfixChecks {
                         && MobilePlayerOverlay.toggleCornerHudMasterMask(0, allOn, true) == allOn
                         && MobilePlayerOverlay.toggleCornerHudMasterMask(0, 0, true)
                                 == (Prefs.HUD_CLOCK | Prefs.HUD_BATTERY | Prefs.HUD_NET_SPEED),
-                "Bug8: corner HUD master switch turns OFF all telemetry (including battery) and restores previous mask");
+                "Bug8: corner HUD master switch turns OFF all telemetry (including battery) and"
+                        + " restores previous mask");
 
         check(
                 !MobilePlayerOverlay.shouldShowCornerHud(false, allOn, false, false, false, true)
@@ -1465,7 +1505,8 @@ public final class MobilePlaybackBugfixChecks {
                                 true, allOn, false, true, false, true)
                         && !MobilePlayerOverlay.shouldShowCornerHud(
                                 false, 0, false, false, false, false),
-                "Bug8 (#243): followControlsHide hides status HUD when player controls hide (default & custom pos)");
+                "Bug8 (#243): followControlsHide hides status HUD when player controls hide"
+                        + " (default & custom pos)");
 
         // 4. Issue #240: Global skip intro/outro fallback when per-video override is 0
         check(
@@ -1473,7 +1514,74 @@ public final class MobilePlaybackBugfixChecks {
                         && PlaybackControls.resolveEffectiveSkipSeconds(45, 90) == 45
                         && PlaybackControls.resolveEffectiveSkipSeconds(0, 240) == 180
                         && PlaybackControls.resolveEffectiveSkipSeconds(-5, 0) == 0,
-                "Bug8 (#240): PlaybackControls.resolveEffectiveSkipSeconds honors per-video override and falls back to global SKIP_INTRO/OUTRO");
+                "Bug8 (#240): PlaybackControls.resolveEffectiveSkipSeconds honors per-video"
+                        + " override and falls back to global SKIP_INTRO/OUTRO");
+
+        // #364: per-drama explicit 0s suppresses global skip AND TheIntroDB without affecting other
+        // dramas; clearing restores defaults.
+        int off = VideoSkipStore.editedSeconds(0, true);
+        String skips = VideoSkipStore.writeSkip("[]", "site", "series-a", true, 44, 1L);
+        skips = VideoSkipStore.writeSkip(skips, "site", "series-b", true, off, 2L);
+        skips = VideoSkipStore.writeSkip(skips, "site", "series-c", false, 35, 3L);
+        check(
+                off == VideoSkipStore.EXPLICIT_ZERO
+                        && PlaybackControls.resolveEffectiveSkipSeconds(
+                                        VideoSkipStore.readIntro(skips, "site", "series-b"), 90)
+                                == 0
+                        && VideoSkipStore.readIntro(skips, "site", "series-b")
+                                == VideoSkipStore.EXPLICIT_ZERO,
+                "#364: explicit 0s intro persists EXPLICIT_ZERO and overrides global default");
+        check(
+                VideoSkipStore.readIntro(skips, "site", "series-a") == 44
+                        && PlaybackControls.resolveEffectiveSkipSeconds(
+                                        VideoSkipStore.readOutro(skips, "site", "series-b"), 30)
+                                == 30
+                        && PlaybackControls.resolveEffectiveSkipSeconds(
+                                        VideoSkipStore.readIntro(skips, "other", "series-b"), 90)
+                                == 90,
+                "#364: other titles, sites and the other skip edge are unaffected");
+        skips = VideoSkipStore.writeSkip(skips, "site", "series-b", false, off, 4L);
+        skips = VideoSkipStore.writeSkip(skips, "site", "series-b", true, 0, 4L);
+        check(
+                PlaybackControls.resolveEffectiveSkipSeconds(
+                                        VideoSkipStore.readIntro(skips, "site", "series-b"), 90)
+                                == 90
+                        && PlaybackControls.resolveEffectiveSkipSeconds(
+                                        VideoSkipStore.readOutro(skips, "site", "series-b"), 30)
+                                == 0
+                        && VideoSkipStore.countRecords(skips) == 3,
+                "#364: clearing intro restores default without clearing explicit 0s outro");
+        skips = VideoSkipStore.writeSkip(skips, "site", "series-b", false, 0, 5L);
+        check(
+                VideoSkipStore.countRecords(skips) == 2
+                        && VideoSkipStore.editedSeconds(0, false) == 0
+                        && VideoSkipStore.editedSeconds(-5, true) == off,
+                "#364: empty records are pruned and steps below zero clamp to explicit zero");
+        VideoSkipStore.setPrivateSkip("site", "series-b", false, off);
+        check(
+                VideoSkipStore.getPrivateSkip("site", "series-b", false)
+                                == VideoSkipStore.EXPLICIT_ZERO
+                        && PlaybackControls.resolveEffectiveSkipSeconds(
+                                        VideoSkipStore.getPrivateSkip("site", "series-b", false),
+                                        30)
+                                == 0,
+                "#364: private mode preserves explicit zero override in memory");
+        VideoSkipStore.clearPrivateRecords();
+        IntroSkipEvaluator commEval = new IntroSkipEvaluator();
+        commEval.resetForEpisode(1L, 0, 0);
+        commEval.setCommunityBlocks(true, false);
+        commEval.applyCommunityTimestamps(
+                1L,
+                new TmdbService.IntroTimestamps(
+                        java.util.Collections.singletonList(new TmdbService.TimeRange(0L, 90_000L)),
+                        java.util.Collections.singletonList(
+                                new TmdbService.TimeRange(2_400_000L, -1L))));
+        check(
+                commEval.evaluate(10_000L, 2_500_000L, true, true).action
+                                == IntroSkipEvaluator.ACTION_NONE
+                        && commEval.evaluate(2_405_000L, 2_500_000L, true, true).action
+                                == IntroSkipEvaluator.ACTION_NEXT_EPISODE,
+                "#364: explicit 0s blocks TheIntroDB intro skip without blocking unblocked outro");
 
         // 5. Issue #237: CspEngine passes mutable lists to spider.detailContent &
         // spider.playerContent
@@ -1490,7 +1598,8 @@ public final class MobilePlaybackBugfixChecks {
                         && "vod-456".equals(singleId.get(0))
                         && flagsFromImmutable.size() == 2
                         && flagsFromNull.size() == 1,
-                "Bug8 (#237): CspEngine mutableSingleId and mutableFlags return mutable ArrayLists");
+                "Bug8 (#237): CspEngine mutableSingleId and mutableFlags return mutable"
+                        + " ArrayLists");
 
         // 6. Issue #214: Search page stability, exit-preservation with hits vs 0-hit drop, scope
         // pills
@@ -1501,14 +1610,16 @@ public final class MobilePlaybackBugfixChecks {
                                 false, 12, 24, true)
                         && !MobileSearchPage.shouldFreezeVisiblePageDuringStream(
                                 false, 24, 24, false),
-                "Bug8 (#214): search freezes already-full page during streaming to stop card jumping");
+                "Bug8 (#214): search freezes already-full page during streaming to stop card"
+                        + " jumping");
 
         check(
                 MobileSearchPage.isCustomScopeSelected(0, 2, 0)
                         && MobileSearchPage.isCustomScopeSelected(1, 0, 3)
                         && !MobileSearchPage.isCustomScopeSelected(3, 0, 3)
                         && !MobileSearchPage.isCustomScopeSelected(0, 0, 3),
-                "Bug8 (#214): isCustomScopeSelected drives mutually exclusive highlight between 勾选片源 and 一键全搜");
+                "Bug8 (#214): isCustomScopeSelected drives mutually exclusive highlight between"
+                        + " 勾选片源 and 一键全搜");
 
         MobileSearchPage.invalidateSession();
         Object fakeCfg = new Object();
@@ -1546,7 +1657,8 @@ public final class MobilePlaybackBugfixChecks {
                                 java.util.Collections.singletonList(
                                         new MobileSearchPage.Hit(testSite, testVid)))
                         && MobileSearchPage.cachedSessionFor(false, fakeCfg, 1) == partial,
-                "Bug8 (#214): exiting mid-search with hits cancels background pool yet preserves results for pagination on return");
+                "Bug8 (#214): exiting mid-search with hits cancels background pool yet preserves"
+                        + " results for pagination on return");
         MobileSearchPage.invalidateSession();
 
         // 7. Issue #214: UpdatePolicy GitHub-first vs Mirror-first source priority
@@ -1562,7 +1674,8 @@ public final class MobilePlaybackBugfixChecks {
                         && mirrorDl[0].startsWith(UpdatePolicy.MIRROR)
                         && ghDl[0].startsWith("https://github.com/")
                         && ghDl[1].startsWith(UpdatePolicy.MIRROR),
-                "Bug8 (#214): UpdatePolicy honors GitHub-first vs Mirror-first feed & download ordering");
+                "Bug8 (#214): UpdatePolicy honors GitHub-first vs Mirror-first feed & download"
+                        + " ordering");
 
         // 8. UI & Wiring checks for iOS capsule switches, battery/progress/auto-PiP toggles,
         // PiP adaptive scaling, softened fullscreen clock, #246/#224/#214
@@ -1600,7 +1713,9 @@ public final class MobilePlaybackBugfixChecks {
                         && stylerSrc.contains("ensureMobileDialogScrollable")
                         && stylerSrc.contains("safeTextTop")
                         && updateScreenSrc.contains("pickDownloadSourcePriority"),
-                "Bug8 wiring: multi-level More menu, iOS capsule switches, battery/progress/master/watermark/auto-PiP toggles, follow-controls switch removed, #246/#224/#214 wired");
+                "Bug8 wiring: multi-level More menu, iOS capsule switches,"
+                        + " battery/progress/master/watermark/auto-PiP toggles, follow-controls switch"
+                        + " removed, #246/#224/#214 wired");
 
         // 9. PiP adaptive scaling (Danmaku + Watermark + Corner HUD) & softened fullscreen clock
         int clockAlpha = (MobilePlayerOverlay.HUD_CLOCK_COLOR_IDLE >>> 24) & 0xFF;
@@ -1638,7 +1753,8 @@ public final class MobilePlaybackBugfixChecks {
                         && mainSrc.contains("playbackControls.danmaku.setPipMode(inPip)")
                         && mainSrc.contains("mobilePlayerOverlay.setPipMode(inPip)")
                         && mainSrc.contains("resolvePipAspectRatio()"),
-                "Bug9: PiP adaptive scaling for Danmaku/Watermark/HUD, TV-style HUD_PROGRESS bit, and softened fullscreen clock brightness verified");
+                "Bug9: PiP adaptive scaling for Danmaku/Watermark/HUD, TV-style HUD_PROGRESS bit,"
+                        + " and softened fullscreen clock brightness verified");
     }
 
     private static void writeU16(ByteArrayOutputStream out, int v) {
@@ -1738,7 +1854,8 @@ public final class MobilePlaybackBugfixChecks {
         MultiObjectPgsParser parser = new MultiObjectPgsParser();
 
         // 1. Epoch Start with TWO simultaneous objects: bottom dialogue (id=0) + top-right lyric
-        // (id=1). Stock Media3 PgsParser overwrote dialogue with lyric and placed lyric at (520,920)!
+        // (id=1). Stock Media3 PgsParser overwrote dialogue with lyric and placed lyric at
+        // (520,920)!
         ByteArrayOutputStream ds1 = new ByteArrayOutputStream();
         writePgsSegment(
                 ds1,
@@ -1765,11 +1882,13 @@ public final class MobilePlaybackBugfixChecks {
         writePgsSegment(
                 ds1,
                 MultiObjectPgsParser.SEGMENT_ODS,
-                buildOdsPayload(0, 0xC0, buildSolidRle(4, 2, 1).length, 4, 2, buildSolidRle(4, 2, 1)));
+                buildOdsPayload(
+                        0, 0xC0, buildSolidRle(4, 2, 1).length, 4, 2, buildSolidRle(4, 2, 1)));
         writePgsSegment(
                 ds1,
                 MultiObjectPgsParser.SEGMENT_ODS,
-                buildOdsPayload(1, 0xC0, buildSolidRle(6, 2, 2).length, 6, 2, buildSolidRle(6, 2, 2)));
+                buildOdsPayload(
+                        1, 0xC0, buildSolidRle(6, 2, 2).length, 6, 2, buildSolidRle(6, 2, 2)));
         writePgsSegment(ds1, MultiObjectPgsParser.SEGMENT_END, new byte[0]);
 
         List<MultiObjectPgsParser.DecodedDisplaySet> out1 =
@@ -1818,7 +1937,8 @@ public final class MobilePlaybackBugfixChecks {
         writePgsSegment(
                 ds2,
                 MultiObjectPgsParser.SEGMENT_ODS,
-                buildOdsPayload(2, 0xC0, buildSolidRle(5, 2, 3).length, 5, 2, buildSolidRle(5, 2, 3)));
+                buildOdsPayload(
+                        2, 0xC0, buildSolidRle(5, 2, 3).length, 5, 2, buildSolidRle(5, 2, 3)));
         writePgsSegment(ds2, MultiObjectPgsParser.SEGMENT_END, new byte[0]);
 
         List<MultiObjectPgsParser.DecodedDisplaySet> out2 =
@@ -1834,7 +1954,8 @@ public final class MobilePlaybackBugfixChecks {
                         && out2.get(0).cues.get(1).x == 1300
                         && out2.get(0).cues.get(1).y == 42
                         && ((out2.get(0).cues.get(1).pixels[0] >>> 24) & 0xFF) == 255,
-                "Bug10: Normal incremental lyric update preserves cached dialogue & its palette entries");
+                "Bug10: Normal incremental lyric update preserves cached dialogue & its palette"
+                        + " entries");
 
         // 3. Palette-only fade update (palette_update_flag=0x80, num_objects=0) keeps active cues!
         ByteArrayOutputStream dsFade = new ByteArrayOutputStream();
@@ -1859,7 +1980,8 @@ public final class MobilePlaybackBugfixChecks {
                 outFade.size() == 1
                         && outFade.get(0).cues.size() == 2
                         && ((outFade.get(0).cues.get(1).pixels[0] >>> 24) & 0xFF) == 128,
-                "Bug10: palette-only fade update keeps active dialogue & lyric cues with updated alpha");
+                "Bug10: palette-only fade update keeps active dialogue & lyric cues with updated"
+                        + " alpha");
 
         // 4. Clean screen clear (palette_update_flag=0, num_objects=0) emits empty cue list.
         ByteArrayOutputStream dsClear = new ByteArrayOutputStream();
@@ -1955,7 +2077,8 @@ public final class MobilePlaybackBugfixChecks {
                 outReset.size() == 1 && outReset.get(0).cues.isEmpty(),
                 "Bug10: reset() clears epoch object/palette cache cleanly on seek");
 
-        // 7. Static wiring verification across Media3 extraction, TextRenderer, and TvSubtitleSource.
+        // 7. Static wiring verification across Media3 extraction, TextRenderer, and
+        // TvSubtitleSource.
         String movieSrc = readUtf8(new File(srcRoot, "MoviePlayer.java"));
         String decSrc = readUtf8(new File(srcRoot, "DecoderRenderersFactory.java"));
         String tvSubSrc =
@@ -1970,6 +2093,7 @@ public final class MobilePlaybackBugfixChecks {
                         && decSrc.contains("MultiObjectPgsParser.createSubtitleDecoderFactory()")
                         && decSrc.contains("protected void buildTextRenderers(")
                         && tvSubSrc.contains("MultiObjectPgsParser.createSubtitleParserFactory()"),
-                "Bug10 wiring: MoviePlayer, DecoderRenderersFactory, and TvSubtitleSource all route PGS through MultiObjectPgsParser");
+                "Bug10 wiring: MoviePlayer, DecoderRenderersFactory, and TvSubtitleSource all route"
+                        + " PGS through MultiObjectPgsParser");
     }
 }

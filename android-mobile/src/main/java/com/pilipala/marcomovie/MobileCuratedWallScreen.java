@@ -309,7 +309,16 @@ final class MobileCuratedWallScreen {
             final List<Cms.Video> items,
             final boolean hasUserSources,
             final int entranceStyle) {
-        open(a, curatedSite, title, subtitle, accentColor, items, hasUserSources, entranceStyle, null);
+        open(
+                a,
+                curatedSite,
+                title,
+                subtitle,
+                accentColor,
+                items,
+                hasUserSources,
+                entranceStyle,
+                null);
     }
 
     static void open(
@@ -349,7 +358,8 @@ final class MobileCuratedWallScreen {
                                     entranceStyle,
                                     runPhysics,
                                     moduleId,
-                                    0);
+                                    0,
+                                    false);
                         }),
                 true);
     }
@@ -365,19 +375,22 @@ final class MobileCuratedWallScreen {
             final int entranceStyle,
             final boolean playPhysicsEntrance,
             final String moduleId,
-            final int restoreScrollY) {
-        a.clearPlaybackLoading();
-        a.cancelArtwork();
-        a.cancelPageRequests();
-        if (a.current != null) a.current.home = false;
-        a.stopWeb();
-        a.stopMagnet();
-        a.releasePlayer();
-        a.generation++;
+            final int restoreScrollY,
+            final boolean inPlaceRefresh) {
+        if (!inPlaceRefresh) {
+            a.clearPlaybackLoading();
+            a.cancelArtwork();
+            a.cancelPageRequests();
+            if (a.current != null) a.current.home = false;
+            a.stopWeb();
+            a.stopMagnet();
+            a.releasePlayer();
+            a.generation++;
 
-        if (a.inlinePlayer != null) {
-            a.inlinePlayer.detach();
-            a.inlinePlayer = null;
+            if (a.inlinePlayer != null) {
+                a.inlinePlayer.detach();
+                a.inlinePlayer = null;
+            }
         }
 
         a.applyMobileSystemBars(false, false);
@@ -393,8 +406,7 @@ final class MobileCuratedWallScreen {
         final int effectiveWallW = Math.min(screenW, maxWallPx);
         final float effectiveWallDp = effectiveWallW / Math.max(1f, density);
         final int cols = MobileLargeScreenPolicy.curatedWallColumns(effectiveWallDp);
-        final int baseHorizPad =
-                a.dp(MobileLargeScreenPolicy.curatedHorizontalPaddingDp(widthDp));
+        final int baseHorizPad = a.dp(MobileLargeScreenPolicy.curatedHorizontalPaddingDp(widthDp));
         final int extraSide = Math.max(0, (screenW - maxWallPx) / 2);
         final int horizPad = Math.max(baseHorizPad, extraSide);
         final int gapPx = a.dp(widthDp >= 700f ? 14 : 11);
@@ -440,12 +452,8 @@ final class MobileCuratedWallScreen {
             final FrameLayout box = new FrameLayout(a);
             box.setClipToOutline(true);
             int seedColor = SeasonParser.defaultAmbientForTitle(v.title);
-            int topTone =
-                    MobileTheme.blend(
-                            p.bgSubtle, seedColor, p.isDark ? 0.34f : 0.16f);
-            int botTone =
-                    MobileTheme.blend(
-                            p.bgCanvas, seedColor, p.isDark ? 0.18f : 0.08f);
+            int topTone = MobileTheme.blend(p.bgSubtle, seedColor, p.isDark ? 0.34f : 0.16f);
+            int botTone = MobileTheme.blend(p.bgCanvas, seedColor, p.isDark ? 0.18f : 0.08f);
             GradientDrawable boxBg =
                     new GradientDrawable(
                             GradientDrawable.Orientation.TOP_BOTTOM, new int[] {topTone, botTone});
@@ -464,9 +472,7 @@ final class MobileCuratedWallScreen {
             posterFallbackTitle.setMaxLines(3);
             posterFallbackTitle.setEllipsize(TextUtils.TruncateAt.END);
             posterFallbackTitle.setPadding(a.dp(10), a.dp(12), a.dp(10), a.dp(12));
-            box.addView(
-                    posterFallbackTitle,
-                    new FrameLayout.LayoutParams(-1, -2, Gravity.CENTER));
+            box.addView(posterFallbackTitle, new FrameLayout.LayoutParams(-1, -2, Gravity.CENTER));
 
             ImageView img =
                     new ImageView(a) {
@@ -565,6 +571,8 @@ final class MobileCuratedWallScreen {
                     gridTopPad,
                     cellW,
                     posterH);
+        } else if (inPlaceRefresh) {
+            sv.setAlpha(1f);
         } else {
             sv.setAlpha(0f);
             sv.animate()
@@ -640,20 +648,47 @@ final class MobileCuratedWallScreen {
                         }
                     });
         }
+        // Reflow columns seamlessly when rotating a tablet or resizing multi-window split-screen
+        final boolean[] pendingResizeReflow = {false};
+        wallRoot.addOnLayoutChangeListener(
+                (v, l, t, r, b, ol, ot, or, ob) -> {
+                    int liveW = r - l;
+                    if (liveW > a.dp(240)
+                            && Math.abs(liveW - screenW) >= a.dp(48)
+                            && !pendingResizeReflow[0]) {
+                        pendingResizeReflow[0] = true;
+                        wallRoot.post(
+                                () -> {
+                                    if (!a.isFinishing() && a.root == wallRoot) {
+                                        show(
+                                                a,
+                                                curatedSite,
+                                                title,
+                                                subtitle,
+                                                accentColor,
+                                                items,
+                                                hasUserSources,
+                                                entranceStyle,
+                                                false,
+                                                moduleId,
+                                                sv.getScrollY(),
+                                                true);
+                                    }
+                                });
+                    }
+                });
         if (hasUserSources && !a.privateMode && !items.isEmpty()) {
             PluginDialogStyler.clearInteractivePluginUiLeaseIfNoVisibleDialog(a);
             MobileDetailScreen.prefetchCuratedItems(a, items, 4);
         }
-        if (moduleId != null && !moduleId.isEmpty() && !a.privateMode) {
+        if (moduleId != null && !moduleId.isEmpty() && !a.privateMode && !inPlaceRefresh) {
             final int wallTicket = a.generation;
             final int initialCount = items.size();
             MobileCuratedDiscovery.fetchModuleByIdAsync(
                     a,
                     moduleId,
                     () -> {
-                        if (a.isFinishing()
-                                || a.generation != wallTicket
-                                || a.root != wallRoot) {
+                        if (a.isFinishing() || a.generation != wallTicket || a.root != wallRoot) {
                             return;
                         }
                         List<Cms.Video> latest = MobileCuratedDiscovery.peekById(moduleId);
@@ -669,7 +704,8 @@ final class MobileCuratedWallScreen {
                                     entranceStyle,
                                     false,
                                     moduleId,
-                                    sv.getScrollY());
+                                    sv.getScrollY(),
+                                    true);
                         }
                     });
         }
@@ -757,10 +793,8 @@ final class MobileCuratedWallScreen {
             FrameLayout card = new FrameLayout(a);
             card.setClipToOutline(true);
             int seedColor = SeasonParser.defaultAmbientForTitle(v.title);
-            int topTone =
-                    MobileTheme.blend(p.bgSubtle, seedColor, p.isDark ? 0.34f : 0.16f);
-            int botTone =
-                    MobileTheme.blend(p.bgCanvas, seedColor, p.isDark ? 0.18f : 0.08f);
+            int topTone = MobileTheme.blend(p.bgSubtle, seedColor, p.isDark ? 0.34f : 0.16f);
+            int botTone = MobileTheme.blend(p.bgCanvas, seedColor, p.isDark ? 0.18f : 0.08f);
             GradientDrawable bg =
                     new GradientDrawable(
                             GradientDrawable.Orientation.TOP_BOTTOM, new int[] {topTone, botTone});
@@ -778,16 +812,13 @@ final class MobileCuratedWallScreen {
             animFallbackTitle.setMaxLines(3);
             animFallbackTitle.setEllipsize(TextUtils.TruncateAt.END);
             animFallbackTitle.setPadding(a.dp(10), a.dp(12), a.dp(10), a.dp(12));
-            card.addView(
-                    animFallbackTitle,
-                    new FrameLayout.LayoutParams(-1, -2, Gravity.CENTER));
+            card.addView(animFallbackTitle, new FrameLayout.LayoutParams(-1, -2, Gravity.CENTER));
             ImageView iv =
                     new ImageView(a) {
                         @Override
                         public void setImageBitmap(android.graphics.Bitmap bm) {
                             super.setImageBitmap(bm);
-                            animFallbackTitle.setVisibility(
-                                    bm != null ? View.GONE : View.VISIBLE);
+                            animFallbackTitle.setVisibility(bm != null ? View.GONE : View.VISIBLE);
                         }
 
                         @Override

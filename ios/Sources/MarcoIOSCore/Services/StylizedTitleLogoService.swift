@@ -4582,6 +4582,140 @@ public final class StylizedTitleLogoService: @unchecked Sendable {
         return best
     }
 
+    public struct DoubanSearchSubjectCandidate: Equatable, Sendable {
+        public let subjectId: String
+        public let title: String
+        public let subTitle: String
+        public let year: String
+        public let targetType: String
+        public let rating: Double?
+        public let cardSubtitle: String
+        public let posterUrl: String
+
+        public init(
+            subjectId: String,
+            title: String,
+            subTitle: String = "",
+            year: String = "",
+            targetType: String = "",
+            rating: Double? = nil,
+            cardSubtitle: String = "",
+            posterUrl: String = ""
+        ) {
+            self.subjectId = subjectId
+            self.title = title
+            self.subTitle = subTitle
+            self.year = year
+            self.targetType = targetType
+            self.rating = rating
+            self.cardSubtitle = cardSubtitle
+            self.posterUrl = posterUrl
+        }
+    }
+
+    /// Parses `m.douban.com/rexxar/api/v2/search/subjects` JSON payloads into movie/tv candidates,
+    /// filtering out books, music, playlists (`chart`), and non-numeric IDs.
+    public static func parseDoubanRexxarSearchCandidates(_ data: Data) -> [DoubanSearchSubjectCandidate] {
+        guard let root = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else {
+            return []
+        }
+        let rawItems: [[String: Any]]
+        if let subjects = root["subjects"] as? [String: Any],
+           let list = subjects["items"] as? [[String: Any]]
+        {
+            rawItems = list
+        } else if let list = root["items"] as? [[String: Any]] {
+            rawItems = list
+        } else {
+            return []
+        }
+
+        var out: [DoubanSearchSubjectCandidate] = []
+        var seenIds = Set<String>()
+        for entry in rawItems {
+            let layout = ((entry["layout"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            let targetType = ((entry["target_type"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            let typeName = ((entry["type_name"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            if !layout.isEmpty && layout != "subject" {
+                continue
+            }
+            let isScreenSubject: Bool = {
+                if targetType == "movie" || targetType == "tv" { return true }
+                if !targetType.isEmpty { return false }
+                return typeName == "电影" || typeName == "电视剧" || typeName == "剧集" || typeName == "动画" || typeName == "综艺"
+            }()
+            guard isScreenSubject else { continue }
+
+            let target = (entry["target"] as? [String: Any]) ?? entry
+            let sid = ((target["id"] as? String) ?? (target["id"] as? NSNumber)?.stringValue ?? "")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !sid.isEmpty, sid.allSatisfy(\.isNumber), seenIds.insert(sid).inserted else { continue }
+
+            let title = ((target["title"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !title.isEmpty else { continue }
+            let subTitle = ((target["sub_title"] as? String) ?? (target["original_title"] as? String) ?? "")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            let yearRaw = (target["year"] as? String) ?? (target["year"] as? NSNumber)?.stringValue ?? ""
+            let year = extractFourDigitYear(yearRaw)
+            let ratingVal = ((target["rating"] as? [String: Any])?["value"] as? NSNumber)?.doubleValue
+            let validRating: Double? = (ratingVal ?? 0) >= 2.0 ? ratingVal : nil
+            let cardSubtitle = ((target["card_subtitle"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            let coverUrl = CuratedDiscoveryService.normalizeDoubanImageUrl(
+                ((target["cover_url"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            )
+            let resolvedType = !targetType.isEmpty
+                ? targetType
+                : ((typeName == "电视剧" || typeName == "剧集") ? "tv" : "movie")
+
+            out.append(DoubanSearchSubjectCandidate(
+                subjectId: sid,
+                title: title,
+                subTitle: subTitle,
+                year: year,
+                targetType: resolvedType,
+                rating: validRating,
+                cardSubtitle: cardSubtitle,
+                posterUrl: coverUrl
+            ))
+        }
+        return out
+    }
+
+    private static func synthesizeDoubanFastMetadata(
+        from candidate: DoubanSearchSubjectCandidate,
+        fallbackYear: String
+    ) -> DoubanFastMetadataResult? {
+        let parsedSub = CuratedDiscoveryService.parseDoubanCardSubtitle(
+            candidate.cardSubtitle,
+            explicitYear: candidate.year.isEmpty ? fallbackYear : candidate.year
+        )
+        let year = !parsedSub.year.isEmpty ? parsedSub.year : (candidate.year.isEmpty ? fallbackYear : candidate.year)
+        let mediaCategory: String = {
+            if parsedSub.tag.contains("动画") || parsedSub.tag.contains("动漫") { return "动漫" }
+            if parsedSub.tag.contains("真人秀") || parsedSub.tag.contains("脱口秀") || parsedSub.tag.contains("综艺") { return "综艺" }
+            if parsedSub.tag.contains("纪录片") { return "纪录片" }
+            return candidate.targetType == "tv" ? "剧集" : "电影"
+        }()
+        guard candidate.rating != nil || !parsedSub.tag.isEmpty || !parsedSub.area.isEmpty else {
+            return nil
+        }
+        return DoubanFastMetadataResult(
+            subjectId: candidate.subjectId,
+            canonicalTitle: candidate.title,
+            originalTitle: candidate.subTitle.lowercased() == candidate.title.lowercased() ? "" : candidate.subTitle,
+            akaTitles: [],
+            year: year,
+            area: parsedSub.area,
+            mediaCategory: mediaCategory,
+            genres: parsedSub.tag,
+            directors: parsedSub.director,
+            actors: parsedSub.actor,
+            intro: "",
+            rating: candidate.rating,
+            hdPosterUrl: candidate.posterUrl
+        )
+    }
+
     /// Zero-VPN Douban fast metadata bridge resolving official `canonicalTitle` (including `aka` alias
     /// resolution such as `被杀的那天` -> `诱拐之日` and `之`/`的` equivalence `神之乐团` -> `神的乐团`),
     /// `originalTitle` (such as `后室` -> `Backrooms`), `year`, `area`, cast/crew, and HD poster URL.
@@ -4597,7 +4731,8 @@ public final class StylizedTitleLogoService: @unchecked Sendable {
         let extractedYear = extractFourDigitYear(year ?? "")
             .isEmpty ? (CanonicalTitleCleaner.extractYear(from: title, fallbackYear: year) ?? "") : extractFourDigitYear(year ?? "")
 
-        if session == nil, let cached = cachedDoubanFastMetadata(title: cleanTitle, year: extractedYear) {
+        let isCustomProtocolSession = !(session?.configuration.protocolClasses?.isEmpty ?? true)
+        if !isCustomProtocolSession, let cached = cachedDoubanFastMetadata(title: cleanTitle, year: extractedYear) {
             return cached
         }
 
@@ -4606,8 +4741,9 @@ public final class StylizedTitleLogoService: @unchecked Sendable {
         let mobileUA =
             "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1"
 
-        func fetchRexxarDetail(sid: String, fallbackYear: String) async -> DoubanFastMetadataResult? {
-            for mediaKind in ["movie", "tv"] {
+        func fetchRexxarDetail(sid: String, fallbackYear: String, preferTvFirst: Bool = false) async -> DoubanFastMetadataResult? {
+            let kinds = preferTvFirst ? ["tv", "movie"] : ["movie", "tv"]
+            for mediaKind in kinds {
                 if Task.isCancelled { return nil }
                 guard let detailUrl = URL(string: "https://m.douban.com/rexxar/api/v2/\(mediaKind)/\(sid)") else { continue }
                 var req = URLRequest(url: detailUrl, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: safeTimeout)
@@ -4633,88 +4769,156 @@ public final class StylizedTitleLogoService: @unchecked Sendable {
            !hint.isEmpty, hint.allSatisfy(\.isNumber)
         {
             if let direct = await fetchRexxarDetail(sid: hint, fallbackYear: extractedYear) {
-                storeDoubanFastMetadata(direct, forTitle: cleanTitle, year: extractedYear)
+                if !Task.isCancelled {
+                    storeDoubanFastMetadata(direct, forTitle: cleanTitle, year: extractedYear)
+                }
                 return direct
             }
         }
 
         guard let encoded = cleanTitle.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed),
-              !encoded.isEmpty,
-              let suggestUrl = URL(string: "https://movie.douban.com/j/subject_suggest?q=\(encoded)")
-        else {
-            return nil
-        }
-
-        var suggestReq = URLRequest(url: suggestUrl, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: safeTimeout)
-        suggestReq.httpMethod = "GET"
-        suggestReq.setValue(desktopUserAgent, forHTTPHeaderField: "User-Agent")
-        suggestReq.setValue("https://movie.douban.com/", forHTTPHeaderField: "Referer")
-        suggestReq.setValue("application/json", forHTTPHeaderField: "Accept")
-
-        guard let (suggestData, suggestResp) = try? await targetSession.marcoData(for: suggestReq),
-              !Task.isCancelled,
-              let suggestHttp = suggestResp as? HTTPURLResponse,
-              (200...299).contains(suggestHttp.statusCode),
-              let list = (try? JSONSerialization.jsonObject(with: suggestData)) as? [[String: Any]],
-              !list.isEmpty
+              !encoded.isEmpty
         else {
             return nil
         }
 
         let targetYearInt = Int(extractedYear.prefix(4))
-        var bestDirectScore = 0
-        var bestDirectId: String?
-        var bestDirectYear = extractedYear
-        var aliasProbeCandidates: [(sid: String, year: String)] = []
 
-        for item in list.prefix(6) {
-            let candTitle = (item["title"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-            let candSub = (item["sub_title"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-            let itemId = (item["id"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-            guard !itemId.isEmpty else { continue }
-            let cyStr = (item["year"] as? String) ?? (item["year"] as? NSNumber)?.stringValue ?? ""
-            if aliasProbeCandidates.count < 2 {
-                aliasProbeCandidates.append((sid: itemId, year: cyStr))
+        func pickBestMatch(
+            from candidates: [DoubanSearchSubjectCandidate]
+        ) async -> (result: DoubanFastMetadataResult, isCompleteDetail: Bool)? {
+            var bestDirectScore = 0
+            var bestDirectCandidate: DoubanSearchSubjectCandidate?
+            var aliasProbeCandidates: [DoubanSearchSubjectCandidate] = []
+
+            for (idx, cand) in candidates.prefix(6).enumerated() {
+                if aliasProbeCandidates.count < 2 {
+                    aliasProbeCandidates.append(cand)
+                }
+                let tScore = CuratedDiscoveryService.titleMatchScore(targetTitle: cleanTitle, candidateTitle: cand.title)
+                let sScore = cand.subTitle.isEmpty
+                    ? 0
+                    : CuratedDiscoveryService.titleMatchScore(targetTitle: cleanTitle, candidateTitle: cand.subTitle)
+                var score = max(tScore, sScore)
+                guard score >= 60 else { continue }
+                if let ty = targetYearInt, let cy = Int(cand.year.prefix(4)) {
+                    if ty == cy { score += 25 } else if abs(ty - cy) > 2 { score -= 15 }
+                } else {
+                    // Preserve Douban's trending/relevance ranking when no target year is provided
+                    score += max(0, 4 - idx)
+                }
+                if score > bestDirectScore {
+                    bestDirectScore = score
+                    bestDirectCandidate = cand
+                }
             }
 
-            let tScore = CuratedDiscoveryService.titleMatchScore(targetTitle: cleanTitle, candidateTitle: candTitle)
-            let sScore = candSub.isEmpty ? 0 : CuratedDiscoveryService.titleMatchScore(targetTitle: cleanTitle, candidateTitle: candSub)
-            var score = max(tScore, sScore)
-            guard score >= 60 else { continue }
-            if let ty = targetYearInt, let cy = Int(cyStr.prefix(4)) {
-                if ty == cy { score += 25 } else if abs(ty - cy) > 2 { score -= 15 }
+            if let winner = bestDirectCandidate, bestDirectScore >= 60 {
+                let fallbackYr = winner.year.isEmpty ? extractedYear : winner.year
+                if let detail = await fetchRexxarDetail(
+                    sid: winner.subjectId,
+                    fallbackYear: fallbackYr,
+                    preferTvFirst: winner.targetType == "tv"
+                ) {
+                    return (detail, true)
+                }
+                guard !Task.isCancelled else { return nil }
+                if let synthesized = synthesizeDoubanFastMetadata(from: winner, fallbackYear: fallbackYr) {
+                    return (synthesized, false)
+                }
+                return nil
             }
-            if score > bestDirectScore {
-                bestDirectScore = score
-                bestDirectId = itemId
-                bestDirectYear = cyStr.isEmpty ? extractedYear : cyStr
-            }
-        }
 
-        if let sid = bestDirectId, bestDirectScore >= 60 {
-            if let detail = await fetchRexxarDetail(sid: sid, fallbackYear: bestDirectYear) {
-                storeDoubanFastMetadata(detail, forTitle: cleanTitle, year: extractedYear)
-                return detail
+            // Alias (`aka`) rescue: Douban search ranks alias queries (e.g. `被杀的那天` -> `诱拐之日`) at the top
+            // even though search responses only list the canonical title. Verify via Rexxar `aka` array!
+            for cand in aliasProbeCandidates {
+                if Task.isCancelled { return nil }
+                let fallbackYr = cand.year.isEmpty ? extractedYear : cand.year
+                guard let detail = await fetchRexxarDetail(
+                    sid: cand.subjectId,
+                    fallbackYear: fallbackYr,
+                    preferTvFirst: cand.targetType == "tv"
+                ) else { continue }
+                let aliasScore = doubanMetadataMatchScore(
+                    targetTitle: cleanTitle,
+                    canonicalTitle: detail.canonicalTitle,
+                    originalTitle: detail.originalTitle,
+                    akaTitles: detail.akaTitles
+                )
+                if aliasScore >= 80 {
+                    return (detail, true)
+                }
             }
             return nil
         }
 
-        // Alias (`aka`) rescue: Douban search ranks alias queries (e.g. `被杀的那天` -> `诱拐之日`) at the top
-        // even though `subject_suggest` only returns the canonical title. Verify via Rexxar `aka` array!
-        for cand in aliasProbeCandidates {
-            if Task.isCancelled { return nil }
-            guard let detail = await fetchRexxarDetail(sid: cand.sid, fallbackYear: cand.year) else { continue }
-            let aliasScore = doubanMetadataMatchScore(
-                targetTitle: cleanTitle,
-                canonicalTitle: detail.canonicalTitle,
-                originalTitle: detail.originalTitle,
-                akaTitles: detail.akaTitles
-            )
-            if aliasScore >= 80 {
-                storeDoubanFastMetadata(detail, forTitle: cleanTitle, year: extractedYear)
-                return detail
+        // Route 1: Fast `movie.douban.com/j/subject_suggest`
+        if let suggestUrl = URL(string: "https://movie.douban.com/j/subject_suggest?q=\(encoded)") {
+            var suggestReq = URLRequest(url: suggestUrl, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: safeTimeout)
+            suggestReq.httpMethod = "GET"
+            suggestReq.setValue(desktopUserAgent, forHTTPHeaderField: "User-Agent")
+            suggestReq.setValue("https://movie.douban.com/", forHTTPHeaderField: "Referer")
+            suggestReq.setValue("application/json", forHTTPHeaderField: "Accept")
+
+            if let (suggestData, suggestResp) = try? await targetSession.marcoData(for: suggestReq),
+               !Task.isCancelled,
+               let suggestHttp = suggestResp as? HTTPURLResponse,
+               (200...299).contains(suggestHttp.statusCode),
+               let list = (try? JSONSerialization.jsonObject(with: suggestData)) as? [[String: Any]],
+               !list.isEmpty
+            {
+                let suggestCandidates: [DoubanSearchSubjectCandidate] = list.compactMap { item in
+                    let itemId = ((item["id"] as? String) ?? (item["id"] as? NSNumber)?.stringValue ?? "")
+                        .trimmingCharacters(in: .whitespacesAndNewlines)
+                    let candTitle = ((item["title"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                    guard !itemId.isEmpty, !candTitle.isEmpty else { return nil }
+                    let candSub = ((item["sub_title"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                    let cyStr = (item["year"] as? String) ?? (item["year"] as? NSNumber)?.stringValue ?? ""
+                    let typeStr = ((item["type"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                    return DoubanSearchSubjectCandidate(
+                        subjectId: itemId,
+                        title: candTitle,
+                        subTitle: candSub,
+                        year: extractFourDigitYear(cyStr),
+                        targetType: typeStr == "tv" ? "tv" : "movie"
+                    )
+                }
+                if let matched = await pickBestMatch(from: suggestCandidates) {
+                    if matched.isCompleteDetail && !Task.isCancelled {
+                        storeDoubanFastMetadata(matched.result, forTitle: cleanTitle, year: extractedYear)
+                    }
+                    return matched.result
+                }
             }
         }
+
+        guard !Task.isCancelled else { return nil }
+
+        // Route 2: Resilient `m.douban.com/rexxar/api/v2/search/subjects` fallback when `subject_suggest`
+        // silently rate-limits concurrent requests with `HTTP 200 []` or misses punctuated titles.
+        if let searchUrl = URL(string: "https://m.douban.com/rexxar/api/v2/search/subjects?q=\(encoded)&count=8") {
+            var searchReq = URLRequest(url: searchUrl, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: safeTimeout)
+            searchReq.httpMethod = "GET"
+            searchReq.setValue(mobileUA, forHTTPHeaderField: "User-Agent")
+            searchReq.setValue("https://m.douban.com/search/", forHTTPHeaderField: "Referer")
+            searchReq.setValue("https://m.douban.com", forHTTPHeaderField: "Origin")
+            searchReq.setValue("application/json", forHTTPHeaderField: "Accept")
+
+            if let (searchData, searchResp) = try? await targetSession.marcoData(for: searchReq),
+               !Task.isCancelled,
+               let searchHttp = searchResp as? HTTPURLResponse,
+               (200...299).contains(searchHttp.statusCode)
+            {
+                let rexxarCandidates = parseDoubanRexxarSearchCandidates(searchData)
+                if !rexxarCandidates.isEmpty, let matched = await pickBestMatch(from: rexxarCandidates) {
+                    if matched.isCompleteDetail && !Task.isCancelled {
+                        storeDoubanFastMetadata(matched.result, forTitle: cleanTitle, year: extractedYear)
+                    }
+                    return matched.result
+                }
+            }
+        }
+
         return nil
     }
 
@@ -8820,12 +9024,15 @@ public final class StylizedTitleLogoService: @unchecked Sendable {
                     transientFailureBox?.markTransientFailure()
                     return nil
                 }
-                let cdnPath = Self.rewriteTmdbLogoPathForCdn(path)
+                let isAbsoluteUrl = path.lowercased().hasPrefix("https://") || path.lowercased().hasPrefix("http://")
+                let cdnPath = isAbsoluteUrl ? path : Self.rewriteTmdbLogoPathForCdn(path)
                 guard !cdnPath.isEmpty else { continue }
 
                 // Prioritize fast w500 ClearLogo first, falling back to original if w500 fails.
-                let rawW500Url = "https://image.tmdb.org/t/p/w500\(cdnPath)"
-                let effectiveW500Url = coordinator.normalizeTmdbImageUrl(rawW500Url, preferredSize: .card)
+                let rawW500Url = isAbsoluteUrl ? cdnPath : "https://image.tmdb.org/t/p/w500\(cdnPath)"
+                let effectiveW500Url = isAbsoluteUrl
+                    ? cdnPath
+                    : coordinator.normalizeTmdbImageUrl(rawW500Url, preferredSize: .card)
 
                 var fetchedData: Data?
                 var effectiveUrl = effectiveW500Url
@@ -8845,7 +9052,7 @@ public final class StylizedTitleLogoService: @unchecked Sendable {
                 {
                     fetchedData = data500
                     effectiveUrl = effectiveW500Url
-                } else if !Task.isCancelled, coordinator.isImageLikelyReachable() {
+                } else if !isAbsoluteUrl, !Task.isCancelled, coordinator.isImageLikelyReachable() {
                     let remainingForOrig = downloadBudget - (CFAbsoluteTimeGetCurrent() - downloadStart)
                     if remainingForOrig >= 0.15 {
                         let rawOriginalUrl = "https://image.tmdb.org/t/p/original\(cdnPath)"

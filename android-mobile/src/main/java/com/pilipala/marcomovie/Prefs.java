@@ -78,6 +78,7 @@ final class Prefs {
     static final String LIVE_URL = "live_url";
     static final String LIVE_NAME = "live_name";
     static final String LIVE_SOURCES_JSON = "live_sources_json";
+    static final String LIVE_SOURCE_OVERRIDES_JSON = "live_source_overrides_json";
     static final String LIVE_UDPXY_URL = "live_udpxy_url";
     static final String LIVE_EPG_URL = "live_epg_url";
     static final String LIVE_STREAM_METRICS = "live_stream_metrics";
@@ -140,6 +141,8 @@ final class Prefs {
     static final String LOUDNESS_BOOST = "loudness_boost";
     static final String WEBVIEW_JS_FALLBACK = "webview_js_fallback";
     static final String NATIVE_PYTHON_ENABLED = "native_python_enabled";
+    static final String CATPAW_NODE_ENABLED = "catpaw_node_enabled";
+    static final String JS_DRPY_ENABLED = "js_drpy_enabled";
     static final String MPV_UNSAFE_DIRECT_CODECS = "mpv_unsafe_direct_codecs";
     static final String SUBSCRIPTION_AUTO_UPDATE = "subscription_auto_update";
     static final String SUBSCRIPTION_LAST_AUTO_UPDATE = "subscription_last_auto_update";
@@ -176,6 +179,7 @@ final class Prefs {
     static final String PLAYER_ARTISTIC_WATERMARK_MODE = "player_artistic_watermark_mode";
     static final String PLAYER_ARTISTIC_WATERMARK_POS = "player_artistic_watermark_pos";
     static final String PLAYER_ARTISTIC_WATERMARK_SCALE = "player_artistic_watermark_scale";
+    static final String MINI_PLAYER_ARTISTIC_TITLE_SCALE = "mini_player_artistic_title_scale";
     static final String UPDATE_PREFER_GITHUB = "update_prefer_github";
     static final String MINI_PROGRESS_BAR = "mini_progress_bar";
     static final String BACKGROUND_PLAY = "background_play";
@@ -210,6 +214,22 @@ final class Prefs {
     static final String HISTORY_CROSS_SOURCE_MERGE = "history_cross_source_merge";
     static final String FOLDABLE_TABLETOP_SPLIT_HUD = "foldable_tabletop_split_hud";
     static final String LIBRARY_HISTORY_LAYOUT = "library_history_layout";
+    static final String LIBRARY_FAVORITES_LAYOUT = "library_favorites_layout";
+    static final String FAVORITES_STACK_SPREAD_PERMILLE = "favorites_stack_spread_permille";
+    static final String DETAIL_EPISODE_STYLE = "detail_episode_style";
+    static final String DETAIL_EPISODE_COLUMNS = "detail_episode_columns";
+    static final String DETAIL_EPISODE_FLOW = "detail_episode_flow";
+    static final String DETAIL_EPISODE_ROWS = "detail_episode_rows";
+    static final String DYNAMIC_PILL_SWIPE_MODE = "dynamic_pill_swipe_mode";
+    static final String WALLET_SPREAD_MODE = "wallet_spread_mode";
+    static final String WALLET_SPREAD_PERMILLE = "wallet_spread_permille";
+    static final String MOTION_INTERPOLATION_MODE = "motion_interpolation_mode";
+    static final String HDR_BRIGHT_BOOST = "hdr_bright_boost";
+    static final String SDR_TO_HDR_ENABLED = "sdr_to_hdr_enabled";
+    static final String DOLBY_TRANSCODE_COLOR_FIX = "dolby_transcode_color_fix";
+    static final String APP_CONTENT_MODE = "app_content_mode";
+    static final int CONTENT_MODE_SUBSCRIPTION = 0;
+    static final int CONTENT_MODE_LIBRARY = 1;
     static final String DETAIL_RATING_DOUBAN = "detail_rating_douban";
     static final String DETAIL_RATING_TMDB = "detail_rating_tmdb";
     static final String DETAIL_RATING_MDBLIST = "detail_rating_mdblist";
@@ -224,13 +244,20 @@ final class Prefs {
     static final String MEDIA_BADGE_SHOW_IN_CARDS = "media_badge_show_in_cards";
     static final String MEDIA_BADGE_ACTIVE_PACK = "media_badge_active_pack";
     static final String MEDIA_BADGE_IMPORTED_PACKS = "media_badge_imported_packs";
+    static final String MOBILE_HERO_RECOMMEND_JSON = "mobile_hero_recommend_json";
+    static final String GO_SERVICE_ENABLED = "go_service_enabled";
+    static final String GO_SERVICE_SILENT_TOAST = "go_service_silent_toast";
 
     // Device-local credentials stored ONLY in SECRETS_FILE ("movie_secrets"), never plain-exported.
     static final String SECRET_TMDB_API_KEY = "tmdb_api_key";
     static final String SECRET_AI_API_KEY = "ai_api_key";
     static final String SECRET_MDBLIST_API_KEY = "mdblist_api_key";
     static final String SECRET_TRAKT_CLIENT_ID = "trakt_client_id";
+    static final String SECRET_TRAKT_CLIENT_SECRET = "trakt_client_secret";
     static final String SECRET_TRAKT_TOKEN = "trakt_access_token";
+    static final String SECRET_TRAKT_REFRESH_TOKEN = "trakt_refresh_token";
+    static final String SECRET_TRAKT_USERNAME = "trakt_username";
+    static final String SECRET_TRAKT_EXPIRES_AT = "trakt_token_expires_at";
     static final String SECRET_BANGUMI_TOKEN = "bangumi_access_token";
     static final String SECRET_BANGUMI_USERNAME = "bangumi_username";
     static final String SECRET_DOUBAN_COOKIE = "douban_cookie";
@@ -364,6 +391,20 @@ final class Prefs {
         HISTORY_CROSS_SOURCE_MERGE,
         FOLDABLE_TABLETOP_SPLIT_HUD,
         LIBRARY_HISTORY_LAYOUT,
+        LIBRARY_FAVORITES_LAYOUT,
+        FAVORITES_STACK_SPREAD_PERMILLE,
+        DETAIL_EPISODE_STYLE,
+        DETAIL_EPISODE_COLUMNS,
+        DETAIL_EPISODE_FLOW,
+        DETAIL_EPISODE_ROWS,
+        DYNAMIC_PILL_SWIPE_MODE,
+        WALLET_SPREAD_MODE,
+        WALLET_SPREAD_PERMILLE,
+        MOTION_INTERPOLATION_MODE,
+        HDR_BRIGHT_BOOST,
+        SDR_TO_HDR_ENABLED,
+        DOLBY_TRANSCODE_COLOR_FIX,
+        APP_CONTENT_MODE,
         DETAIL_RATING_DOUBAN,
         DETAIL_RATING_TMDB,
         DETAIL_RATING_MDBLIST,
@@ -374,7 +415,10 @@ final class Prefs {
         MEDIA_BADGE_FOLLOW_PLAYER_CONTROLS,
         MEDIA_BADGE_SHOW_IN_CARDS,
         MEDIA_BADGE_ACTIVE_PACK,
-        MEDIA_BADGE_IMPORTED_PACKS
+        MEDIA_BADGE_IMPORTED_PACKS,
+        MOBILE_HERO_RECOMMEND_JSON,
+        GO_SERVICE_ENABLED,
+        GO_SERVICE_SILENT_TOAST
     };
 
     static final Set<String> CROSS_FORM_SAFE_KEYS =
@@ -423,7 +467,12 @@ final class Prefs {
                                     DETAIL_RATING_DOUBAN,
                                     DETAIL_RATING_TMDB,
                                     DETAIL_RATING_MDBLIST,
-                                    DETAIL_RATING_RT)));
+                                    DETAIL_RATING_RT,
+                                    HDR_BRIGHT_BOOST,
+                                    SDR_TO_HDR_ENABLED,
+                                    DOLBY_TRANSCODE_COLOR_FIX,
+                                    GO_SERVICE_ENABLED,
+                                    GO_SERVICE_SILENT_TOAST)));
 
     private static final Map<String, int[]> MOBILE_INT_RANGES;
     private static final Set<String> ALLOWED_BUTTON_TOKENS =
@@ -445,6 +494,8 @@ final class Prefs {
                                     "danmaku-tool",
                                     "skip-intro-tool",
                                     "skip-outro-tool",
+                                    "set-intro",
+                                    "set-outro",
                                     "repeat-tool",
                                     "pip-tool",
                                     "external-player",
@@ -525,6 +576,7 @@ final class Prefs {
         mr.put(TABLET_DOCK_POSITION, new int[] {0, 4});
         mr.put(ACCENT_PRESET, new int[] {0, 7});
         mr.put(HOME_MODE, new int[] {0, 1});
+        mr.put(APP_CONTENT_MODE, new int[] {0, 1});
         mr.put(DETAIL_TAP_MODE, new int[] {0, 2});
         mr.put(EPISODE_CLEAN_MODE, new int[] {0, 2});
         mr.put(VERTICAL_SWIPE_EPISODE, new int[] {0, 2});
@@ -541,6 +593,16 @@ final class Prefs {
         mr.put(DANMAKU_OPACITY, new int[] {0, 100});
         mr.put(DANMAKU_SPEED, new int[] {0, 2});
         mr.put(LIBRARY_HISTORY_LAYOUT, new int[] {0, 3});
+        mr.put(LIBRARY_FAVORITES_LAYOUT, new int[] {0, 3});
+        mr.put(FAVORITES_STACK_SPREAD_PERMILLE, new int[] {0, 1000});
+        mr.put(DETAIL_EPISODE_STYLE, new int[] {0, 2});
+        mr.put(DETAIL_EPISODE_COLUMNS, new int[] {0, 6});
+        mr.put(DETAIL_EPISODE_FLOW, new int[] {0, 1});
+        mr.put(DETAIL_EPISODE_ROWS, new int[] {1, 4});
+        mr.put(DYNAMIC_PILL_SWIPE_MODE, new int[] {0, 2});
+        mr.put(WALLET_SPREAD_MODE, new int[] {0, 2});
+        mr.put(WALLET_SPREAD_PERMILLE, new int[] {0, 1000});
+        mr.put(MOTION_INTERPOLATION_MODE, new int[] {0, 2});
         mr.put(LIVE_STALL_SWITCH_SECONDS, new int[] {0, 60});
         MOBILE_INT_RANGES = Collections.unmodifiableMap(mr);
     }
@@ -567,6 +629,26 @@ final class Prefs {
 
     static int clampGlowPreset(int preset) {
         return Math.max(0, Math.min(6, preset));
+    }
+
+    static int clampMotionInterpolationMode(int mode) {
+        return Math.max(0, Math.min(2, mode));
+    }
+
+    static String motionInterpolationShortLabel(int mode) {
+        switch (clampMotionInterpolationMode(mode)) {
+            case 1:
+                return "标准 60 帧";
+            case 2:
+                return "丝滑 60 帧";
+            case 0:
+            default:
+                return "已关闭";
+        }
+    }
+
+    static int clampAppContentMode(int mode) {
+        return mode == CONTENT_MODE_LIBRARY ? CONTENT_MODE_LIBRARY : CONTENT_MODE_SUBSCRIPTION;
     }
 
     static int clampRgb24(int rgb) {
@@ -599,7 +681,12 @@ final class Prefs {
         if (PLAY_SPEED.equals(key)) {
             if (value instanceof Number) {
                 float speed = ((Number) value).floatValue();
-                if (speed >= .5f && speed <= 2f) return speed;
+                if (!Float.isNaN(speed)
+                        && !Float.isInfinite(speed)
+                        && speed >= 0.5f
+                        && speed <= 5.0f) {
+                    return Math.round(speed * 20.0f) / 20.0f;
+                }
             }
             return null;
         }
@@ -756,6 +843,12 @@ final class Prefs {
             if (MOBILE_SEARCH_GROUPS_JSON.equals(key)) {
                 if (text.isEmpty()) return "";
                 return (text.startsWith("{") && text.endsWith("}") && text.length() <= 65536)
+                        ? text
+                        : null;
+            }
+            if (MOBILE_HERO_RECOMMEND_JSON.equals(key)) {
+                if (text.isEmpty()) return "";
+                return (text.startsWith("{") && text.endsWith("}") && text.length() <= 4096)
                         ? text
                         : null;
             }
@@ -920,8 +1013,11 @@ final class Prefs {
         }
         if (LIVE_SOURCES_JSON.equals(key)) {
             if (text.isEmpty()) return "[]";
-            if (text.startsWith("[") && text.endsWith("]") && text.length() <= 65536) return text;
-            return null;
+            return sanitizeLiveSourcesJson(text);
+        }
+        if (LIVE_SOURCE_OVERRIDES_JSON.equals(key)) {
+            if (text.isEmpty()) return "{}";
+            return sanitizeLiveSourceOverridesJson(text);
         }
         if (WATCH_HISTORY.equals(key)) {
             if (text.isEmpty()) return "[]";
@@ -1143,6 +1239,174 @@ final class Prefs {
             while (pos[0] < len && Character.isDigit(s.charAt(pos[0]))) pos[0]++;
         }
         return pos[0] > start;
+    }
+
+    private static boolean isSafeRestorableLiveUrl(String raw) {
+        if (raw == null) return false;
+        String u = raw.trim();
+        if (u.isEmpty() || u.length() > 2048) return false;
+        for (int i = 0; i < u.length(); i++) {
+            if (u.charAt(i) <= 0x20) return false;
+        }
+        String lower = u.toLowerCase(java.util.Locale.ROOT);
+        if (lower.startsWith("http://") || lower.startsWith("https://")) {
+            return sanitizeHttpUrl(u) != null;
+        }
+        String[] allowedCustomSchemes = {
+            "rtp://", "udp://", "rtsp://", "rtmp://", "rtmps://", "mms://", "webview://"
+        };
+        for (String prefix : allowedCustomSchemes) {
+            if (lower.startsWith(prefix)) {
+                String rest = u.substring(prefix.length()).trim();
+                if (rest.isEmpty() || rest.startsWith("/")) return false;
+                String lowerRest = rest.toLowerCase(java.util.Locale.ROOT);
+                return !lowerRest.startsWith("file:")
+                        && !lowerRest.startsWith("content:")
+                        && !lowerRest.startsWith("javascript:")
+                        && !lowerRest.startsWith("data:");
+            }
+        }
+        return false;
+    }
+
+    private static String sanitizeLiveSourcesJson(String rawJson) {
+        if (rawJson == null) return null;
+        String s = rawJson.trim();
+        if (s.isEmpty()) return "[]";
+        if (s.length() > 65536 || !s.startsWith("[") || !s.endsWith("]")) return null;
+        int len = s.length();
+        int[] pos = {1};
+        StringBuilder out = new StringBuilder(len);
+        out.append('[');
+        boolean firstIn = true;
+        boolean firstOut = true;
+        while (true) {
+            skipJsonWs(s, pos);
+            if (pos[0] >= len) return null;
+            char c = s.charAt(pos[0]);
+            if (c == ']') {
+                pos[0]++;
+                skipJsonWs(s, pos);
+                return pos[0] == len ? out.append(']').toString() : null;
+            }
+            if (!firstIn) {
+                if (c != ',') return null;
+                pos[0]++;
+                skipJsonWs(s, pos);
+                if (pos[0] >= len) return null;
+                c = s.charAt(pos[0]);
+            }
+            firstIn = false;
+            if (c != '{') return null;
+            int objStart = pos[0];
+            String extractedUrl = parseLiveJsonObjectAndExtractUrl(s, pos, true);
+            if (extractedUrl == null) return null;
+            int objEnd = pos[0];
+            if (!extractedUrl.isEmpty() && isSafeRestorableLiveUrl(extractedUrl)) {
+                if (!firstOut) out.append(',');
+                out.append(s, objStart, objEnd);
+                firstOut = false;
+            }
+        }
+    }
+
+    private static String sanitizeLiveSourceOverridesJson(String rawJson) {
+        if (rawJson == null) return null;
+        String s = rawJson.trim();
+        if (s.isEmpty()) return "{}";
+        if (s.length() > 65536 || !s.startsWith("{") || !s.endsWith("}")) return null;
+        int len = s.length();
+        int[] pos = {1};
+        StringBuilder out = new StringBuilder(len);
+        out.append('{');
+        boolean firstIn = true;
+        boolean firstOut = true;
+        while (true) {
+            skipJsonWs(s, pos);
+            if (pos[0] >= len) return null;
+            char c = s.charAt(pos[0]);
+            if (c == '}') {
+                pos[0]++;
+                skipJsonWs(s, pos);
+                return pos[0] == len ? out.append('}').toString() : null;
+            }
+            if (!firstIn) {
+                if (c != ',') return null;
+                pos[0]++;
+                skipJsonWs(s, pos);
+                if (pos[0] >= len) return null;
+            }
+            firstIn = false;
+            int keyStart = pos[0];
+            String sourceId = readJsonStringToken(s, pos);
+            if (sourceId == null) return null;
+            int keyEnd = pos[0];
+            skipJsonWs(s, pos);
+            if (pos[0] >= len || s.charAt(pos[0]) != ':') return null;
+            pos[0]++;
+            skipJsonWs(s, pos);
+            if (pos[0] >= len || s.charAt(pos[0]) != '{') return null;
+            int valStart = pos[0];
+            String ovUrl = parseLiveJsonObjectAndExtractUrl(s, pos, false);
+            if (ovUrl == null) return null;
+            int valEnd = pos[0];
+            if (!sourceId.trim().isEmpty() && (ovUrl.isEmpty() || isSafeRestorableLiveUrl(ovUrl))) {
+                if (!firstOut) out.append(',');
+                out.append(s, keyStart, keyEnd).append(':').append(s, valStart, valEnd);
+                firstOut = false;
+            }
+        }
+    }
+
+    /**
+     * Parses a JSON object starting at {@code pos[0]} and returns its {@code "url"} string value
+     * (or {@code ""} when absent/empty when {@code urlRequired == false}). Returns {@code null} on
+     * any JSON syntax or type error.
+     */
+    private static String parseLiveJsonObjectAndExtractUrl(
+            String s, int[] pos, boolean urlRequired) {
+        int len = s.length();
+        if (pos[0] >= len || s.charAt(pos[0]) != '{') return null;
+        pos[0]++;
+        boolean first = true;
+        String foundUrl = "";
+        boolean hasUrlField = false;
+        while (true) {
+            skipJsonWs(s, pos);
+            if (pos[0] >= len) return null;
+            if (s.charAt(pos[0]) == '}') {
+                pos[0]++;
+                if (urlRequired && !hasUrlField) return "";
+                return foundUrl;
+            }
+            if (!first) {
+                if (s.charAt(pos[0]) != ',') return null;
+                pos[0]++;
+                skipJsonWs(s, pos);
+            }
+            first = false;
+            String k = readJsonStringToken(s, pos);
+            if (k == null) return null;
+            skipJsonWs(s, pos);
+            if (pos[0] >= len || s.charAt(pos[0]) != ':') return null;
+            pos[0]++;
+            skipJsonWs(s, pos);
+            if ("url".equals(k)) {
+                hasUrlField = true;
+                if (pos[0] < len && s.charAt(pos[0]) == '"') {
+                    String u = readJsonStringToken(s, pos);
+                    if (u == null) return null;
+                    foundUrl = u.trim();
+                } else if (s.startsWith("null", pos[0])) {
+                    pos[0] += 4;
+                    foundUrl = "";
+                } else {
+                    return null;
+                }
+            } else {
+                if (!skipJsonValue(s, pos)) return null;
+            }
+        }
     }
 
     static String sanitizeHttpUrl(String raw) {

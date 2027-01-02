@@ -1,11 +1,20 @@
 package com.pilipala.marcomovie;
 
+import android.graphics.Color;
+import android.graphics.Typeface;
+import android.graphics.drawable.ColorDrawable;
+import android.graphics.drawable.GradientDrawable;
+import android.text.TextUtils;
 import android.view.Gravity;
 import android.view.KeyEvent;
 import android.view.View;
+import android.view.ViewGroup;
+import android.widget.BaseAdapter;
 import android.widget.FrameLayout;
 import android.widget.LinearLayout;
+import android.widget.ListView;
 import android.widget.TextView;
+
 import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.FileInputStream;
@@ -24,8 +33,8 @@ import java.util.zip.GZIPInputStream;
 import java.util.zip.GZIPOutputStream;
 
 /**
- * Live TV source/group/channel browsing, HD multi-source aggregation, udpxy multicast rewrite,
- * Emby Live TV, XMLTV EPG/Catchup, numeric keypad overlay, and remote key bindings.
+ * Live TV source/group/channel browsing, HD multi-source aggregation, udpxy multicast rewrite, Emby
+ * Live TV, XMLTV EPG/Catchup, numeric keypad overlay, and remote key bindings.
  */
 final class LiveController {
     private static final long CATALOG_CACHE_TTL_MS = 30L * 60L * 1000L;
@@ -54,8 +63,7 @@ final class LiveController {
                             @Override
                             public Thread newThread(Runnable r) {
                                 Thread t =
-                                        new Thread(
-                                                r, prefix + LIVE_THREAD_SEQ.getAndIncrement());
+                                        new Thread(r, prefix + LIVE_THREAD_SEQ.getAndIncrement());
                                 t.setDaemon(true);
                                 return t;
                             }
@@ -104,18 +112,45 @@ final class LiveController {
 
     private LiveController() {}
 
+    static final int MAX_MERGED_LIVE_SOURCES = 16;
+
     static int catalogRevision() {
         return CATALOG_REVISION.get();
     }
 
+    static void initSnapshotDir(android.content.Context ctx) {
+        if (ctx == null || lastSnapshotDir != null) return;
+        try {
+            File cacheBase = ctx.getCacheDir();
+            if (cacheBase != null) {
+                lastSnapshotDir = new File(cacheBase, SNAPSHOT_DIR_NAME);
+            }
+        } catch (Throwable ignored) {
+        }
+    }
+
     static void clearCatalogCache() {
+        clearCatalogCache(null);
+    }
+
+    static void clearCatalogCache(android.content.Context ctx) {
         synchronized (CATALOG_CACHE) {
             CATALOG_CACHE.clear();
         }
         LiveEpgService.clearCache();
         LiveQualityPolicy.clearCanonicalNameCache();
         CATALOG_REVISION.incrementAndGet();
-        final File dir = lastSnapshotDir;
+        File targetDir = lastSnapshotDir;
+        if (targetDir == null && ctx != null) {
+            try {
+                File cacheBase = ctx.getCacheDir();
+                if (cacheBase != null) {
+                    targetDir = new File(cacheBase, SNAPSHOT_DIR_NAME);
+                }
+            } catch (Throwable ignored) {
+            }
+        }
+        final File dir = targetDir;
         if (dir != null) {
             LIVE_EXECUTOR.execute(() -> deleteSnapshotFiles(dir));
         }
@@ -164,13 +199,13 @@ final class LiveController {
         return url + "@" + pluginKey + "@" + name + "@" + origin + "@" + inlineSig;
     }
 
-    private static String sourceFingerprint(MainActivity a, LiveCatalog.Source source) {
+    static String sourceFingerprint(MainActivity a, LiveCatalog.Source source) {
         if (source == null) return "";
         String url = source.url != null ? source.url : "";
         if (LiveQualityPolicy.MERGED_SOURCE_URL.equals(url)) {
             List<LiveCatalog.Source> raw = rawSourcesFor(a);
             StringBuilder sb = new StringBuilder(url);
-            int cap = Math.min(raw.size(), 6);
+            int cap = Math.min(raw.size(), MAX_MERGED_LIVE_SOURCES);
             for (int i = 0; i < cap; i++) {
                 LiveCatalog.Source item = raw.get(i);
                 if (item == null) continue;
@@ -215,19 +250,6 @@ final class LiveController {
                     && (System.currentTimeMillis() - entry.loadedAtMs)
                             <= CATALOG_SOFT_REVALIDATE_MS;
         }
-    }
-
-    static LiveEpgService.Guide peekCachedGuide(MainActivity a, LiveCatalog.Source source) {
-        if (source == null) return null;
-        String key = catalogCacheKey(a, source);
-        synchronized (CATALOG_CACHE) {
-            CachedCatalog entry = CATALOG_CACHE.get(key);
-            if (entry != null
-                    && (System.currentTimeMillis() - entry.loadedAtMs) <= CATALOG_CACHE_TTL_MS) {
-                return entry.guide;
-            }
-        }
-        return null;
     }
 
     private static File snapshotDir(MainActivity a) {
@@ -289,8 +311,7 @@ final class LiveController {
                     if (!CATALOG_CACHE.containsKey(key)) {
                         CATALOG_CACHE.put(
                                 key,
-                                new CachedCatalog(
-                                        cat, warmGuide, modified > 0 ? modified : now));
+                                new CachedCatalog(cat, warmGuide, modified > 0 ? modified : now));
                     }
                 }
                 return cat;
@@ -310,11 +331,7 @@ final class LiveController {
 
     private static void writeDiskSnapshotJson(
             MainActivity a, LiveCatalog.Source source, String json) {
-        if (a == null
-                || source == null
-                || json == null
-                || json.isEmpty()
-                || a.privateMode) {
+        if (a == null || source == null || json == null || json.isEmpty() || a.privateMode) {
             return;
         }
         File target = snapshotFileFor(a, source);
@@ -360,7 +377,7 @@ final class LiveController {
         }
     }
 
-    static List<LiveCatalog.Source> rawSourcesFor(MainActivity a) {
+    static List<LiveCatalog.Source> allSourcesFor(MainActivity a) {
         if (a == null) return java.util.Collections.emptyList();
         String raw = a.config != null ? a.config.raw : "";
         String origin =
@@ -370,12 +387,14 @@ final class LiveController {
         String customJson = a.prefs != null ? a.prefs.getString(Prefs.LIVE_SOURCES_JSON, "") : "";
         String customUrl = a.prefs != null ? a.prefs.getString(Prefs.LIVE_URL, "") : "";
         String customName = a.prefs != null ? a.prefs.getString(Prefs.LIVE_NAME, "自定义直播源") : "";
-        List<LiveCatalog.Source> out =
-                new java.util.ArrayList<>(
-                        LiveCatalog.sourcesFor(raw, origin, customJson, customUrl, customName));
+        String overridesJson =
+                a.prefs != null ? a.prefs.getString(Prefs.LIVE_SOURCE_OVERRIDES_JSON, "") : "";
+        java.util.Map<String, LiveQualityPolicy.LiveSourceOverride> overrides =
+                LiveQualityPolicy.parseLiveSourceOverrides(overridesJson);
+
+        List<LiveCatalog.Source> out = new java.util.ArrayList<>();
         if (a.config != null && a.config.sites != null) {
             java.util.Set<String> seenEmby = new java.util.HashSet<>();
-            int insertPos = 0;
             for (Cms.Site site : a.config.sites) {
                 if (site == null
                         || site.api == null
@@ -389,11 +408,79 @@ final class LiveController {
                                         : site.name.trim())
                                 + " · 直播";
                 embyLive.url = MobileEmbyLibrary.LIVE_CATALOG_PREFIX + acct;
+                embyLive.rawUrl = embyLive.url;
                 embyLive.origin = embyLive.url;
-                out.add(insertPos++, embyLive);
+                embyLive.sourceId = "emby:" + embyLive.url;
+                applyBuiltinLiveOverride(embyLive, overrides.get(embyLive.sourceId));
+                out.add(embyLive);
+            }
+        }
+
+        List<LiveQualityPolicy.CustomLiveSource> customs =
+                LiveQualityPolicy.parseCustomSources(customJson, customUrl, customName);
+        for (LiveQualityPolicy.CustomLiveSource item : customs) {
+            if (item.url.isEmpty()) continue;
+            LiveCatalog.Source custom = new LiveCatalog.Source();
+            custom.name = item.name.isEmpty() ? "自定义直播源" : item.name;
+            custom.url = item.url;
+            custom.rawUrl = item.url;
+            custom.origin = item.url;
+            custom.sourceId = "custom:" + item.url;
+            custom.custom = true;
+            custom.enabled = item.enabled;
+            custom.headers.put("User-Agent", Cms.USER_AGENT);
+            out.add(custom);
+        }
+
+        if (raw != null && !raw.isEmpty()) {
+            try {
+                List<LiveCatalog.Source> builtins = LiveCatalog.sources(raw, origin);
+                for (int i = 0; i < builtins.size(); i++) {
+                    LiveCatalog.Source s = builtins.get(i);
+                    if (s == null) continue;
+                    if (s.sourceId == null || s.sourceId.isEmpty()) {
+                        s.rawUrl = s.url == null ? "" : s.url;
+                        s.sourceId =
+                                LiveQualityPolicy.builtinLiveSourceId(
+                                        s.origin,
+                                        s.rawUrl,
+                                        s.plugin != null ? s.plugin.key : "",
+                                        s.name,
+                                        i);
+                    }
+                    applyBuiltinLiveOverride(s, overrides.get(s.sourceId));
+                    out.add(s);
+                }
+            } catch (Exception ignored) {
             }
         }
         return out;
+    }
+
+    private static void applyBuiltinLiveOverride(
+            LiveCatalog.Source src, LiveQualityPolicy.LiveSourceOverride ov) {
+        if (src == null || ov == null) return;
+        if (ov.enabled != null) {
+            src.enabled = ov.enabled.booleanValue();
+        }
+        if (!ov.name.isEmpty()) {
+            src.name = ov.name;
+        }
+        if (!ov.url.isEmpty() && src.inline == null && src.plugin == null) {
+            src.url = ov.url;
+        }
+    }
+
+    static List<LiveCatalog.Source> rawSourcesFor(MainActivity a) {
+        List<LiveCatalog.Source> all = allSourcesFor(a);
+        if (all.isEmpty()) return all;
+        List<LiveCatalog.Source> active = new java.util.ArrayList<>(all.size());
+        for (LiveCatalog.Source s : all) {
+            if (s != null && s.enabled) {
+                active.add(s);
+            }
+        }
+        return active;
     }
 
     static List<LiveCatalog.Source> sourcesFor(MainActivity a) {
@@ -595,8 +682,9 @@ final class LiveController {
      *       finish (+650 ms sibling-coalesce window) so one slow/dead subscription never blocks
      *       entry for 8.5 s, and cancels stragglers cleanly at 4.5 s via per-worker {@link
      *       RequestScope}.
-     *   <li>Decouples XMLTV EPG downloads completely from interactive channel-list display (applying
-     *       warm cached EPG in &lt;1 ms and enriching asynchronously on {@link #EPG_EXECUTOR}).
+     *   <li>Decouples XMLTV EPG downloads completely from interactive channel-list display
+     *       (applying warm cached EPG in &lt;1 ms and enriching asynchronously on {@link
+     *       #EPG_EXECUTOR}).
      * </ol>
      */
     static LiveCatalog.Catalog loadCatalogProgressive(
@@ -628,7 +716,7 @@ final class LiveController {
         try {
             if (LiveQualityPolicy.MERGED_SOURCE_URL.equals(source.url)) {
                 final List<LiveCatalog.Source> all = rawSourcesFor(a);
-                final int cap = Math.min(all.size(), 6);
+                final int cap = Math.min(all.size(), MAX_MERGED_LIVE_SOURCES);
                 if (cap == 0) throw new IOException("当前没有可用的直播源");
                 final LiveCatalog.Catalog[] results = new LiveCatalog.Catalog[cap];
                 final Exception[] firstError = {null};
@@ -783,10 +871,7 @@ final class LiveController {
     }
 
     private static List<LiveQualityPolicy.NamedCatalog> collectNamedCatalogs(
-            List<LiveCatalog.Source> all,
-            LiveCatalog.Catalog[] results,
-            int cap,
-            Object monitor) {
+            List<LiveCatalog.Source> all, LiveCatalog.Catalog[] results, int cap, Object monitor) {
         List<LiveQualityPolicy.NamedCatalog> out = new java.util.ArrayList<>(cap);
         synchronized (monitor) {
             for (int i = 0; i < cap; i++) {
@@ -809,8 +894,7 @@ final class LiveController {
                         : "";
         String key = catalogCacheKey(a, source);
         synchronized (CATALOG_CACHE) {
-            CATALOG_CACHE.put(
-                    key, new CachedCatalog(catalog, guide, System.currentTimeMillis()));
+            CATALOG_CACHE.put(key, new CachedCatalog(catalog, guide, System.currentTimeMillis()));
         }
         if (!snapshotJson.isEmpty()) {
             LIVE_EXECUTOR.execute(() -> writeDiskSnapshotJson(a, source, snapshotJson));
@@ -846,8 +930,7 @@ final class LiveController {
             final LiveCatalog.Catalog catalog,
             final Runnable onUiUpdated) {
         if (a == null || catalog == null || catalog.channelCount() == 0) return;
-        final String userEpg =
-                a.prefs != null ? a.prefs.getString(Prefs.LIVE_EPG_URL, "") : "";
+        final String userEpg = a.prefs != null ? a.prefs.getString(Prefs.LIVE_EPG_URL, "") : "";
         final String epgUrl = LiveEpgService.firstEpgUrl(catalog, userEpg);
         if (epgUrl.isEmpty()) return;
         long now = System.currentTimeMillis();
@@ -905,8 +988,7 @@ final class LiveController {
                                     if (a.isFinishing()) return;
                                     LiveEpgService.applyGuideToCatalog(
                                             catalog, guide, System.currentTimeMillis());
-                                    if (a.liveSession != null
-                                            && a.liveSession.catalog == catalog) {
+                                    if (a.liveSession != null && a.liveSession.catalog == catalog) {
                                         a.liveSession.epgGuide = guide;
                                     }
                                     if (onUiUpdated != null) onUiUpdated.run();
@@ -925,8 +1007,7 @@ final class LiveController {
         if (a == null || a.privateMode || a.isFinishing()) return;
         final List<LiveCatalog.Source> sources = sourcesFor(a);
         if (sources.isEmpty()) return;
-        String lastUrl =
-                a.prefs != null ? a.prefs.getString(Prefs.LIVE_LAST_SOURCE_URL, "") : "";
+        String lastUrl = a.prefs != null ? a.prefs.getString(Prefs.LIVE_LAST_SOURCE_URL, "") : "";
         LiveCatalog.Source chosen = sources.get(0);
         if (lastUrl != null && !lastUrl.isEmpty()) {
             for (LiveCatalog.Source s : sources) {
@@ -951,8 +1032,7 @@ final class LiveController {
                             LiveCatalog.Catalog fromDisk = readDiskSnapshot(a, target);
                             if (fromDisk != null) return;
                         }
-                        LiveCatalog.Catalog loaded =
-                                loadCatalogProgressive(a, target, false, null);
+                        LiveCatalog.Catalog loaded = loadCatalogProgressive(a, target, false, null);
                         enrichCatalogWithEpgAsync(a, target, loaded, null);
                     } catch (Exception ignored) {
                     } finally {
@@ -980,9 +1060,39 @@ final class LiveController {
             }
         }
         LiveCatalog.Stream chosen = preferred != null ? preferred : channel.streams.get(0);
+        if (preferred == null && channel.streams.size() > 1) {
+            List<FastStreamRacer.Candidate> raceCands =
+                    buildFastRaceCandidatesForChannel(channel, udpxy);
+            if (!raceCands.isEmpty()) {
+                int bestIdx =
+                        FastStreamRacer.selectInstantBestCandidateIndex(
+                                raceCands, 0, android.os.SystemClock.elapsedRealtime());
+                if (bestIdx >= 0 && bestIdx < channel.streams.size()) {
+                    chosen = channel.streams.get(bestIdx);
+                }
+            }
+        }
+        if (MobileWebLivePlayer.isWebLiveStream(channel, chosen)) {
+            if (preferred != null) {
+                return new PreviewTarget(chosen, "", false);
+            }
+            for (LiveCatalog.Stream candidate : channel.streams) {
+                if (candidate != null
+                        && !MobileWebLivePlayer.isWebLiveStream(channel, candidate)
+                        && isDirectExoLiveUrl(candidate.url)) {
+                    chosen = candidate;
+                    break;
+                }
+            }
+            if (MobileWebLivePlayer.isWebLiveStream(channel, chosen)) {
+                return new PreviewTarget(chosen, "", false);
+            }
+        }
         if (!isDirectExoLiveUrl(chosen.url)) {
             for (LiveCatalog.Stream candidate : channel.streams) {
-                if (candidate != null && isDirectExoLiveUrl(candidate.url)) {
+                if (candidate != null
+                        && !MobileWebLivePlayer.isWebLiveStream(channel, candidate)
+                        && isDirectExoLiveUrl(candidate.url)) {
                     chosen = candidate;
                     break;
                 }
@@ -1095,10 +1205,34 @@ final class LiveController {
         a.body.addView(pages);
     }
 
+    static List<FastStreamRacer.Candidate> buildFastRaceCandidatesForChannel(
+            LiveCatalog.Channel channel, String udpxy) {
+        if (channel == null || channel.streams == null || channel.streams.isEmpty()) {
+            return java.util.Collections.emptyList();
+        }
+        List<FastStreamRacer.Candidate> out = new java.util.ArrayList<>();
+        for (int i = 0; i < channel.streams.size(); i++) {
+            LiveCatalog.Stream st = channel.streams.get(i);
+            if (st == null || st.url == null || st.url.trim().isEmpty()) continue;
+            if (MobileWebLivePlayer.isWebLiveStream(channel, st)) continue;
+            String rw = LiveQualityPolicy.rewriteMulticastUrl(st.url, udpxy);
+            if (rw.isEmpty()
+                    || LiveQualityPolicy.isMulticastUrl(rw)
+                    || LiveQualityPolicy.isEmbyLiveUrl(rw)) {
+                continue;
+            }
+            String clean = LocalProxy.rewrite(rw);
+            if (Cms.isHttp(clean)) {
+                out.add(new FastStreamRacer.Candidate(i, clean, st.headers));
+            }
+        }
+        return out;
+    }
+
     private static boolean isPlayableLiveUrl(String rawUrl) {
         if (rawUrl == null || rawUrl.trim().isEmpty()) return false;
         String u = rawUrl.trim();
-        if (u.regionMatches(true, 0, "webview://", 0, 10)) return true;
+        if (MobileWebLivePlayer.isWebLiveStream(u, null, null)) return true;
         if (LiveQualityPolicy.isEmbyLiveUrl(u)) return true;
         return Cms.isMedia(LocalProxy.rewrite(u));
     }
@@ -1113,6 +1247,12 @@ final class LiveController {
                 || lower.startsWith("https://")
                 || lower.startsWith("rtsp://")
                 || lower.startsWith("rtsps://")
+                || lower.startsWith("rtmp://")
+                || lower.startsWith("rtmps://")
+                || lower.startsWith("mms://")
+                || lower.startsWith("mmsh://")
+                || lower.startsWith("srt://")
+                || lower.startsWith("rist://")
                 || lower.startsWith("udp://")
                 || lower.startsWith("rtp://");
     }
@@ -1134,30 +1274,6 @@ final class LiveController {
             }
         }
         return 0;
-    }
-
-    static void playFromCatalog(
-            MainActivity a,
-            LiveCatalog.Source source,
-            LiveCatalog.Catalog catalog,
-            LiveCatalog.Channel channel,
-            LiveCatalog.Stream stream,
-            TvSearchContext context) {
-        if (!context.matches(a.config, a.privateMode, a.engineEpoch)) {
-            a.notice("来源已更改，请重新打开直播。");
-            return;
-        }
-        if (stream == null || !channel.streams.contains(stream)) {
-            a.notice("所选线路不在当前频道中。");
-            return;
-        }
-        try {
-            a.liveSession = LiveSession.forChannel(source, catalog, channel);
-        } catch (IllegalArgumentException invalid) {
-            a.notice("频道列表已失效，请返回后重试。");
-            return;
-        }
-        playLive(a, source, channel, stream);
     }
 
     static void playLive(
@@ -1186,24 +1302,63 @@ final class LiveController {
             }
         }
         LiveCatalog.Stream chosen = stream;
-        if (channel != null
-                && !channel.streams.isEmpty()
-                && (chosen == null || !isDirectExoLiveUrl(chosen.url))) {
-            for (LiveCatalog.Stream candidate : channel.streams) {
-                if (isDirectExoLiveUrl(candidate.url)) {
-                    chosen = candidate;
-                    break;
+        boolean explicitWebLiveChoice =
+                chosen != null && MobileWebLivePlayer.isWebLiveStream(channel, chosen);
+        if (!explicitWebLiveChoice && channel != null && !channel.streams.isEmpty()) {
+            if (chosen == null) {
+                List<FastStreamRacer.Candidate> raceCands =
+                        buildFastRaceCandidatesForChannel(channel, udpxy);
+                int bestIdx =
+                        raceCands.isEmpty()
+                                ? -1
+                                : FastStreamRacer.selectInstantBestCandidateIndex(
+                                        raceCands, 0, android.os.SystemClock.elapsedRealtime());
+                if (bestIdx >= 0 && bestIdx < channel.streams.size()) {
+                    chosen = channel.streams.get(bestIdx);
                 }
             }
-            if (chosen == null || !isPlayableLiveUrl(chosen.url)) {
+            if (chosen == null
+                    || (!isDirectExoLiveUrl(chosen.url)
+                            && !MobileWebLivePlayer.isWebLiveStream(channel, chosen))) {
                 for (LiveCatalog.Stream candidate : channel.streams) {
-                    if (isPlayableLiveUrl(candidate.url)) {
+                    if (candidate != null
+                            && !MobileWebLivePlayer.isWebLiveStream(channel, candidate)
+                            && isDirectExoLiveUrl(candidate.url)) {
                         chosen = candidate;
                         break;
                     }
                 }
+                if (chosen == null || !isPlayableLiveUrl(chosen.url)) {
+                    for (LiveCatalog.Stream candidate : channel.streams) {
+                        if (candidate != null && isPlayableLiveUrl(candidate.url)) {
+                            chosen = candidate;
+                            break;
+                        }
+                    }
+                }
+                if (chosen == null) chosen = channel.streams.get(0);
             }
-            if (chosen == null) chosen = channel.streams.get(0);
+        }
+        if (chosen != null && MobileWebLivePlayer.isWebLiveStream(channel, chosen)) {
+            releaseUnusedPendingLiveHandoff(a);
+            if (a.liveSession != null && a.liveSession.source == source) {
+                a.liveSession.currentStreamUrl = chosen.url != null ? chosen.url : "";
+                a.liveSession.currentStreamIndex =
+                        channel != null ? Math.max(0, channel.streams.indexOf(chosen)) : 0;
+            }
+            LiveCatalog.Group webOwningGroup = null;
+            int webOwningGroupIdx = -1;
+            if (a.liveSession != null
+                    && a.liveSession.catalog != null
+                    && a.liveSession.currentGroupIndex >= 0
+                    && a.liveSession.currentGroupIndex < a.liveSession.catalog.groups.size()) {
+                webOwningGroupIdx = a.liveSession.currentGroupIndex;
+                webOwningGroup = a.liveSession.catalog.groups.get(webOwningGroupIdx);
+            }
+            MobileLivePage.saveLastChannel(
+                    a, source, webOwningGroup, webOwningGroupIdx, channel, chosen);
+            MobileWebLivePlayer.open(a, source, channel, chosen);
+            return;
         }
 
         String effectiveUrl = LiveQualityPolicy.rewriteMulticastUrl(chosen.url, udpxy);
@@ -1285,7 +1440,7 @@ final class LiveController {
                     String candUrl = LiveQualityPolicy.rewriteMulticastUrl(cand.url, udpxy);
                     if (candUrl.isEmpty()
                             || LiveQualityPolicy.isMulticastUrl(candUrl)
-                            || candUrl.regionMatches(true, 0, "webview://", 0, 10)) continue;
+                            || MobileWebLivePlayer.isWebLiveStream(channel, cand)) continue;
                     if (!isDirectExoLiveUrl(candUrl)) continue;
                     if (cand == chosen) activeQualityIdx = qualities.length();
                     org.json.JSONObject qObj = new org.json.JSONObject();
@@ -1459,11 +1614,328 @@ final class LiveController {
     }
 
     static void chooseLiveChannel(MainActivity a) {
-        if (a.liveSession == null) return;
+        if (a == null || a.liveSession == null || a.liveSession.channels.isEmpty()) return;
+        if (!a.isTvDevice()) {
+            showMobileVirtualizedLiveChannelDrawer(a);
+            return;
+        }
         String[] labels = new String[a.liveSession.channels.size()];
         for (int i = 0; i < labels.length; i++)
             labels[i] = (i + 1) + " · " + a.liveSession.channels.get(i).name;
         a.playbackControls.choose("选择频道", labels, a.liveSession.index, i -> tuneLive(a, i, 0));
+    }
+
+    /**
+     * Zero-jank O(1)-view recycled two-pane Live TV channel drawer for fullscreen mobile playback.
+     * Eliminates inflating thousands of channel views on the UI thread when opening the channel bar.
+     */
+    private static void showMobileVirtualizedLiveChannelDrawer(final MainActivity a) {
+        final LiveSession session = a.liveSession;
+        if (session == null || session.channels.isEmpty()) return;
+        final MobileTheme.Palette p = MobileTheme.of(a);
+        final int accent = p.accent;
+        final java.util.IdentityHashMap<LiveCatalog.Channel, Integer> globalIdxMap =
+                new java.util.IdentityHashMap<>(session.channels.size());
+        for (int i = 0; i < session.channels.size(); i++) {
+            globalIdxMap.put(session.channels.get(i), i);
+        }
+
+        final java.util.List<String> groupNames = new java.util.ArrayList<>();
+        final java.util.List<java.util.List<LiveCatalog.Channel>> groupLists =
+                new java.util.ArrayList<>();
+        if (session.catalog != null && session.catalog.groups != null) {
+            for (int gi = 0; gi < session.catalog.groups.size(); gi++) {
+                LiveCatalog.Group g = session.catalog.groups.get(gi);
+                if (g == null || g.channels == null || g.channels.isEmpty()) continue;
+                java.util.List<LiveCatalog.Channel> playable =
+                        new java.util.ArrayList<>(g.channels.size());
+                for (int ci = 0; ci < g.channels.size(); ci++) {
+                    LiveCatalog.Channel ch = g.channels.get(ci);
+                    if (ch != null && !ch.streams.isEmpty()) playable.add(ch);
+                }
+                if (!playable.isEmpty()) {
+                    String gn = (g.name == null || g.name.trim().isEmpty()) ? "默认分组" : g.name.trim();
+                    groupNames.add(gn);
+                    groupLists.add(playable);
+                }
+            }
+        }
+        if (groupLists.isEmpty()) {
+            groupNames.add("全部频道");
+            groupLists.add(session.channels);
+        }
+
+        final LiveCatalog.Channel activeCh = session.activeChannel();
+        int initialGroup = 0;
+        int initialPosInGroup = 0;
+        if (activeCh != null) {
+            for (int gi = 0; gi < groupLists.size(); gi++) {
+                int idx = groupLists.get(gi).indexOf(activeCh);
+                if (idx >= 0) {
+                    initialGroup = gi;
+                    initialPosInGroup = idx;
+                    break;
+                }
+            }
+        }
+        final int[] selectedGroup = {initialGroup};
+        final MobileBottomSheet.SheetHandle[] handleRef = new MobileBottomSheet.SheetHandle[1];
+
+        LinearLayout root = a.row();
+        root.setTag("virtualized-sheet-panel");
+        int portraitH =
+                Math.max(a.dp(260), Math.min(a.dp(440), Math.round(a.windowHeight() * 0.58f)));
+        root.setLayoutParams(
+                new LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT,
+                        a.isPortrait() ? portraitH : ViewGroup.LayoutParams.MATCH_PARENT));
+
+        final ListView groupLv = new ListView(a);
+        groupLv.setDivider(null);
+        groupLv.setDividerHeight(0);
+        groupLv.setVerticalScrollBarEnabled(false);
+        groupLv.setSelector(new ColorDrawable(Color.TRANSPARENT));
+        groupLv.setCacheColorHint(Color.TRANSPARENT);
+        groupLv.setOverScrollMode(View.OVER_SCROLL_IF_CONTENT_SCROLLS);
+
+        final ListView channelLv = new ListView(a);
+        channelLv.setDivider(null);
+        channelLv.setDividerHeight(0);
+        channelLv.setVerticalScrollBarEnabled(false);
+        channelLv.setSelector(new ColorDrawable(Color.TRANSPARENT));
+        channelLv.setCacheColorHint(Color.TRANSPARENT);
+        channelLv.setOverScrollMode(View.OVER_SCROLL_IF_CONTENT_SCROLLS);
+
+        final LiveEpgService.Guide guide = session.epgGuide;
+        final long nowMs = System.currentTimeMillis();
+
+        final BaseAdapter channelAdapter =
+                new BaseAdapter() {
+                    @Override
+                    public int getCount() {
+                        return groupLists.get(selectedGroup[0]).size();
+                    }
+
+                    @Override
+                    public Object getItem(int position) {
+                        return groupLists.get(selectedGroup[0]).get(position);
+                    }
+
+                    @Override
+                    public long getItemId(int position) {
+                        return position;
+                    }
+
+                    @Override
+                    public View getView(int position, View convertView, ViewGroup parent) {
+                        LinearLayout row;
+                        TextView numTv;
+                        TextView nameTv;
+                        TextView subTv;
+                        TextView badgeTv;
+                        if (convertView instanceof LinearLayout
+                                && "live-ch-vrow".equals(convertView.getTag())) {
+                            row = (LinearLayout) convertView;
+                            numTv = (TextView) row.getChildAt(0);
+                            LinearLayout mid = (LinearLayout) row.getChildAt(1);
+                            nameTv = (TextView) mid.getChildAt(0);
+                            subTv = (TextView) mid.getChildAt(1);
+                            badgeTv = (TextView) row.getChildAt(2);
+                        } else {
+                            row = a.row();
+                            row.setTag("live-ch-vrow");
+                            row.setGravity(Gravity.CENTER_VERTICAL);
+                            row.setMinimumHeight(a.dp(48));
+                            row.setPadding(a.dp(10), a.dp(8), a.dp(10), a.dp(8));
+
+                            numTv = a.text("", 12f, 0x99F3F5F9);
+                            numTv.setSingleLine(true);
+                            numTv.setMinWidth(a.dp(30));
+                            row.addView(numTv, new LinearLayout.LayoutParams(-2, -2));
+
+                            LinearLayout mid = a.vertical();
+                            nameTv = a.text("", 14f, 0xFFF3F5F9);
+                            nameTv.setSingleLine(true);
+                            nameTv.setEllipsize(TextUtils.TruncateAt.END);
+                            mid.addView(nameTv);
+
+                            subTv = a.text("", 11f, 0x99D1D5DB);
+                            subTv.setSingleLine(true);
+                            subTv.setEllipsize(TextUtils.TruncateAt.END);
+                            subTv.setPadding(0, a.dp(2), 0, 0);
+                            mid.addView(subTv);
+
+                            LinearLayout.LayoutParams mlp =
+                                    new LinearLayout.LayoutParams(0, -2, 1f);
+                            mlp.leftMargin = a.dp(6);
+                            mlp.rightMargin = a.dp(6);
+                            row.addView(mid, mlp);
+
+                            badgeTv = a.text("", 10.5f, 0xB8F3F5F9);
+                            badgeTv.setSingleLine(true);
+                            badgeTv.setPadding(a.dp(7), a.dp(2), a.dp(7), a.dp(2));
+                            row.addView(badgeTv, new LinearLayout.LayoutParams(-2, -2));
+                        }
+
+                        LiveCatalog.Channel ch = groupLists.get(selectedGroup[0]).get(position);
+                        Integer gIdxObj = globalIdxMap.get(ch);
+                        int gIdx = gIdxObj != null ? gIdxObj : position;
+                        boolean active = (gIdx == session.index);
+
+                        numTv.setText(String.valueOf(gIdx + 1));
+                        numTv.setTextColor(active ? accent : 0x8CF3F5F9);
+                        numTv.setTypeface(null, active ? Typeface.BOLD : Typeface.NORMAL);
+
+                        nameTv.setText(ch.name == null ? "" : ch.name);
+                        nameTv.setTextColor(active ? Color.WHITE : 0xFFF3F5F9);
+                        nameTv.setTypeface(null, active ? Typeface.BOLD : Typeface.NORMAL);
+
+                        String epgText = "";
+                        if (guide != null) {
+                            LiveEpgService.Program prog =
+                                    guide.currentProgram(
+                                            ch.id, ch.options.get("tvg-name"), ch.name, nowMs);
+                            if (prog != null && prog.title != null) epgText = prog.title.trim();
+                        }
+                        if (epgText.isEmpty() && ch.options.get("epg") != null) {
+                            epgText = ch.options.get("epg").trim();
+                        }
+                        if (!epgText.isEmpty()) {
+                            subTv.setText(epgText);
+                            subTv.setVisibility(View.VISIBLE);
+                        } else {
+                            subTv.setVisibility(View.GONE);
+                        }
+
+                        if (active) {
+                            badgeTv.setText("播放中");
+                            badgeTv.setTextColor(accent);
+                            GradientDrawable pill = new GradientDrawable();
+                            pill.setColor(MobileTheme.withAlpha(accent, 0x33));
+                            pill.setCornerRadius(a.dp(999f));
+                            badgeTv.setBackground(pill);
+                            badgeTv.setVisibility(View.VISIBLE);
+                        } else if (ch.streams.size() > 1) {
+                            badgeTv.setText(ch.streams.size() + "源");
+                            badgeTv.setTextColor(0x99F3F5F9);
+                            GradientDrawable pill = new GradientDrawable();
+                            pill.setColor(0x18FFFFFF);
+                            pill.setCornerRadius(a.dp(999f));
+                            badgeTv.setBackground(pill);
+                            badgeTv.setVisibility(View.VISIBLE);
+                        } else {
+                            badgeTv.setVisibility(View.GONE);
+                        }
+
+                        if (active) {
+                            GradientDrawable activeBg = new GradientDrawable();
+                            activeBg.setColor(MobileTheme.withAlpha(accent, 0x26));
+                            activeBg.setCornerRadius(a.dp(12f));
+                            activeBg.setStroke(
+                                    MobileTheme.hairlinePx(a),
+                                    MobileTheme.withAlpha(accent, 0x72));
+                            row.setBackground(activeBg);
+                        } else {
+                            row.setBackground(null);
+                        }
+                        return row;
+                    }
+                };
+
+        final BaseAdapter groupAdapter =
+                new BaseAdapter() {
+                    @Override
+                    public int getCount() {
+                        return groupNames.size();
+                    }
+
+                    @Override
+                    public Object getItem(int position) {
+                        return groupNames.get(position);
+                    }
+
+                    @Override
+                    public long getItemId(int position) {
+                        return position;
+                    }
+
+                    @Override
+                    public View getView(int position, View convertView, ViewGroup parent) {
+                        TextView tv;
+                        if (convertView instanceof TextView) {
+                            tv = (TextView) convertView;
+                        } else {
+                            tv = a.text("", 12.8f, 0xCCF3F5F9);
+                            tv.setSingleLine(true);
+                            tv.setEllipsize(TextUtils.TruncateAt.END);
+                            tv.setGravity(Gravity.CENTER_VERTICAL);
+                            tv.setMinimumHeight(a.dp(42));
+                            tv.setPadding(a.dp(10), a.dp(8), a.dp(8), a.dp(8));
+                        }
+                        boolean sel = (position == selectedGroup[0]);
+                        tv.setText(groupNames.get(position));
+                        tv.setTextColor(sel ? Color.WHITE : 0xA8F3F5F9);
+                        tv.setTypeface(null, sel ? Typeface.BOLD : Typeface.NORMAL);
+                        if (sel) {
+                            GradientDrawable bg = new GradientDrawable();
+                            bg.setColor(MobileTheme.withAlpha(accent, 0x36));
+                            bg.setCornerRadius(a.dp(11f));
+                            tv.setBackground(bg);
+                        } else {
+                            tv.setBackground(null);
+                        }
+                        return tv;
+                    }
+                };
+
+        groupLv.setAdapter(groupAdapter);
+        channelLv.setAdapter(channelAdapter);
+
+        groupLv.setOnItemClickListener(
+                (parent, view, position, id) -> {
+                    if (selectedGroup[0] == position) return;
+                    selectedGroup[0] = position;
+                    groupAdapter.notifyDataSetChanged();
+                    channelAdapter.notifyDataSetChanged();
+                    channelLv.setSelection(0);
+                });
+        channelLv.setOnItemClickListener(
+                (parent, view, position, id) -> {
+                    LiveCatalog.Channel ch = groupLists.get(selectedGroup[0]).get(position);
+                    Integer gIdx = globalIdxMap.get(ch);
+                    if (handleRef[0] != null) handleRef[0].dismiss();
+                    if (gIdx != null) tuneLive(a, gIdx, 0);
+                });
+
+        if (groupLists.size() > 1) {
+            root.addView(
+                    groupLv,
+                    new LinearLayout.LayoutParams(
+                            a.dp(96), ViewGroup.LayoutParams.MATCH_PARENT));
+            View sep = new View(a);
+            sep.setBackgroundColor(0x1EFFFFFF);
+            LinearLayout.LayoutParams slp =
+                    new LinearLayout.LayoutParams(
+                            MobileTheme.hairlinePx(a), ViewGroup.LayoutParams.MATCH_PARENT);
+            slp.leftMargin = a.dp(6);
+            slp.rightMargin = a.dp(6);
+            root.addView(sep, slp);
+        }
+        root.addView(
+                channelLv,
+                new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f));
+
+        final int scrollGrp = initialGroup;
+        final int scrollCh = initialPosInGroup;
+        handleRef[0] =
+                MobileBottomSheet.showPlayerHandle(
+                        a, "选择频道 (" + session.channels.size() + ")", root, true);
+        if (groupLists.size() > 1 && scrollGrp > 0) {
+            groupLv.post(() -> groupLv.setSelection(Math.max(0, scrollGrp - 2)));
+        }
+        if (scrollCh > 0) {
+            channelLv.post(() -> channelLv.setSelection(Math.max(0, scrollCh - 2)));
+        }
     }
 
     static void chooseLiveStream(MainActivity a) {

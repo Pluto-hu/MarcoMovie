@@ -378,15 +378,18 @@ public final class MobileUiRedesignChecks {
             subPages.add(e.subPage);
         }
         check(
-                subPages.size() == 7
+                subPages.size() == 10
                         && subPages.contains(MobileSettingsIndex.SUB_SOURCES)
                         && subPages.contains(MobileSettingsIndex.SUB_APPEARANCE)
                         && subPages.contains(MobileSettingsIndex.SUB_PLAYBACK)
                         && subPages.contains(MobileSettingsIndex.SUB_SUBTITLE)
                         && subPages.contains(MobileSettingsIndex.SUB_SERVICES)
                         && subPages.contains(MobileSettingsIndex.SUB_SYNC)
-                        && subPages.contains(MobileSettingsIndex.SUB_STORAGE),
-                "Pillar 4: MobileSettingsIndex covers all 7 settings sub-pages");
+                        && subPages.contains(MobileSettingsIndex.SUB_STORAGE)
+                        && subPages.contains(MobileSettingsIndex.SUB_LIVE)
+                        && subPages.contains(MobileSettingsIndex.SUB_AI_LAB)
+                        && subPages.contains(MobileSettingsIndex.SUB_ABOUT),
+                "Pillar 4: MobileSettingsIndex covers all 10 intuitive settings sub-pages");
 
         check(
                 MobileSettingsIndex.search(null).isEmpty()
@@ -445,15 +448,15 @@ public final class MobileUiRedesignChecks {
         check(
                 hasHit(
                         MobileSettingsIndex.search("新手引导"),
-                        MobileSettingsIndex.SUB_STORAGE,
+                        MobileSettingsIndex.SUB_ABOUT,
                         "ms-replay-onboarding"),
-                "Pillar 4: MobileSettingsIndex.search(\"新手引导\") matches replay onboarding in storage sub-page");
+                "Pillar 4: MobileSettingsIndex.search(\"新手引导\") matches replay onboarding in about sub-page");
         check(
                 hasHit(
                         MobileSettingsIndex.search("片源"),
                         MobileSettingsIndex.SUB_SOURCES,
-                        "ms-switch-site"),
-                "Pillar 4: MobileSettingsIndex.search(\"片源\") matches sources sub-page");
+                        "ms-manage-sources"),
+                "Pillar 4: MobileSettingsIndex.search(\"片源\") matches unified sources entry in sources sub-page");
 
         // Static icon/emoji hygiene
         String settingsSrc =
@@ -698,7 +701,8 @@ public final class MobileUiRedesignChecks {
                         root,
                         "android-mobile/src/main/java/com/pilipala/marcomovie/MobilePlayerOverlay.java");
         check(
-                !chromeCode.contains("resolveActiveEpisodeTitle(\n                                                    a, site, video, episode, 0)")
+                !chromeCode.contains(
+                                "resolveActiveEpisodeTitle(\n                                                    a, site, video, episode, 0)")
                         && chromeCode.contains(
                                 "resolveEpisodeIndexInLine(a.activeLine, video, episode, a.activeEpisode)")
                         && chromeCode.contains(
@@ -1680,9 +1684,10 @@ public final class MobileUiRedesignChecks {
                 posterTransSrc.contains("DualMorphStageView")
                         && posterTransSrc.contains("measureVisibleDockBounds(")
                         && detailSrc.contains("lowerBody.setTag(\"detail-lower-sheet\")")
-                        && detailSrc.contains(
-                                "backBtn.setBackground(MobileTheme.ceramicControlBg("),
-                "Pillar 8 craft guard: DualMorphStageView & detail-lower-sheet wired cleanly with Ceramic backBtn contract");
+                        && (detailSrc.contains(
+                                        "backBtn.setBackground(MobileTheme.ceramicControlBg(")
+                                || detailSrc.contains("MobileTheme.ohosDetailTopGlassBg(")),
+                "Pillar 8 craft guard: DualMorphStageView & detail-lower-sheet wired cleanly with unified top backBtn contract");
 
         // Episode locator + per-video default-ascending sort + auto-locate remembered episode
         List<Cms.Episode> sampleEps = new java.util.ArrayList<>();
@@ -2172,7 +2177,7 @@ public final class MobileUiRedesignChecks {
         for (String q : socialQueries) {
             if (!hasHit(
                     MobileSettingsIndex.search(q),
-                    MobileSettingsIndex.SUB_STORAGE,
+                    MobileSettingsIndex.SUB_ABOUT,
                     "ms-author-social")) {
                 allSocialHits = false;
             }
@@ -2181,19 +2186,19 @@ public final class MobileUiRedesignChecks {
                 allSocialHits
                         && hasHit(
                                 MobileSettingsIndex.search("交流频道"),
-                                MobileSettingsIndex.SUB_STORAGE,
+                                MobileSettingsIndex.SUB_ABOUT,
                                 "ms-official-channel")
                         && hasHit(
                                 MobileSettingsIndex.search("Marco交流区"),
-                                MobileSettingsIndex.SUB_STORAGE,
+                                MobileSettingsIndex.SUB_ABOUT,
                                 "ms-official-channel")
                         && hasHit(
                                 MobileSettingsIndex.search("捐赠"),
-                                MobileSettingsIndex.SUB_STORAGE,
+                                MobileSettingsIndex.SUB_ABOUT,
                                 "ms-official-donate")
                         && hasHit(
                                 MobileSettingsIndex.search("marcotv.wlj9919.top"),
-                                MobileSettingsIndex.SUB_STORAGE,
+                                MobileSettingsIndex.SUB_ABOUT,
                                 "ms-official-site")
                         && Prefs.KEYS.length == 46,
                 "Pillar 9 settings contact: search index resolves social handles, official channel, donation, and website while preserving Prefs.KEYS=46");
@@ -3701,8 +3706,9 @@ public final class MobileUiRedesignChecks {
                         && settingsSrc.contains("showPlaybackAvSheet(")
                         && settingsSrc.contains("showPlaybackExtraSheet(")
                         && settingsSrc.contains("buildCompactContactGridCard(")
-                        && settingsSrc.contains("\"ms-netdisk-sync-all\""),
-                "Pillar 14: MobileSettingsScreen uses compact status badge, focused playback sheets, 2x2 contact grid & cookie sync row");
+                        && settingsSrc.contains("\"ms-source-config-center\"")
+                        && !settingsSrc.contains("\"ms-netdisk\""),
+                "Pillar 14: MobileSettingsScreen uses compact status badge, focused playback sheets, 2x2 contact grid & universal subscription config center tile");
 
         // 4. Global 4-category curated Hero (decoupled from active CMS site) & dynamic curated
         // topics
@@ -3755,8 +3761,9 @@ public final class MobileUiRedesignChecks {
                         && MobileCuratedDiscovery.heroEyebrowFor(vv).contains("综艺")
                         && parsedBili.size() == 1
                         && "胆大党".equals(parsedBili.get(0).title)
-                        && mobileHomeSrc.contains(
-                                "MobileCuratedDiscovery.buildMultiCategoryHeroItems()")
+                        && (mobileHomeSrc.contains(
+                                        "MobileCuratedDiscovery.buildMultiCategoryHeroItems()")
+                                || mobileHomeSrc.contains("buildConfiguredCuratedHeroItems("))
                         && mobileHomeSrc.contains("MobileCuratedDiscovery.heroEyebrowFor(")
                         && mobileCuratedSecSrc.contains("MobileCuratedDiscovery.ID_HOT_ANIME")
                         && mobileCuratedSecSrc.contains("buildDynamicSpotlightItems()"),

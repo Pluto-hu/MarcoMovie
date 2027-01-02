@@ -1543,6 +1543,18 @@ public struct HeroEditorialMetadata: Equatable, Hashable, Sendable {
     }
 }
 
+public extension CmsVideo {
+    /// The catalogue owns the presentation. Only the selected resource's
+    /// identity and playable data travel back to history, downloads and playback.
+    func withPlaybackResources(from source: CmsVideo) -> CmsVideo {
+        var result = self
+        result.id = source.id
+        result.lines = source.lines
+        result.sourceWarnings = source.sourceWarnings
+        return result
+    }
+}
+
 public enum HeroEditorialMetadataResolver {
     private static let categoryKeywords: [(pattern: String, canonical: String)] = [
         ("短剧", "短剧"),
@@ -1601,17 +1613,183 @@ public enum HeroEditorialMetadataResolver {
         "folder", "dir", "directory",
     ]
 
-    /// True when `remarks` is solely a rating badge string (e.g. `豆瓣 8.8`, `TMDB 8.2`, `新鲜度 92%`, `IMDb 8.5`)
-    /// so the Hero top remarks pill avoids duplicating dedicated rating nameplates.
+    public struct PosterCardDisplayPresentation: Equatable, Sendable {
+        public let subtitle: String?
+        public let badge: String?
+        public let rating: String?
+
+        public init(subtitle: String?, badge: String?, rating: String?) {
+            self.subtitle = subtitle
+            self.badge = badge
+            self.rating = rating
+        }
+    }
+
+    /// True when `remarks` is solely a rating badge string (e.g. `评分: 8.9`, `评分: 9`, `豆瓣 8.8分`, `★ 8.9`, `8.9`, `TMDB 8.2`, `新鲜度 92%`)
+    /// so neither top-right status pills nor card subtitles duplicate the dedicated bottom-left `★` rating badge.
     public static func isPureRatingRemarks(_ raw: String) -> Bool {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return false }
-        let pattern = #"^(?:(?:豆瓣(?:评分)?|TMDB(?:评分)?|IMDb|Metacritic|MTC|Trakt|Letterboxd|烂番茄(?:新鲜度)?|爆米花|新鲜度|评分)\s*[:：★]?\s*\d+(?:\.\d+)?%?(?:\s*[·•|/]\s*)?)+$"#
-        guard let regex = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]) else {
-            return false
+        let labeledPattern = #"^(?:(?:豆瓣(?:评分)?|TMDB(?:评分)?|IMDb(?:评分)?|Metacritic|MTC|Trakt|Letterboxd|烂番茄(?:新鲜度)?|爆米花|新鲜度|评分)\s*[:：★⭐]?\s*\d+(?:\.\d+)?(?:\s*分|%?)(?:\s*[·•|/｜]\s*)?)+$"#
+        if let regex = try? NSRegularExpression(pattern: labeledPattern, options: [.caseInsensitive]),
+           regex.firstMatch(in: trimmed, range: NSRange(trimmed.startIndex..., in: trimmed)) != nil
+        {
+            return true
         }
-        let range = NSRange(trimmed.startIndex..., in: trimmed)
-        return regex.firstMatch(in: trimmed, range: range) != nil
+        let bareScorePattern = #"^(?:[★⭐]\s*)?(?:[1-9]\.\d|10\.0)\s*分?$|^(?:[★⭐]\s*)?(?:[2-9]|10)\s*分$"#
+        if let bareRegex = try? NSRegularExpression(pattern: bareScorePattern, options: [.caseInsensitive]),
+           bareRegex.firstMatch(in: trimmed, range: NSRange(trimmed.startIndex..., in: trimmed)) != nil
+        {
+            return true
+        }
+        return false
+    }
+
+    /// Extracts a standalone rating from CMS remarks such as `评分：8.9`, `评分: 9`, `豆瓣评分：8.9`, `★ 8.8`, or `8.9分`
+    /// (anchored so `TMDB评分：8.2` or `IMDb评分：8.5` are never misclassified as Douban, while integer `评分: 9` resolves cleanly to `9.0`).
+    public static func extractStandaloneGenericRatingRemarks(from raw: String) -> Double? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        let labeledPattern = #"^(?:豆瓣(?:评分)?|评分)\s*[:：★⭐]?\s*([2-9](?:\.\d)?|10(?:\.0)?)\s*分?$"#
+        if let regex = try? NSRegularExpression(pattern: labeledPattern, options: [.caseInsensitive]),
+           let match = regex.firstMatch(in: trimmed, range: NSRange(trimmed.startIndex..., in: trimmed)),
+           let r = Range(match.range(at: 1), in: trimmed),
+           let val = Double(trimmed[r])
+        {
+            return validDouban(val)
+        }
+        let barePattern = #"^(?:[★⭐]\s*)?([2-9]\.\d|10\.0)\s*分?$|^(?:[★⭐]\s*)([2-9]|10)\s*分?$"#
+        if let bareRegex = try? NSRegularExpression(pattern: barePattern, options: [.caseInsensitive]),
+           let match = bareRegex.firstMatch(in: trimmed, range: NSRange(trimmed.startIndex..., in: trimmed))
+        {
+            for group in [1, 2] {
+                let nsRange = match.range(at: group)
+                if nsRange.location != NSNotFound,
+                   let r = Range(nsRange, in: trimmed),
+                   let val = Double(trimmed[r])
+                {
+                    return validDouban(val)
+                }
+            }
+        }
+        return nil
+    }
+
+    /// Extracts a delimited rating clause embedded alongside episode/edition status (e.g. `更新至12集 | 评分: 8.8` -> `8.8`, `全24集 ｜ 评分: 9` -> `9.0`).
+    public static func extractEmbeddedClauseRating(from raw: String) -> Double? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        let pattern = #"(?:^|[·•|/｜,，]\s*)(?:(?:豆瓣(?:评分)?|TMDB(?:评分|指数)?|IMDb(?:评分)?|评分)\s*[:：★⭐]?\s*([1-9](?:\.\d)?|10(?:\.0)?)\s*分?|[★⭐]\s*([1-9](?:\.\d)?|10(?:\.0)?)\s*分?)(?=\s*(?:[·•|/｜,，]|$))"#
+        guard let regex = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]),
+              let match = regex.firstMatch(in: trimmed, range: NSRange(trimmed.startIndex..., in: trimmed))
+        else { return nil }
+        for group in [1, 2] {
+            let nsRange = match.range(at: group)
+            if nsRange.location != NSNotFound,
+               let r = Range(nsRange, in: trimmed),
+               let val = Double(trimmed[r])
+            {
+                return validTmdb(val)
+            }
+        }
+        return nil
+    }
+
+    /// Strips pure-rating remarks and mixed trailing/leading rating clauses (e.g. `更新至12集 | 评分: 8.9` -> `更新至12集`)
+    /// so top-right poster badges only display genuine episode/edition status.
+    public static func stripRatingFragmentsFromRemarks(_ raw: String) -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, !isPureRatingRemarks(trimmed) else { return "" }
+        let clausePattern = #"(?:^|\s*[·•|/｜,，]\s*)(?:(?:豆瓣(?:评分)?|TMDB(?:评分|指数)?|IMDb(?:评分)?|评分)\s*[:：★⭐]?\s*\d+(?:\.\d+)?\s*分?|[★⭐]\s*[1-9](?:\.\d)?\s*分?)(?=\s*(?:[·•|/｜,，]|$))"#
+        var cleaned = trimmed
+        if let regex = try? NSRegularExpression(pattern: clausePattern, options: [.caseInsensitive]) {
+            cleaned = regex.stringByReplacingMatches(
+                in: cleaned,
+                range: NSRange(cleaned.startIndex..., in: cleaned),
+                withTemplate: ""
+            )
+        }
+        let trimChars = CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: "·•|/｜,，"))
+        cleaned = cleaned.trimmingCharacters(in: trimChars)
+        return isPureRatingRemarks(cleaned) ? "" : cleaned
+    }
+
+    /// Single source of truth for Home poster cards (`PosterCardCell`):
+    /// - Rating appears ONLY once in `rating` (bottom-left `★ 8.9` capsule, formatted to 1 decimal place).
+    /// - Top-right `badge` is strictly non-rating status (`更新至12集`, `全24集`, `4K`, `TOP 1`), never `评分: 8.9`.
+    /// - Bottom `subtitle` strictly honors `subtitleMode` (`year_area`, `remarks`, `site`, `none`) using enriched year/area/taxonomy and never leaks rating strings.
+    public static func resolvePosterCardPresentation(
+        video: CmsVideo,
+        siteName: String? = nil,
+        subtitleMode: String,
+        explicitBadgeOverride: String? = nil,
+        doubanMeta: StylizedTitleLogoService.DoubanFastMetadataResult? = nil,
+        tmdbMeta: TmdbNetworkCoordinator.TmdbFastMetadataResult? = nil
+    ) -> PosterCardDisplayPresentation {
+        let meta = resolve(video: video, doubanMeta: doubanMeta, tmdbMeta: tmdbMeta)
+        let cleanRemarks = meaningfulText(video.sanitizedRemarks)
+        let statusRemarks = stripRatingFragmentsFromRemarks(cleanRemarks)
+
+        let numericScore: Double? = meta.doubanScore
+            ?? meta.tmdbScore
+            ?? meta.imdbScore
+            ?? extractStandaloneGenericRatingRemarks(from: cleanRemarks)
+            ?? extractEmbeddedClauseRating(from: cleanRemarks)
+            ?? MediaBadges.extractDoubanScore(from: cleanRemarks)
+            ?? MediaBadges.extractTmdbScore(from: cleanRemarks)
+        let ratingText: String? = numericScore.map { String(format: "%.1f", $0) }
+
+        let resolvedBadge: String?
+        if let overrideBadge = explicitBadgeOverride?.trimmingCharacters(in: .whitespacesAndNewlines), !overrideBadge.isEmpty {
+            resolvedBadge = overrideBadge
+        } else {
+            resolvedBadge = statusRemarks.isEmpty ? nil : statusRemarks
+        }
+
+        let yearArea = [meta.year, meta.countryArea].filter { !$0.isEmpty }.joined(separator: " · ")
+        let taxonomyFallback: String = {
+            var parts: [String] = []
+            if !meta.mediaCategory.isEmpty { parts.append(meta.mediaCategory) }
+            if let leadGenre = meta.genres.first, !leadGenre.isEmpty, leadGenre != meta.mediaCategory {
+                parts.append(leadGenre)
+            }
+            return parts.joined(separator: " · ")
+        }()
+        let cleanSite = meaningfulText(siteName ?? "")
+
+        let resolvedSubtitle: String?
+        switch subtitleMode {
+        case "none":
+            resolvedSubtitle = nil
+        case "year_area", "year_score":
+            if !yearArea.isEmpty {
+                resolvedSubtitle = yearArea
+            } else {
+                resolvedSubtitle = taxonomyFallback.isEmpty ? nil : taxonomyFallback
+            }
+        case "site":
+            if !cleanSite.isEmpty {
+                resolvedSubtitle = cleanSite
+            } else if !yearArea.isEmpty {
+                resolvedSubtitle = yearArea
+            } else {
+                resolvedSubtitle = taxonomyFallback.isEmpty ? nil : taxonomyFallback
+            }
+        default: // "remarks"
+            if !statusRemarks.isEmpty {
+                resolvedSubtitle = statusRemarks
+            } else if !yearArea.isEmpty {
+                resolvedSubtitle = yearArea
+            } else {
+                resolvedSubtitle = taxonomyFallback.isEmpty ? nil : taxonomyFallback
+            }
+        }
+
+        return PosterCardDisplayPresentation(
+            subtitle: resolvedSubtitle,
+            badge: resolvedBadge,
+            rating: ratingText
+        )
     }
 
     public static func resolve(
@@ -1629,6 +1807,7 @@ public enum HeroEditorialMetadataResolver {
         let rawDouban = validDouban(video.doubanScore)
             ?? validDouban(doubanMeta?.rating)
             ?? MediaBadges.extractDoubanScore(from: combinedMeta)
+            ?? extractStandaloneGenericRatingRemarks(from: video.sanitizedRemarks)
         let rawTmdb = validTmdb(video.tmdbScore)
             ?? validTmdb(tmdbMeta?.tmdbScore)
             ?? MediaBadges.extractTmdbScore(from: combinedMeta)
@@ -1727,9 +1906,18 @@ public enum HeroEditorialMetadataResolver {
         return v
     }
 
+    public static func meaningfulText(_ value: String) -> String {
+        let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
+        switch trimmed.lowercased() {
+        case "未知", "未知地区", "暂无", "暂无简介", "暂无剧情简介", "暂无剧情", "暂无介绍",
+             "无", "null", "undefined", "unknown", "n/a", "-": return ""
+        default: return trimmed
+        }
+    }
+
     private static func firstNonEmpty(_ values: String...) -> String {
         for v in values {
-            let t = v.trimmingCharacters(in: .whitespacesAndNewlines)
+            let t = meaningfulText(v)
             if !t.isEmpty { return t }
         }
         return ""
@@ -1830,7 +2018,7 @@ public enum HeroEditorialMetadataResolver {
         let lowerCat = mediaCategory.lowercased()
 
         for src in sources {
-            let trimmed = src.trimmingCharacters(in: .whitespacesAndNewlines)
+            let trimmed = meaningfulText(src)
             guard !trimmed.isEmpty else { continue }
             for rawPiece in trimmed.components(separatedBy: seps) {
                 let token = rawPiece.trimmingCharacters(in: .whitespacesAndNewlines)

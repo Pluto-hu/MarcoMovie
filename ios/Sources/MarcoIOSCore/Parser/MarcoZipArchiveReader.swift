@@ -83,8 +83,8 @@ public enum MarcoZipArchiveReader {
     public static func extractAll(
         from data: Data,
         maxEntries: Int = 256,
-        maxSingleEntryBytes: Int = 16 * 1024 * 1024,
-        maxTotalBytes: Int = 48 * 1024 * 1024
+        maxSingleEntryBytes: Int = ChecksumSource.maxBundleBytes,
+        maxTotalBytes: Int = 128 * 1024 * 1024
     ) throws -> [MarcoZipEntry] {
         let safeMaxEntries = max(1, maxEntries)
         let safeMaxSingle = max(1, maxSingleEntryBytes)

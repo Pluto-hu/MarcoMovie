@@ -389,7 +389,8 @@ public final class MobilePostureLayoutChecks {
                                 == MobileRootShell.DOCK_POS_RIGHT,
                 "Automatic dock follows the live shape and lets a supported wide manual choice win");
 
-        // 8b. 1024x768 with 94dp rail -> Home stageW=930dp exact 16:9 = 523dp; Detail two-pane left 16:9
+        // 8b. 1024x768 with 94dp rail -> Home stageW=930dp exact 16:9 = 523dp; Detail two-pane left
+        // 16:9
         Spec p1024 =
                 MobilePostureLayout.compute(
                         snapDp(
@@ -897,8 +898,7 @@ public final class MobilePostureLayoutChecks {
                         && MobileHomePage.resolvePosterColumns(440f, true, 2) == 3
                         && MobileLargeScreenPolicy.curatedWallColumns(440f) == 4
                         && MobileLargeScreenPolicy.detailEpisodeColumns(440f, false, false) == 4
-                        && !MobileBottomSheet.shouldUseCenteredSheetCard(
-                                dp(440, d), dp(707, d), d),
+                        && !MobileBottomSheet.shouldUseCenteredSheetCard(dp(440, d), dp(707, d), d),
                 "Wide foldable (440x707dp) scales poster walls, episode cols, and curated padding");
 
         // 2. Book-style big foldable unfolded (大折叠 e.g. 741x832dp)
@@ -912,8 +912,7 @@ public final class MobilePostureLayoutChecks {
                         && bigFoldShell.contentMaxWidthDp == 880
                         && MobileLargeScreenPolicy.splitDetailContent(700f, 1f)
                         && MobileLargeScreenPolicy.curatedWallColumns(741f) == 5
-                        && MobileBottomSheet.shouldUseCenteredSheetCard(
-                                dp(741, d), dp(832, d), d)
+                        && MobileBottomSheet.shouldUseCenteredSheetCard(dp(741, d), dp(832, d), d)
                         && MobilePostureLayout.deviceFormFactorLabel(
                                         Posture.NEAR_SQUARE_INNER, 741f, 832f)
                                 .contains("大折叠"),
@@ -932,8 +931,7 @@ public final class MobilePostureLayoutChecks {
                 tabPortShell.posture == Posture.TABLET_PORTRAIT
                         && tabPortShell.settingsColumns == 2
                         && tabPortShell.historyColumnsForMode(1) == 5
-                        && MobileBottomSheet.shouldUseCenteredSheetCard(
-                                dp(800, d), dp(1280, d), d)
+                        && MobileBottomSheet.shouldUseCenteredSheetCard(dp(800, d), dp(1280, d), d)
                         && tabLandShell.posture == Posture.TABLET_LANDSCAPE
                         && tabLandShell.settingsColumns == 2
                         && tabLandShell.contentMaxWidthDp == 1160
@@ -946,6 +944,108 @@ public final class MobilePostureLayoutChecks {
                         && MobileLargeScreenPolicy.curatedWidescreenCardWidthDp(741f)
                                 > MobileLargeScreenPolicy.curatedWidescreenCardWidthDp(390f),
                 "Tablet portrait & landscape scale history grids, curated cards, episode columns, and centered sheets");
+
+        // 4. Medium landscape tablets (960x600dp / 1024x640dp) with floating Home chrome clearances
+        //    must stay TABLET_LANDSCAPE (16:9 stage) and never get hijacked into
+        // LOW_HEIGHT_LANDSCAPE,
+        //    while phone landscape (844x390dp) stays LOW_HEIGHT_LANDSCAPE.
+        Spec tab960x600 =
+                MobilePostureLayout.compute(
+                        snapDp(
+                                960,
+                                600,
+                                d,
+                                1f,
+                                stdBars,
+                                InsetsPx.EMPTY,
+                                FoldFeatureInfo.NONE,
+                                false),
+                        dp(94, d),
+                        dp(80, d),
+                        0,
+                        dp(106, d));
+        Spec tab1024x640 =
+                MobilePostureLayout.compute(
+                        snapDp(
+                                1024,
+                                640,
+                                d,
+                                1f,
+                                stdBars,
+                                InsetsPx.EMPTY,
+                                FoldFeatureInfo.NONE,
+                                false),
+                        dp(94, d),
+                        dp(80, d),
+                        0,
+                        dp(106, d));
+        Spec phoneLand844x390 =
+                MobilePostureLayout.compute(
+                        snapDp(
+                                844,
+                                390,
+                                d,
+                                1f,
+                                stdBars,
+                                InsetsPx.EMPTY,
+                                FoldFeatureInfo.NONE,
+                                false),
+                        0,
+                        dp(68, d),
+                        0,
+                        dp(84, d));
+        check(
+                tab960x600.posture == Posture.TABLET_LANDSCAPE
+                        && tab960x600.homeMode == HeroLayoutMode.TABLET_LANDSCAPE_STAGE_16_9
+                        && tab1024x640.posture == Posture.TABLET_LANDSCAPE
+                        && tab1024x640.homeMode == HeroLayoutMode.TABLET_LANDSCAPE_STAGE_16_9
+                        && phoneLand844x390.posture == Posture.LOW_HEIGHT_LANDSCAPE,
+                "10-12 inch landscape tablets (960x600dp / 1024x640dp) with floating top/bottom chrome stay TABLET_LANDSCAPE");
+
+        // 5. Large-screen adaptive curated shelves: 2-row full-width grids on Tablet Portrait and
+        //    full-width single-row stretch on Tablet Landscape without clipped trailing cards.
+        check(
+                !MobileLargeScreenPolicy.shouldUseTwoRowCuratedGrid(390f, 16, 312, 12, 4)
+                        && MobileLargeScreenPolicy.shouldUseTwoRowCuratedGrid(800f, 24, 312, 12, 4)
+                        && MobileLargeScreenPolicy.shouldUseTwoRowCuratedGrid(800f, 24, 140, 10, 6)
+                        && MobileLargeScreenPolicy.shouldStretchCuratedShelfToFill(
+                                800f,
+                                24,
+                                MobileLargeScreenPolicy.curatedStudioCardWidthDp(800f),
+                                12,
+                                3)
+                        && MobileLargeScreenPolicy.shouldStretchCuratedShelfToFill(
+                                1186f,
+                                28,
+                                MobileLargeScreenPolicy.curatedMosaicCardWidthDp(1186f),
+                                12,
+                                4)
+                        && MobileLargeScreenPolicy.curatedWallColumns(960f) == 6,
+                "Curated shelves adapt to 2x2/2x3 full-width grids on Tablet Portrait and full-width rows on Tablet Landscape");
+
+        // 6. 1:1 compact square folded outer cover screens (e.g. Pura X / flip
+        // 380x380dp..392x400dp)
+        //    use WIDE_COVER_SINGLE with compact hero height revealing shelves below.
+        Spec sqCover380 =
+                MobilePostureLayout.compute(
+                        snapDp(
+                                380,
+                                392,
+                                d,
+                                1f,
+                                InsetsPx.EMPTY,
+                                InsetsPx.EMPTY,
+                                FoldFeatureInfo.NONE,
+                                false),
+                        0,
+                        0,
+                        0,
+                        dp(72, d));
+        check(
+                sqCover380.posture == Posture.WIDE_COVER_SINGLE
+                        && sqCover380.homeHeroHeightPx <= dp(300, d)
+                        && sqCover380.detailHeroHeightPx <= dp(300, d),
+                "1:1 square folded outer cover screen (380x392dp) resolves to compact WIDE_COVER_SINGLE revealing shelves below");
     }
 
     public static void main(String[] args) throws Exception {

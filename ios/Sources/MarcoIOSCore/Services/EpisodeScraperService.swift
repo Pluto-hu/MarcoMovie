@@ -764,7 +764,8 @@ public enum EpisodeScraperService {
     ) async -> [Int: EpisodeRichMetadata] {
         let cleaned = cleanSeriesTitle(title)
         let cleanKey = tmdbApiKey.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !cleaned.isEmpty, !cleanKey.isEmpty else { return [:] }
+        let hasMirror = TmdbNetworkCoordinator.shared.hasCustomApiMirror()
+        guard !cleaned.isEmpty, (!cleanKey.isEmpty || hasMirror) else { return [:] }
         guard TmdbNetworkCoordinator.shared.canAttemptApi() else { return [:] }
 
         let safeSeason = max(1, season)
@@ -774,7 +775,7 @@ public enum EpisodeScraperService {
         let dedupKey = normalizedDedupKey(
             title: cleaned,
             season: safeSeason,
-            extra: "tmdb|\(trimmedYear)|mc\(effectiveMotionComic ? "1" : "0")|\(cleanKey.hashValue)",
+            extra: "tmdb|\(trimmedYear)|mc\(effectiveMotionComic ? "1" : "0")|\(cleanKey.hashValue)|m\(hasMirror ? "1" : "0")",
             session: activeSession
         )
 
@@ -782,11 +783,17 @@ public enum EpisodeScraperService {
             let coordinator = TmdbNetworkCoordinator.shared
             guard coordinator.canAttemptApi() else { return [:] }
 
-            let encKey = Self.encodeQueryParam(cleanKey)
+            let isBearer = TmdbNetworkCoordinator.isV4BearerToken(cleanKey)
+            let bearer: String? = isBearer ? cleanKey : nil
+            let keyQuery = (!cleanKey.isEmpty && !isBearer) ? "api_key=\(Self.encodeQueryParam(cleanKey))&" : ""
             let encQuery = Self.encodeQueryParam(cleaned)
-            let searchUrlString = "https://api.themoviedb.org/3/search/tv?api_key=\(encKey)&query=\(encQuery)&language=zh-CN"
+            let searchUrlString = "https://api.themoviedb.org/3/search/tv?\(keyQuery)query=\(encQuery)&language=zh-CN"
 
-            guard let searchData = await coordinator.fetchApiData(urlString: searchUrlString, session: activeSession),
+            guard let searchData = await coordinator.fetchApiData(
+                urlString: searchUrlString,
+                bearerToken: bearer,
+                session: activeSession
+            ),
                   let tvId = Self.pickBestTmdbTvId(
                       data: searchData,
                       title: cleaned,
@@ -797,8 +804,12 @@ public enum EpisodeScraperService {
                 return [:]
             }
 
-            let seasonUrlString = "https://api.themoviedb.org/3/tv/\(tvId)/season/\(safeSeason)?api_key=\(encKey)&language=zh-CN"
-            guard let seasonData = await coordinator.fetchApiData(urlString: seasonUrlString, session: activeSession) else {
+            let seasonUrlString = "https://api.themoviedb.org/3/tv/\(tvId)/season/\(safeSeason)?\(keyQuery)language=zh-CN"
+            guard let seasonData = await coordinator.fetchApiData(
+                urlString: seasonUrlString,
+                bearerToken: bearer,
+                session: activeSession
+            ) else {
                 return [:]
             }
             return Self.parseTmdbSeasonEpisodes(data: seasonData, season: safeSeason)
@@ -825,16 +836,18 @@ public enum EpisodeScraperService {
         let trimmedTag = tag.trimmingCharacters(in: .whitespacesAndNewlines)
         let effectiveMotionComic = wantMotionComic
             || SeriesScraperService.isMotionComicText(title, extraContext: trimmedTag)
+        let hasMirror = TmdbNetworkCoordinator.shared.hasCustomApiMirror()
 
         let dedupKey = normalizedDedupKey(
             title: cleaned,
             season: safeSeason,
-            extra: "meta|\(trimmedYear)|\(trimmedArea)|\(trimmedTag)|mc\(effectiveMotionComic ? "1" : "0")|\(trimmedTmdbKey.isEmpty ? "0" : "1")",
+            extra: "meta|\(trimmedYear)|\(trimmedArea)|\(trimmedTag)|mc\(effectiveMotionComic ? "1" : "0")|\((!trimmedTmdbKey.isEmpty || hasMirror) ? "1" : "0")",
             session: activeSession
         )
 
         return await inFlightMetadata.run(key: dedupKey) {
-            let shouldQueryTmdb = !trimmedTmdbKey.isEmpty && TmdbNetworkCoordinator.shared.canAttemptApi()
+            let shouldQueryTmdb = (!trimmedTmdbKey.isEmpty || TmdbNetworkCoordinator.shared.hasCustomApiMirror())
+                && TmdbNetworkCoordinator.shared.canAttemptApi()
 
             let raceResult: (
                 baike: [EpisodeRichMetadata],
@@ -1144,8 +1157,8 @@ public enum EpisodeScraperService {
             appendUnique(domesticResult.douban)
             if collected.count >= targetCount { return collected }
 
-            // Tier 2 (Authoritative Overseas): Personal TMDB API Key (exact title+year verified episode stills only).
-            if !trimmedTmdbKey.isEmpty
+            // Tier 2 (Authoritative Overseas): Personal TMDB API Key or configured TMDB reverse-proxy mirror.
+            if (!trimmedTmdbKey.isEmpty || TmdbNetworkCoordinator.shared.hasCustomApiMirror())
                 && TmdbNetworkCoordinator.shared.canAttemptApi()
                 && TmdbNetworkCoordinator.shared.isImageLikelyReachable()
             {

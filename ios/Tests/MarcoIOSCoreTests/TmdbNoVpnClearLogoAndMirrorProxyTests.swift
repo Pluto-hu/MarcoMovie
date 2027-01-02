@@ -815,4 +815,237 @@ final class TmdbNoVpnClearLogoAndMirrorProxyTests: XCTestCase {
         XCTAssertFalse(reportE.imageOk)
         XCTAssertTrue(reportE.imageMessage.contains("仅配置了 API 镜像"))
     }
+
+    // MARK: - 7. Built-In Reverse Proxy Presets, DoH Cross-Host 301 Follow, Custom Mirror Failover & 4-Platform Danmu Scripts
+
+    func testBuiltInReverseProxyPresetsDohCrossHost301RedirectCustomMirrorFailoverAndBuiltInDanmuScripts() async throws {
+        // 7A. Built-in reverse-proxy presets, Worker script, external URL preservation & Cinemeta synthesis
+        let presets = TmdbNetworkCoordinator.builtInReverseProxyPresets
+        XCTAssertEqual(presets.count, 2)
+        XCTAssertEqual(presets[0].apiMirror, "")
+        XCTAssertEqual(presets[0].imageMirror, "")
+        XCTAssertEqual(presets[1].apiMirror, "https://api.tmdb.org")
+        XCTAssertEqual(presets[1].imageMirror, "https://media.themoviedb.org")
+        XCTAssertTrue(TmdbNetworkCoordinator.cloudflareWorkerReverseProxyScript.contains("api.themoviedb.org"))
+        XCTAssertTrue(TmdbNetworkCoordinator.cloudflareWorkerReverseProxyScript.contains("image.tmdb.org"))
+        XCTAssertTrue(TmdbNetworkCoordinator.cloudflareWorkerReverseProxyScript.contains("env.TMDB_API_KEY"))
+
+        let cinemetaPayload = Data(#"{"metas":[{"imdb_id":"tt15239678","name":"Dune: Part Two","releaseInfo":"2024"}]}"#.utf8)
+        let synthData = try XCTUnwrap(
+            TmdbNetworkCoordinator.synthesizeKeylessCinemetaImagesData(
+                catalogPayloads: [("movie", cinemetaPayload)],
+                queryTitle: "Dune: Part Two",
+                year: "2024",
+                includePosters: true
+            )
+        )
+        let synthRoot = try XCTUnwrap(JSONSerialization.jsonObject(with: synthData) as? [String: Any])
+        let bestLandscape = try XCTUnwrap(
+            TmdbNetworkCoordinator.selectBestTextlessKeyArtPath(fromImagesJson: synthRoot, preferPortrait: false)
+        )
+        XCTAssertEqual(bestLandscape, "https://images.metahub.space/background/medium/tt15239678/img")
+        XCTAssertEqual(
+            TmdbNetworkCoordinator.shared.resolveImageFilePathUrl(bestLandscape, preferredSize: .hero),
+            "https://images.metahub.space/background/medium/tt15239678/img"
+        )
+
+        // 7B. DoH Direct-IP cross-host HTTP 301 redirect follow (`media.themoviedb.org -> image.tmdb.org`)
+        let fakePng = Data([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D])
+        let resolvedDohHosts = NoVpnLockedBox<[String]>([])
+        let redirectDoh = DohResolver(
+            systemLookup: { _ in [] },
+            dohQuery: { url, _ in
+                let name = URLComponents(url: url, resolvingAgainstBaseURL: false)?
+                    .queryItems?.first(where: { $0.name == "name" })?.value ?? ""
+                resolvedDohHosts.withLock { $0.append(name) }
+                let ip = (name == "media.themoviedb.org") ? "84.17.46.49" : "79.127.134.235"
+                return Data(#"{"Status":0,"Answer":[{"name":"\#(name)","type":1,"TTL":120,"data":"\#(ip)"}]}"#.utf8)
+            },
+            directIpFetch: { req, ips, _ in
+                let u = req.url!
+                if u.host?.lowercased() == "media.themoviedb.org" {
+                    XCTAssertEqual(ips.first, "84.17.46.49")
+                    let r301 = HTTPURLResponse(
+                        url: u,
+                        statusCode: 301,
+                        httpVersion: "HTTP/1.1",
+                        headerFields: ["Location": "https://image.tmdb.org\(u.path)"]
+                    )!
+                    return (Data(), r301)
+                }
+                XCTAssertEqual(u.host?.lowercased(), "image.tmdb.org")
+                XCTAssertEqual(ips.first, "79.127.134.235")
+                XCTAssertNil(req.value(forHTTPHeaderField: "Authorization"), "Cross-host redirect must strip Authorization")
+                let r200 = HTTPURLResponse(
+                    url: u,
+                    statusCode: 200,
+                    httpVersion: "HTTP/1.1",
+                    headerFields: ["Content-Type": "image/png"]
+                )!
+                return (fakePng, r200)
+            },
+            providers: [DohResolver.DohProvider(endpoint: "https://doh-ali.marco.test/resolve", bootstrapIp: "223.5.5.5", isDomestic: true)]
+        )
+        let redirectStorage = makeIsolatedStorage(name: "doh_301_redirect_storage")
+        redirectStorage.setTmdbMirrors(apiMirror: "", imageMirror: "https://media.themoviedb.org")
+        let redirectCoord = TmdbNetworkCoordinator(
+            dohResolver: redirectDoh,
+            enablePathMonitor: false,
+            allowDohFallbackWithCustomProtocol: true,
+            networkCoordinator: makeVpnOffCoordinator()
+        )
+        NoVpnMockURLProtocol.reset { _ in .fail(.cannotFindHost) }
+        let session = makeMockSession(timeout: 6.0)
+        defer { session.invalidateAndCancel() }
+
+        let redirectedImg = await redirectCoord.fetchImageData(
+            rawUrl: "https://image.tmdb.org/t/p/w500/redirected_301.png",
+            preferredSize: .card,
+            session: session,
+            storage: redirectStorage,
+            hasConfiguredApiKey: true
+        )
+        XCTAssertEqual(redirectedImg?.0, fakePng, "Custom/built-in image mirror DNS failure must fail over and follow 301 across DoH hosts")
+        XCTAssertTrue(resolvedDohHosts.value.contains("image.tmdb.org"))
+
+        // 7C. Broken custom API mirror (502) fails over to built-in official/backup pipeline, while 404 stops immediately
+        let failoverStorage = makeIsolatedStorage(name: "custom_failover_storage")
+        failoverStorage.setTmdbMirrors(apiMirror: "https://broken-proxy.marco.test", imageMirror: "")
+        let failoverCoord = TmdbNetworkCoordinator(
+            enablePathMonitor: false,
+            allowDohFallbackWithCustomProtocol: false,
+            networkCoordinator: makeVpnOffCoordinator()
+        )
+        NoVpnMockURLProtocol.reset { req in
+            let h = req.url?.host?.lowercased() ?? ""
+            if h == "broken-proxy.marco.test" {
+                return (req.url?.path.contains("/missing") == true)
+                    ? .text("Not Found", statusCode: 404)
+                    : .text("Bad Gateway", statusCode: 502)
+            }
+            if h == "api.themoviedb.org" {
+                return .text(#"{"ok":true}"#, statusCode: 200)
+            }
+            return .fail(.cannotFindHost)
+        }
+        let rescued502 = await failoverCoord.fetchApiData(
+            urlString: "https://api.themoviedb.org/3/configuration?api_key=demo",
+            session: session,
+            storage: failoverStorage
+        )
+        XCTAssertNotNil(rescued502, "HTTP 502 on custom API mirror must fail over to built-in official pipeline")
+        let authoritative404 = await failoverCoord.fetchApiData(
+            urlString: "https://api.themoviedb.org/3/movie/missing?api_key=demo",
+            session: session,
+            storage: failoverStorage
+        )
+        XCTAssertNil(authoritative404, "Authoritative HTTP 404 on custom API mirror must NOT retry official pipeline")
+
+        // 7D. BuiltInDanmuScriptRunner executing inside QuickJSBridge across Tencent, iQiyi (RFC 1950 zlib .z), MangoTV & Bilibili
+        let iqiyiZlibBytes = try XCTUnwrap(
+            Data(base64Encoded: "eJyzSUnMyy21s0lJLEm0s0nNKymqtLPJySwusbNJKs3JSS3xzEvLt7NJzs8rAUraPdm15tnW7U929D5dsvz9np6nHbNfNix4vnTei/VzbfRhimyKM/LLQzJzU+0MjWz04RygITn5RXZuYABSDeLZFOQXZ5Zk5ufZGdjow9k2+siW60Pcow91nT7ErfoQlwMAt3hPLg==")
+        )
+        let mockDanmuTransport: JsHttpTransport = { url, _, _, _, _ in
+            if url.contains("MultiTerminalSearch/MbSearch") {
+                return JsHttpResponse(
+                    statusCode: 200,
+                    body: Data(#"{"data":{"normalList":{"itemList":[{"doc":{"id":"mzc00200abcde"},"videoInfo":{"cid":"mzc00200abcde","title":"庆余年","year":"2019"}}]}}}"#.utf8)
+                )
+            }
+            if url.contains("PageServer/GetPageData") {
+                return JsHttpResponse(
+                    statusCode: 200,
+                    body: Data(#"{"data":{"module_list_datas":[{"module_datas":[{"item_data_lists":{"item_datas":[{"item_params":{"vid":"t001qyn","title":"01","union_title":"第1集","duration":"2700","is_trailer":"0"}}]}}]}]}}"#.utf8)
+                )
+            }
+            if url.contains("dm.video.qq.com/barrage/base/t001qyn") {
+                return JsHttpResponse(
+                    statusCode: 200,
+                    body: Data(#"{"segment_index":{"0":{"segment_name":"0_30000"}}}"#.utf8)
+                )
+            }
+            if url.contains("dm.video.qq.com/barrage/segment/t001qyn/") {
+                return JsHttpResponse(
+                    statusCode: 200,
+                    body: Data(#"{"barrage_list":[{"time_offset":"3500","content":"腾讯内置脚本弹幕验证"}]}"#.utf8)
+                )
+            }
+            if url.contains("mesh.if.iqiyi.com/portal/lw/search/homePageV3") {
+                return JsHttpResponse(
+                    statusCode: 200,
+                    body: Data(#"{"data":{"templates":[{"albumInfo":{"title":"庆余年","qipuId":9001,"videos":[{"qipuId":12345678,"number":"1","title":"第1集","duration":"45:00"}]}}]}}"#.utf8)
+                )
+            }
+            if url.contains("cmts.iqiyi.com/bullet/56/78/12345678_300_1.z") {
+                return JsHttpResponse(statusCode: 200, body: iqiyiZlibBytes)
+            }
+            if url.contains("cmts.iqiyi.com/bullet/") {
+                return JsHttpResponse(statusCode: 404, body: Data())
+            }
+            if url.contains("api.so.360kan.com/index") {
+                return JsHttpResponse(
+                    statusCode: 200,
+                    body: Data(#"{"data":{"longData":{"rows":[{"titleTxt":"庆余年","playlinks":{"imgo":[{"url":"https://www.mgtv.com/b/33001/77001.html","playlink_num":"1","name":"第1集"}]}}]}}}"#.utf8)
+                )
+            }
+            if url.contains("galaxy.bz.mgtv.com/cdn/opbarrage") {
+                let hasItem = url.contains("time=0")
+                let json = hasItem
+                    ? #"{"data":{"items":[{"time":6200,"type":0,"content":"芒果内置脚本弹幕验证"}]}}"#
+                    : #"{"data":{"items":[]}}"#
+                return JsHttpResponse(statusCode: 200, body: Data(json.utf8))
+            }
+            if url.contains("/x/frontend/finger/spi") {
+                return JsHttpResponse(statusCode: 200, body: Data(#"{"code":0,"data":{"b_3":"TEST_BUVID_3"}}"#.utf8))
+            }
+            if url.contains("/x/web-interface/search/type") && url.contains("search_type=media_bangumi") {
+                return JsHttpResponse(
+                    statusCode: 200,
+                    body: Data(#"{"code":0,"data":{"result":[{"title":"庆余年","season_id":44556,"eps":[{"id":88991,"cid":556677,"index_title":"1","long_title":"初入京都"}]}]}}"#.utf8)
+                )
+            }
+            if url.contains("api.bilibili.com/x/v1/dm/list.so?oid=556677") {
+                return JsHttpResponse(
+                    statusCode: 200,
+                    body: Data(#"<i><d p="8.500,1,25,16777215,1700000000,0,abcd,1">B站内置脚本弹幕验证</d></i>"#.utf8)
+                )
+            }
+            return JsHttpResponse(statusCode: 200, body: Data(#"{"code":0,"data":{}}"#.utf8))
+        }
+
+        let runner = BuiltInDanmuScriptRunner(httpTransport: mockDanmuTransport)
+        do {
+            _ = try await runner.searchCandidates(
+                query: BuiltInDanmuScriptQuery(keywords: ["庆余年"], canonicalTitle: "庆余年", episodeIndex: 1),
+                isPrivateSpace: true
+            )
+            XCTFail("BuiltInDanmuScriptRunner must block private-space network searches")
+        } catch {
+            // Expected privacy-space block
+        }
+
+        let hits = try await runner.searchCandidates(
+            query: BuiltInDanmuScriptQuery(
+                keywords: ["庆余年"],
+                canonicalTitle: "庆余年",
+                episodeIndex: 1,
+                expectedDurationSeconds: 2700
+            ),
+            isPrivateSpace: false
+        )
+        let platforms = Set(hits.map(\.platform))
+        XCTAssertTrue(platforms.contains("tencent"))
+        XCTAssertTrue(platforms.contains("iqiyi"))
+        XCTAssertTrue(platforms.contains("mgtv"))
+        XCTAssertTrue(platforms.contains("bilibili"))
+
+        let qqComments = try await runner.fetchComments(platform: "tencent", targetToken: "t001qyn", expectedDurationSeconds: 600)
+        XCTAssertEqual(qqComments.first?.text, "腾讯内置脚本弹幕验证")
+        let iqiyiComments = try await runner.fetchComments(platform: "iqiyi", targetToken: "12345678", expectedDurationSeconds: 600)
+        XCTAssertEqual(iqiyiComments.first?.text, "京海不大，创造神话")
+        let mgtvComments = try await runner.fetchComments(platform: "mgtv", targetToken: "33001:77001", expectedDurationSeconds: 600)
+        XCTAssertEqual(mgtvComments.first?.text, "芒果内置脚本弹幕验证")
+        let biliComments = try await runner.fetchComments(platform: "bilibili", targetToken: "556677", expectedDurationSeconds: 600)
+        XCTAssertEqual(biliComments.first?.text, "B站内置脚本弹幕验证")
+    }
 }

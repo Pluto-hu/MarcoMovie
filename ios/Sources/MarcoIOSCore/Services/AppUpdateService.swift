@@ -38,30 +38,28 @@ public struct UpdateDownloadProgress: Equatable, Sendable {
     }
 }
 
-/// Checks Marco Movie iOS update feeds (mirror-first `marcotv.wlj9919.top/movie/updates/ios-ota.json`
-/// with automatic GitHub Releases fallback), routes iOS 14 (`-ios14-unsigned.ipa`) vs iOS 15+
-/// (`-ios-unsigned.ipa`), verifies optional Ed25519 manifest signatures and mandatory SHA-256 IPA
-/// digests against trusted release hosts, supports resumable HTTP Range downloads with stall
-/// recovery, summarizes verbose release notes for the update card, and constructs
-/// `apple-magnifier://install?url=...` TrollStore URLs.
+/// Never follow a metadata or range-probe redirect with the original credentials.
+private final class UpdateProbeDelegate: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
+    func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
+                    newRequest request: URLRequest, completionHandler: @escaping (URLRequest?) -> Void) {
+        completionHandler(nil)
+    }
+}
+
 public final class AppUpdateService: @unchecked Sendable {
-    public static let mirrorManifestUrl = "https://marcotv.wlj9919.top/movie/updates/ios-ota.json"
-    public static let githubReleasesUrl = "https://api.github.com/repos/Pilipala9919/MarcoMovie/releases?per_page=30"
-    public static let githubReleasesFullUrl = "https://api.github.com/repos/Pilipala9919/MarcoMovie/releases?per_page=100"
+    // 0.9.6 is the manual migration boundary. The old feeds must stay website-only.
+    public static let mirrorManifestUrl = "https://marcotv.wlj9919.top/movie/updates/ios-ota-v2.json"
     public static let officialDownloadPageUrl = "https://marcotv.wlj9919.top/movie/"
     public static let defaultManifestUrl = mirrorManifestUrl
 
-    private let session: URLSession
+    let session: URLSession
     private let manifestUrl: String
-    private let fallbackReleasesUrl: String?
 
     public init(
         manifestUrl: String = AppUpdateService.defaultManifestUrl,
-        fallbackReleasesUrl: String? = AppUpdateService.githubReleasesUrl,
         session: URLSession? = nil
     ) {
         self.manifestUrl = manifestUrl
-        self.fallbackReleasesUrl = fallbackReleasesUrl
         if let session = session {
             self.session = session
         } else {
@@ -105,9 +103,6 @@ public final class AppUpdateService: @unchecked Sendable {
               let host = url.host?.lowercased()
         else {
             return false
-        }
-        if host == "github.com" && url.path.hasPrefix("/Pilipala9919/MarcoMovie/releases/download/") {
-            return true
         }
         if host == "marcotv.wlj9919.top" && url.path.hasPrefix("/movie/") {
             return true
@@ -796,91 +791,45 @@ public final class AppUpdateService: @unchecked Sendable {
         publicKeyHex: String? = nil
     ) async throws -> (relation: UpdateVersionRelation, release: AppUpdateRelease) {
         let useIos14 = preferIos14 ?? Self.prefersIos14CompatPackage()
-        var candidates: [(url: String, isGithub: Bool, timeout: TimeInterval)] = [
-            (manifestUrl, manifestUrl.contains("api.github.com"), manifestUrl.contains("api.github.com") ? 22 : 15),
-        ]
-        if let fb = fallbackReleasesUrl, !fb.isEmpty, fb != manifestUrl {
-            let isGh = fb.contains("api.github.com")
-            candidates.append((fb, isGh, isGh ? 22 : 15))
-            if fb == Self.githubReleasesUrl {
-                candidates.append((Self.githubReleasesFullUrl, true, 28))
-            }
+        guard let url = URL(string: manifestUrl), Self.isTrustedAssetUrl(url) else {
+            throw MarcoError.invalidFormat("更新清单地址无效")
         }
+        var req = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 15)
+        req.setValue("application/json", forHTTPHeaderField: "Accept")
+        req.setValue("MarcoMovie-Updater", forHTTPHeaderField: "User-Agent")
+        req.setValue("no-cache", forHTTPHeaderField: "Cache-Control")
+        let (data, http) = try await probe(req)
+        guard (200...299).contains(http.statusCode) else {
+            throw MarcoError.networkFailure("检查更新失败 (HTTP \(http.statusCode))")
+        }
+        let release = try Self.parseReleaseJson(data, preferIos14: useIos14, publicKeyHex: publicKeyHex)
+        let relation = Self.compareVersion(currentVersion: currentVersion, currentBuild: currentBuild,
+                                           remoteVersion: release.version, remoteBuild: release.buildNumber)
+        return (relation, release)
+    }
 
-        var lastError: Error = MarcoError.networkFailure("暂时无法检查更新，请稍后重试")
-        var mirrorFallback: (relation: UpdateVersionRelation, release: AppUpdateRelease)?
-        for candidate in candidates {
-            try Task.checkCancellation()
-            guard let url = URL(string: candidate.url) else {
-                lastError = MarcoError.invalidFormat("更新清单地址无效")
-                continue
-            }
-            let effectiveTimeout = mirrorFallback != nil ? min(candidate.timeout, 10.0) : candidate.timeout
-            var req = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: effectiveTimeout)
-            req.httpMethod = "GET"
-            req.setValue("application/json", forHTTPHeaderField: "Accept")
-            req.setValue("MarcoMovie-Updater", forHTTPHeaderField: "User-Agent")
-            req.setValue("no-cache", forHTTPHeaderField: "Cache-Control")
+    func probe(_ request: URLRequest) async throws -> (Data, HTTPURLResponse) {
+        guard let url = request.url, Self.isTrustedAssetUrl(url) else { throw URLError(.badURL) }
+        let cfg = session.configuration
+        cfg.urlCache = nil
+        cfg.httpCookieStorage = nil
+        cfg.urlCredentialStorage = nil
+        let client = URLSession(configuration: cfg, delegate: UpdateProbeDelegate(), delegateQueue: nil)
+        defer { client.invalidateAndCancel() }
+        let (data, response) = try await client.marcoData(for: request)
+        try Task.checkCancellation()
+        guard let http = response as? HTTPURLResponse else { throw URLError(.badServerResponse) }
+        return (data, http)
+    }
 
-            do {
-                let (data, resp) = try await session.marcoData(for: req)
-                if let http = resp as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
-                    lastError = MarcoError.networkFailure("检查更新失败 (HTTP \(http.statusCode))")
-                    continue
-                }
-                let release: AppUpdateRelease
-                if candidate.isGithub {
-                    release = try Self.parseGithubReleasesJson(data, preferIos14: useIos14)
-                } else {
-                    release = try Self.parseReleaseJson(data, preferIos14: useIos14, publicKeyHex: publicKeyHex)
-                }
-                let relation = Self.compareVersion(
-                    currentVersion: currentVersion,
-                    currentBuild: currentBuild,
-                    remoteVersion: release.version,
-                    remoteBuild: release.buildNumber
-                )
-                if !candidate.isGithub && relation != .updateAvailable {
-                    // Mirror may lag behind GitHub Releases right after a new release; retain as fallback
-                    // and still probe GitHub Releases so users immediately see newly published builds.
-                    if let existing = mirrorFallback {
-                        let cmp = Self.compareVersion(
-                            currentVersion: existing.release.version,
-                            currentBuild: existing.release.buildNumber,
-                            remoteVersion: release.version,
-                            remoteBuild: release.buildNumber
-                        )
-                        if cmp == .updateAvailable {
-                            mirrorFallback = (relation, release)
-                        }
-                    } else {
-                        mirrorFallback = (relation, release)
-                    }
-                    continue
-                }
-                if let existing = mirrorFallback {
-                    let cmp = Self.compareVersion(
-                        currentVersion: existing.release.version,
-                        currentBuild: existing.release.buildNumber,
-                        remoteVersion: release.version,
-                        remoteBuild: release.buildNumber
-                    )
-                    if cmp == .updateAvailable {
-                        return (relation, release)
-                    }
-                    return existing
-                }
-                return (relation, release)
-            } catch is CancellationError {
-                throw CancellationError()
-            } catch {
-                lastError = error
-            }
+    // Apply the same restriction to the initial transfer and any CDN redirect.
+    static func permitsTransfer(_ url: URL) -> Bool {
+        guard url.scheme?.lowercased() == "https", url.user == nil, url.password == nil,
+              let host = url.host?.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: ".")),
+              !host.isEmpty else { return false }
+        return !["github.com", "githubusercontent.com", "githubassets.com", "github.io"].contains {
+            host == $0 || host.hasSuffix("." + $0)
         }
-        if let fallback = mirrorFallback {
-            return fallback
-        }
-        throw lastError
     }
 
     /// Returns the number of already-downloaded bytes preserved in the deterministic `.part`
@@ -891,8 +840,9 @@ public final class AppUpdateService: @unchecked Sendable {
         preferIos14: Bool? = nil
     ) -> Int64 {
         let expectedSha = release.sha256.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        guard expectedSha.count == 64 else { return 0 }
-        let isIos14 = preferIos14 ?? release.downloadUrl.hasSuffix("-ios14-unsigned.ipa")
+        guard expectedSha.range(of: #"^[a-f0-9]{64}\z"#, options: .regularExpression) != nil,
+              release.version.range(of: #"^[A-Za-z0-9][A-Za-z0-9._-]{0,79}\z"#, options: .regularExpression) != nil else { return 0 }
+        let isIos14 = preferIos14 ?? release.channels?.isIos14Package ?? release.downloadUrl.hasSuffix("-ios14-unsigned.ipa")
         let fileName = expectedIosAssetNames(version: release.version, preferIos14: isIos14).first
             ?? "MarcoMovie-\(stripLeadingV(release.version))-ios-unsigned.ipa"
         let partUrl = deterministicPartUrl(in: destinationDirectory, fileName: fileName, expectedSha: expectedSha)
@@ -934,17 +884,18 @@ public final class AppUpdateService: @unchecked Sendable {
         requestTimeoutSeconds: TimeInterval,
         stallTimeoutSeconds: TimeInterval,
         retryBaseDelaySeconds: TimeInterval,
+        onResponse: (@Sendable (Int, Int64) -> Void)? = nil,
         onProgress: (@Sendable (UpdateDownloadProgress) -> Void)? = nil
     ) async throws -> URL {
-        let candidateUrls = Self.candidateDownloadUrls(for: release, preferIos14: preferIos14)
-        guard !candidateUrls.isEmpty else {
+        guard let targetUrl = URL(string: release.downloadUrl), Self.isTrustedAssetUrl(targetUrl) else {
             throw MarcoError.invalidFormat("缺少可信的 iOS 更新包下载地址")
         }
         let expectedSha = release.sha256.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        guard expectedSha.count == 64 else {
+        guard expectedSha.range(of: #"^[a-f0-9]{64}\z"#, options: .regularExpression) != nil,
+              release.version.range(of: #"^[A-Za-z0-9][A-Za-z0-9._-]{0,79}\z"#, options: .regularExpression) != nil else {
             throw MarcoError.invalidFormat("更新清单缺少有效的 SHA-256 校验摘要")
         }
-        let isIos14 = preferIos14 ?? release.downloadUrl.hasSuffix("-ios14-unsigned.ipa")
+        let isIos14 = preferIos14 ?? release.channels?.isIos14Package ?? release.downloadUrl.hasSuffix("-ios14-unsigned.ipa")
         let fileName = Self.expectedIosAssetNames(version: release.version, preferIos14: isIos14).first
             ?? "MarcoMovie-\(Self.stripLeadingV(release.version))-ios-unsigned.ipa"
 
@@ -953,7 +904,7 @@ public final class AppUpdateService: @unchecked Sendable {
         let finalUrl = destinationDirectory.appendingPathComponent(fileName)
         let partUrl = Self.deterministicPartUrl(in: destinationDirectory, fileName: fileName, expectedSha: expectedSha)
 
-        if fm.fileExists(atPath: finalUrl.path),
+        if fm.fileExists(atPath: finalUrl.path), release.channels?.size == nil || Self.fileByteSize(at: finalUrl) == release.channels?.size,
            (try? Self.verifySha256(fileUrl: finalUrl, expectedHex: expectedSha)) == true
         {
             try? fm.removeItem(at: partUrl)
@@ -968,7 +919,7 @@ public final class AppUpdateService: @unchecked Sendable {
         // If a previous interrupted download actually finished writing all bytes right before moving,
         // verify it immediately and avoid re-downloading.
         let initialPartSize = Self.fileByteSize(at: partUrl)
-        if initialPartSize > 0,
+        if initialPartSize > 0, release.channels?.size == nil || initialPartSize == release.channels?.size,
            (try? Self.verifySha256(fileUrl: partUrl, expectedHex: expectedSha)) == true
         {
             if fm.fileExists(atPath: finalUrl.path) {
@@ -984,173 +935,158 @@ public final class AppUpdateService: @unchecked Sendable {
         var didSelfHealCorruptPart = false
         var lastError: Error = URLError(.timedOut)
 
-        for (urlIndex, targetUrl) in candidateUrls.enumerated() {
-            var consecutiveNoProgress = 0
-            var totalSegments = 0
-            var knownTotalBytes: Int64 = -1
-            var resumedFromPreExistingPart = Self.fileByteSize(at: partUrl) > 0
-            var shouldTrySameHostAlias = false
+        var consecutiveNoProgress = 0
+        var totalSegments = 0
+        var knownTotalBytes: Int64 = -1
+        var resumedFromPreExistingPart = Self.fileByteSize(at: partUrl) > 0
 
-            segmentLoop: while totalSegments < maxTotalSegments {
-                try Task.checkCancellation()
-                totalSegments += 1
+        segmentLoop: while totalSegments < maxTotalSegments {
+            try Task.checkCancellation()
+            totalSegments += 1
 
-                let existingBytes = Self.fileByteSize(at: partUrl)
-                if existingBytes > 0 {
-                    resumedFromPreExistingPart = true
-                }
-
-                // Copy `session.configuration` so injected `URLProtocol` mocks in tests work
-                // while real iOS builds get a brand-new `URLSession` & fresh TCP/TLS socket
-                // on every retry attempt (never reusing a wedged HTTP/2 connection).
-                let dlCfg = session.configuration
-                dlCfg.timeoutIntervalForRequest = max(0.2, requestTimeoutSeconds)
-                dlCfg.timeoutIntervalForResource = 1800
-                dlCfg.httpShouldSetCookies = false
-                dlCfg.waitsForConnectivity = true
-                dlCfg.allowsCellularAccess = true
-                dlCfg.allowsExpensiveNetworkAccess = true
-                dlCfg.allowsConstrainedNetworkAccess = true
-                dlCfg.httpMaximumConnectionsPerHost = 2
-
-                let outcome: SegmentDownloadOutcome
-                do {
-                    outcome = try await Self.downloadResumableSegment(
-                        url: targetUrl,
-                        partUrl: partUrl,
-                        existingBytes: existingBytes,
-                        configuration: dlCfg,
-                        requestTimeout: max(0.2, requestTimeoutSeconds),
-                        stallTimeout: max(0.2, stallTimeoutSeconds),
-                        onProgress: onProgress
-                    )
-                } catch is CancellationError {
-                    throw CancellationError()
-                } catch {
-                    lastError = error
-                    break segmentLoop
-                }
-
-                try Task.checkCancellation()
-
-                switch outcome {
-                case .completed(let bytesWritten, let totalBytes):
-                    if totalBytes > 0 {
-                        knownTotalBytes = totalBytes
-                    }
-                    let stagedSize = max(bytesWritten, Self.fileByteSize(at: partUrl))
-                    onProgress?(
-                        UpdateDownloadProgress(
-                            bytesWritten: stagedSize,
-                            totalBytesExpected: max(stagedSize, knownTotalBytes),
-                            isVerifyingSha256: true
-                        )
-                    )
-                    if try Self.verifySha256(fileUrl: partUrl, expectedHex: expectedSha) {
-                        if fm.fileExists(atPath: finalUrl.path) {
-                            try? fm.removeItem(at: finalUrl)
-                        }
-                        try fm.moveItem(at: partUrl, to: finalUrl)
-                        return finalUrl
-                    }
-
-                    // Self-heal once if a stale/corrupted partial file caused the SHA-256 mismatch.
-                    try? fm.removeItem(at: partUrl)
-                    if resumedFromPreExistingPart && !didSelfHealCorruptPart {
-                        didSelfHealCorruptPart = true
-                        resumedFromPreExistingPart = false
-                        consecutiveNoProgress = 0
-                        continue segmentLoop
-                    }
-                    throw MarcoError.invalidFormat("更新包 SHA-256 完整性校验失败，已自动丢弃")
-
-                case .rangeNotSatisfiable:
-                    let stagedSize = Self.fileByteSize(at: partUrl)
-                    if stagedSize > 0,
-                       (try? Self.verifySha256(fileUrl: partUrl, expectedHex: expectedSha)) == true
-                    {
-                        if fm.fileExists(atPath: finalUrl.path) {
-                            try? fm.removeItem(at: finalUrl)
-                        }
-                        try fm.moveItem(at: partUrl, to: finalUrl)
-                        onProgress?(UpdateDownloadProgress(bytesWritten: stagedSize, totalBytesExpected: stagedSize, isVerifyingSha256: false))
-                        return finalUrl
-                    }
-                    try? fm.removeItem(at: partUrl)
-                    resumedFromPreExistingPart = false
-                    consecutiveNoProgress += 1
-                    if consecutiveNoProgress > safeMaxRetries {
-                        lastError = MarcoError.networkFailure("更新包断点续传范围无效 (HTTP 416)")
-                        break segmentLoop
-                    }
-                    continue segmentLoop
-
-                case .restartFromZero:
-                    try? fm.removeItem(at: partUrl)
-                    resumedFromPreExistingPart = false
-                    consecutiveNoProgress += 1
-                    if consecutiveNoProgress > safeMaxRetries {
-                        lastError = MarcoError.networkFailure("更新包断点续传响应偏移不一致")
-                        break segmentLoop
-                    }
-                    continue segmentLoop
-
-                case .retryableFailure(let bytesWritten, let totalBytes, let bytesAdded, let error):
-                    if totalBytes > 0 {
-                        knownTotalBytes = totalBytes
-                    }
-                    lastError = error
-                    let progressThreshold: Int64 = (knownTotalBytes > 0 && knownTotalBytes < 256 * 1024) ? 1 : 64 * 1024
-                    if bytesAdded >= progressThreshold {
-                        consecutiveNoProgress = 0
-                    } else {
-                        consecutiveNoProgress += 1
-                    }
-                    let hasMoreRetries = consecutiveNoProgress <= safeMaxRetries && totalSegments < maxTotalSegments
-                    guard hasMoreRetries else {
-                        break segmentLoop
-                    }
-                    let shownAttempt = max(1, min(consecutiveNoProgress == 0 ? 1 : consecutiveNoProgress, max(1, safeMaxRetries)))
-                    onProgress?(
-                        UpdateDownloadProgress(
-                            bytesWritten: max(bytesWritten, Self.fileByteSize(at: partUrl)),
-                            totalBytesExpected: knownTotalBytes,
-                            isVerifyingSha256: false,
-                            retryAttempt: shownAttempt,
-                            maxRetries: max(1, safeMaxRetries)
-                        )
-                    )
-                    let delaySeconds = min(retryBaseDelaySeconds * Double(max(1, consecutiveNoProgress)), 5.0)
-                    if delaySeconds > 0 {
-                        try await Task.sleep(nanoseconds: UInt64(delaySeconds * 1_000_000_000))
-                    }
-                    continue segmentLoop
-
-                case .nonRetryableFailure(let statusCode, let error):
-                    lastError = error
-                    // If a secondary mirror/alias URL is available and this URL returned 404/410,
-                    // continue to the next trusted candidate URL.
-                    if urlIndex + 1 < candidateUrls.count && (statusCode == 404 || statusCode == 410) {
-                        shouldTrySameHostAlias = true
-                        break segmentLoop
-                    }
-                    throw error
-                }
+            let existingBytes = Self.fileByteSize(at: partUrl)
+            if existingBytes > 0 {
+                resumedFromPreExistingPart = true
             }
 
-            if urlIndex + 1 < candidateUrls.count {
-                let nextHost = candidateUrls[urlIndex + 1].host?.lowercased()
-                let currentHost = targetUrl.host?.lowercased()
-                if nextHost == currentHost && !shouldTrySameHostAlias {
-                    break
+            // Copy `session.configuration` so injected `URLProtocol` mocks in tests work
+            // while real iOS builds get a brand-new `URLSession` & fresh TCP/TLS socket
+            // on every retry attempt (never reusing a wedged HTTP/2 connection).
+            let dlCfg = session.configuration
+            dlCfg.timeoutIntervalForRequest = max(0.2, requestTimeoutSeconds)
+            dlCfg.timeoutIntervalForResource = 1800
+            dlCfg.httpShouldSetCookies = false
+            dlCfg.waitsForConnectivity = true
+            dlCfg.allowsCellularAccess = true
+            dlCfg.allowsExpensiveNetworkAccess = true
+            dlCfg.allowsConstrainedNetworkAccess = true
+            dlCfg.httpMaximumConnectionsPerHost = 2
+
+            let outcome: SegmentDownloadOutcome
+            do {
+                outcome = try await Self.downloadResumableSegment(
+                    url: targetUrl,
+                    partUrl: partUrl,
+                    existingBytes: existingBytes,
+                    configuration: dlCfg,
+                    limit: release.channels?.size,
+                    requestTimeout: max(0.2, requestTimeoutSeconds),
+                    stallTimeout: max(0.2, stallTimeoutSeconds),
+                    onResponse: onResponse,
+                    onProgress: onProgress
+                )
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch {
+                lastError = error
+                break segmentLoop
+            }
+
+            try Task.checkCancellation()
+
+            switch outcome {
+            case .completed(let bytesWritten, let totalBytes):
+                if totalBytes > 0 {
+                    knownTotalBytes = totalBytes
                 }
+                let stagedSize = max(bytesWritten, Self.fileByteSize(at: partUrl))
+                onProgress?(
+                    UpdateDownloadProgress(
+                        bytesWritten: stagedSize,
+                        totalBytesExpected: max(stagedSize, knownTotalBytes),
+                        isVerifyingSha256: true
+                    )
+                )
+                if release.channels?.size == nil || stagedSize == release.channels?.size,
+                   try Self.verifySha256(fileUrl: partUrl, expectedHex: expectedSha) {
+                    if fm.fileExists(atPath: finalUrl.path) {
+                        try? fm.removeItem(at: finalUrl)
+                    }
+                    try fm.moveItem(at: partUrl, to: finalUrl)
+                    return finalUrl
+                }
+
+                // Self-heal once if a stale/corrupted partial file caused the SHA-256 mismatch.
+                try? fm.removeItem(at: partUrl)
+                if resumedFromPreExistingPart && !didSelfHealCorruptPart {
+                    didSelfHealCorruptPart = true
+                    resumedFromPreExistingPart = false
+                    consecutiveNoProgress = 0
+                    continue segmentLoop
+                }
+                throw MarcoError.invalidFormat("更新包 SHA-256 完整性校验失败，已自动丢弃")
+
+            case .rangeNotSatisfiable:
+                let stagedSize = Self.fileByteSize(at: partUrl)
+                if stagedSize > 0, release.channels?.size == nil || stagedSize == release.channels?.size,
+                   (try? Self.verifySha256(fileUrl: partUrl, expectedHex: expectedSha)) == true
+                {
+                    if fm.fileExists(atPath: finalUrl.path) {
+                        try? fm.removeItem(at: finalUrl)
+                    }
+                    try fm.moveItem(at: partUrl, to: finalUrl)
+                    onProgress?(UpdateDownloadProgress(bytesWritten: stagedSize, totalBytesExpected: stagedSize, isVerifyingSha256: false))
+                    return finalUrl
+                }
+                try? fm.removeItem(at: partUrl)
+                resumedFromPreExistingPart = false
+                consecutiveNoProgress += 1
+                if consecutiveNoProgress > safeMaxRetries {
+                    lastError = MarcoError.networkFailure("更新包断点续传范围无效 (HTTP 416)")
+                    break segmentLoop
+                }
+                continue segmentLoop
+
+            case .restartFromZero:
+                try? fm.removeItem(at: partUrl)
+                resumedFromPreExistingPart = false
+                consecutiveNoProgress += 1
+                if consecutiveNoProgress > safeMaxRetries {
+                    lastError = MarcoError.networkFailure("更新包断点续传响应偏移不一致")
+                    break segmentLoop
+                }
+                continue segmentLoop
+
+            case .retryableFailure(let bytesWritten, let totalBytes, let bytesAdded, let error):
+                if totalBytes > 0 {
+                    knownTotalBytes = totalBytes
+                }
+                lastError = error
+                let progressThreshold: Int64 = (knownTotalBytes > 0 && knownTotalBytes < 256 * 1024) ? 1 : 64 * 1024
+                if bytesAdded >= progressThreshold {
+                    consecutiveNoProgress = 0
+                } else {
+                    consecutiveNoProgress += 1
+                }
+                let hasMoreRetries = consecutiveNoProgress <= safeMaxRetries && totalSegments < maxTotalSegments
+                guard hasMoreRetries else {
+                    break segmentLoop
+                }
+                let shownAttempt = max(1, min(consecutiveNoProgress == 0 ? 1 : consecutiveNoProgress, max(1, safeMaxRetries)))
+                onProgress?(
+                    UpdateDownloadProgress(
+                        bytesWritten: max(bytesWritten, Self.fileByteSize(at: partUrl)),
+                        totalBytesExpected: knownTotalBytes,
+                        isVerifyingSha256: false,
+                        retryAttempt: shownAttempt,
+                        maxRetries: max(1, safeMaxRetries)
+                    )
+                )
+                let delaySeconds = min(retryBaseDelaySeconds * Double(max(1, consecutiveNoProgress)), 5.0)
+                if delaySeconds > 0 {
+                    try await Task.sleep(nanoseconds: UInt64(delaySeconds * 1_000_000_000))
+                }
+                continue segmentLoop
+
+            case .nonRetryableFailure(_, let error):
+                throw error
             }
         }
 
         throw lastError
     }
 
-    private enum SegmentDownloadOutcome: Sendable {
+    enum SegmentDownloadOutcome: Sendable {
         case completed(bytesWritten: Int64, totalBytes: Int64)
         case rangeNotSatisfiable
         case restartFromZero
@@ -1163,8 +1099,10 @@ public final class AppUpdateService: @unchecked Sendable {
         private let partUrl: URL
         private let existingBytes: Int64
         private let requestRangeHeader: String?
+        private let limit: Int64?
         private let requestTimeout: TimeInterval
         private let stallTimeout: TimeInterval
+        private let onResponse: (@Sendable (Int, Int64) -> Void)?
         private let onProgress: (@Sendable (UpdateDownloadProgress) -> Void)?
 
         private var dataTask: URLSessionDataTask?
@@ -1188,18 +1126,22 @@ public final class AppUpdateService: @unchecked Sendable {
         private var resumed = false
 
         init(
+            limit: Int64?,
             partUrl: URL,
             existingBytes: Int64,
             requestTimeout: TimeInterval,
             stallTimeout: TimeInterval,
+            onResponse: (@Sendable (Int, Int64) -> Void)?,
             onProgress: (@Sendable (UpdateDownloadProgress) -> Void)?
         ) {
+            self.limit = limit
             self.partUrl = partUrl
             self.existingBytes = max(0, existingBytes)
             self.receivedBytes = max(0, existingBytes)
             self.requestRangeHeader = existingBytes > 0 ? "bytes=\(existingBytes)-" : nil
             self.requestTimeout = requestTimeout
             self.stallTimeout = stallTimeout
+            self.onResponse = onResponse
             self.onProgress = onProgress
             super.init()
         }
@@ -1306,7 +1248,7 @@ public final class AppUpdateService: @unchecked Sendable {
             }
         }
 
-        // Preserve `Range` and enforce HTTPS across GitHub Release -> Azure Blob 302 redirects.
+        // Apply the same source policy on every redirect and preserve the range.
         func urlSession(
             _ session: URLSession,
             task: URLSessionTask,
@@ -1314,14 +1256,14 @@ public final class AppUpdateService: @unchecked Sendable {
             newRequest request: URLRequest,
             completionHandler: @escaping (URLRequest?) -> Void
         ) {
-            guard let targetUrl = request.url, targetUrl.scheme?.lowercased() == "https" else {
+            guard let targetUrl = request.url, AppUpdateService.permitsTransfer(targetUrl) else {
                 lock.lock()
-                responseError = MarcoError.invalidFormat("更新包重定向到非 HTTPS 地址，已拒绝")
+                responseError = MarcoError.invalidFormat("更新包重定向至不支持的地址，已拒绝")
                 lock.unlock()
                 completionHandler(nil)
                 return
             }
-            var redirected = request
+            var redirected = AppUpdateService.cleanRedirect(request, from: response.url)
             redirected.httpShouldHandleCookies = false
             redirected.timeoutInterval = requestTimeout
             redirected.setValue("MarcoMovie-Updater", forHTTPHeaderField: "User-Agent")
@@ -1356,6 +1298,7 @@ public final class AppUpdateService: @unchecked Sendable {
             }
 
             let code = http.statusCode
+            onResponse?(code, existingBytes)
             if code == 416 {
                 lock.lock()
                 received416 = true
@@ -1470,6 +1413,9 @@ public final class AppUpdateService: @unchecked Sendable {
             lastActivityUptime = now
             if let fh = fileHandle, responseError == nil {
                 do {
+                    if let limit, receivedBytes > limit - Int64(data.count) {
+                        throw MarcoError.invalidFormat("下载超出清单大小限制")
+                    }
                     try fh.write(contentsOf: data)
                     receivedBytes += Int64(data.count)
                     bytesAddedInSegment += Int64(data.count)
@@ -1639,16 +1585,20 @@ public final class AppUpdateService: @unchecked Sendable {
         }
     }
 
-    private static func downloadResumableSegment(
+    static func downloadResumableSegment(
         url: URL,
         partUrl: URL,
         existingBytes: Int64,
         configuration: URLSessionConfiguration,
+        headers: [String: String] = [:],
+        limit: Int64? = nil,
         requestTimeout: TimeInterval,
         stallTimeout: TimeInterval,
+        onResponse: (@Sendable (Int, Int64) -> Void)? = nil,
         onProgress: (@Sendable (UpdateDownloadProgress) -> Void)?
     ) async throws -> SegmentDownloadOutcome {
         try Task.checkCancellation()
+        guard permitsTransfer(url) else { throw URLError(.unsupportedURL) }
 
         var req = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: requestTimeout)
         req.httpMethod = "GET"
@@ -1659,11 +1609,14 @@ public final class AppUpdateService: @unchecked Sendable {
             req.setValue("bytes=\(existingBytes)-", forHTTPHeaderField: "Range")
         }
 
+        for (key, value) in headers { req.setValue(value, forHTTPHeaderField: key) }
         let bridge = IpaDownloadDelegateBridge(
+            limit: limit,
             partUrl: partUrl,
             existingBytes: existingBytes,
             requestTimeout: requestTimeout,
             stallTimeout: stallTimeout,
+            onResponse: onResponse,
             onProgress: onProgress
         )
         let downloadSession = URLSession(configuration: configuration, delegate: bridge, delegateQueue: nil)
@@ -1679,7 +1632,7 @@ public final class AppUpdateService: @unchecked Sendable {
         }
     }
 
-    private static func deterministicPartUrl(
+    static func deterministicPartUrl(
         in directory: URL,
         fileName: String,
         expectedSha: String
@@ -1687,7 +1640,7 @@ public final class AppUpdateService: @unchecked Sendable {
         directory.appendingPathComponent(".\(fileName).\(expectedSha.prefix(12)).part")
     }
 
-    private static func fileByteSize(at url: URL) -> Int64 {
+    static func fileByteSize(at url: URL) -> Int64 {
         guard FileManager.default.fileExists(atPath: url.path),
               let size = (try? FileManager.default.attributesOfItem(atPath: url.path)[.size] as? NSNumber)?.int64Value
         else {
@@ -1707,47 +1660,6 @@ public final class AppUpdateService: @unchecked Sendable {
         {
             try? fm.removeItem(at: entry)
         }
-    }
-
-    private static func candidateDownloadUrls(for release: AppUpdateRelease, preferIos14: Bool?) -> [URL] {
-        var urls: [URL] = []
-        guard let primary = URL(string: release.downloadUrl), isTrustedAssetUrl(primary) else {
-            return urls
-        }
-        urls.append(primary)
-
-        let cleanVer = stripLeadingV(release.version)
-        let isIos14 = preferIos14 ?? release.downloadUrl.hasSuffix("-ios14-unsigned.ipa")
-        let host = primary.host?.lowercased() ?? ""
-
-        if host == "marcotv.wlj9919.top", !cleanVer.isEmpty {
-            for assetName in expectedIosAssetNames(version: cleanVer, preferIos14: isIos14) {
-                if let ghUrl = URL(string: "https://github.com/Pilipala9919/MarcoMovie/releases/download/ios-v\(cleanVer)/\(assetName)"),
-                   isTrustedAssetUrl(ghUrl),
-                   !urls.contains(ghUrl)
-                {
-                    urls.append(ghUrl)
-                }
-            }
-        } else if host == "github.com", !isIos14 {
-            let last = primary.lastPathComponent
-            let base = primary.deletingLastPathComponent()
-            let altName: String?
-            if last.hasSuffix("-ios-iphone-ipad-unsigned.ipa") {
-                altName = last.replacingOccurrences(of: "-ios-iphone-ipad-unsigned.ipa", with: "-ios-unsigned.ipa")
-            } else if last.hasSuffix("-ios-unsigned.ipa") {
-                altName = last.replacingOccurrences(of: "-ios-unsigned.ipa", with: "-ios-iphone-ipad-unsigned.ipa")
-            } else {
-                altName = nil
-            }
-            if let alt = altName {
-                let altUrl = base.appendingPathComponent(alt)
-                if isTrustedAssetUrl(altUrl) && !urls.contains(altUrl) {
-                    urls.append(altUrl)
-                }
-            }
-        }
-        return urls
     }
 
     private static func parseContentRangeHeader(_ header: String?) -> (start: Int64, total: Int64?)? {
@@ -1811,9 +1723,6 @@ public final class AppUpdateService: @unchecked Sendable {
         guard let rawObj = try? JSONSerialization.jsonObject(with: data) else {
             throw MarcoError.invalidFormat("更新清单不是有效的 JSON 格式")
         }
-        if rawObj is [[String: Any]] {
-            return try parseGithubReleasesJson(data, preferIos14: preferIos14)
-        }
         guard let root = rawObj as? [String: Any] else {
             throw MarcoError.invalidFormat("更新清单不是有效的 JSON 对象")
         }
@@ -1856,6 +1765,13 @@ public final class AppUpdateService: @unchecked Sendable {
         let notes = ((manifest["notes"] ?? manifest["releaseNotes"] ?? manifest["changelog"] ?? manifest["body"]) as? String) ?? ""
         let mandatory = (manifest["mandatory"] as? Bool) ?? (manifest["force"] as? Bool) ?? false
         let publishedAt = ((manifest["publishedAt"] ?? manifest["date"] ?? manifest["published_at"]) as? String) ?? ""
+
+        // The migration release must never pick up a stale installer or share.
+        if (manifest["manualDownloadOnly"] as? Bool) == true {
+            return AppUpdateRelease(version: rawVersion, buildNumber: buildNumber,
+                                    releaseNotes: notes, downloadUrl: "", sha256: "",
+                                    mandatory: mandatory, publishedAt: publishedAt)
+        }
 
         // Select package according to iOS 14 vs iOS 15+ routing
         var assetDict: [String: Any]?
@@ -1914,7 +1830,7 @@ public final class AppUpdateService: @unchecked Sendable {
                 .lowercased()
         }
 
-        return AppUpdateRelease(
+        var release = AppUpdateRelease(
             version: rawVersion,
             buildNumber: buildNumber,
             releaseNotes: notes,
@@ -1923,68 +1839,10 @@ public final class AppUpdateService: @unchecked Sendable {
             mandatory: mandatory,
             publishedAt: publishedAt
         )
-    }
-
-    public static func parseGithubReleasesJson(
-        _ data: Data,
-        preferIos14: Bool = prefersIos14CompatPackage()
-    ) throws -> AppUpdateRelease {
-        guard let decoded = try? JSONSerialization.jsonObject(with: data) else {
-            throw MarcoError.invalidFormat("GitHub Releases 响应格式无效")
-        }
-        let items: [[String: Any]]
-        if let arr = decoded as? [[String: Any]] {
-            items = arr
-        } else if let single = decoded as? [String: Any] {
-            items = [single]
-        } else {
-            throw MarcoError.invalidFormat("GitHub Releases 响应结构无效")
-        }
-
-        var candidates: [AppUpdateRelease] = []
-        for item in items {
-            if (item["draft"] as? Bool) == true || (item["prerelease"] as? Bool) == true {
-                continue
-            }
-            let rawTag = ((item["tag_name"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !rawTag.isEmpty else { continue }
-            let cleanVer = stripLeadingV(rawTag.hasPrefix("ios-") ? String(rawTag.dropFirst(4)) : rawTag)
-            let expectedNames = Set(expectedIosAssetNames(version: cleanVer, preferIos14: preferIos14))
-            guard let assets = item["assets"] as? [[String: Any]] else { continue }
-
-            for asset in assets {
-                let name = ((asset["name"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-                guard expectedNames.contains(name),
-                      let urlStr = (asset["browser_download_url"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
-                      let url = URL(string: urlStr),
-                      isTrustedAssetUrl(url)
-                else { continue }
-                let digest = ((asset["digest"] as? String) ?? "")
-                    .replacingOccurrences(of: "sha256:", with: "")
-                    .trimmingCharacters(in: .whitespacesAndNewlines)
-                    .lowercased()
-                candidates.append(
-                    AppUpdateRelease(
-                        version: cleanVer,
-                        buildNumber: 0,
-                        releaseNotes: (item["body"] as? String) ?? "",
-                        downloadUrl: urlStr,
-                        sha256: digest,
-                        mandatory: false,
-                        publishedAt: (item["published_at"] as? String) ?? ""
-                    )
-                )
-                break
-            }
-        }
-
-        guard !candidates.isEmpty else {
-            throw MarcoError.invalidFormat("未找到适用于当前 iOS 版本的正式更新包")
-        }
-        candidates.sort { lhs, rhs in
-            compareVersion(currentVersion: lhs.version, remoteVersion: rhs.version) == .aheadOfChannel
-        }
-        return candidates[0]
+        release.channels = try UpdateChannels.parse(manifest, asset: assetDict, version: cleanVer, url: downloadUrl, compat: preferIos14)
+        // An old external URL may identify the IPA for share matching, but is never an install source.
+        if let url = URL(string: downloadUrl), !isTrustedAssetUrl(url) { release.downloadUrl = "" }
+        return release
     }
 
     public static func compareVersion(

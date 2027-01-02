@@ -1,12 +1,13 @@
 package com.pilipala.marcomovie;
 
+import org.json.*;
+
 import java.util.*;
 import java.util.concurrent.Callable;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
-import org.json.*;
 
 /** Device-local bookmarks. Resolve fresh media URLs; never persist signed playback URLs. */
 final class WatchHistory {
@@ -72,6 +73,10 @@ final class WatchHistory {
         e.tmdbKey = src.tmdbKey;
         e.doubanId = src.doubanId;
         e.mediaYear = src.mediaYear;
+        e.sourceOrigin = src.sourceOrigin;
+        e.siteOriginalKey = src.siteOriginalKey;
+        e.siteName = src.siteName;
+        e.siteApi = src.siteApi;
         e.index = src.index;
         e.position = src.position;
         e.duration = src.duration;
@@ -122,6 +127,142 @@ final class WatchHistory {
             return t;
         }
         return "";
+    }
+
+    /** Validates a non-sensitive subscription/warehouse/sub-depot config origin URL. */
+    static String sanitizeSourceOrigin(String raw) {
+        if (raw == null) return "";
+        String t = raw.trim();
+        if (t.isEmpty() || t.length() > 512) return "";
+        String lower = t.toLowerCase(Locale.ROOT);
+        if (lower.contains("127.0.0.1") || lower.contains("localhost")) return "";
+        if (!lower.startsWith("http://")
+                && !lower.startsWith("https://")
+                && !lower.startsWith("clan://")
+                && !lower.startsWith("file://")
+                && !lower.startsWith("assets://")) {
+            return "";
+        }
+        int qIdx = t.indexOf('?');
+        if (qIdx >= 0) {
+            String qLower = lower.substring(qIdx + 1);
+            if (qLower.contains("token=")
+                    || qLower.contains("sign=")
+                    || qLower.contains("password=")
+                    || qLower.contains("api_key=")
+                    || qLower.contains("auth_key=")
+                    || qLower.contains("secret=")) {
+                t = t.substring(0, qIdx);
+            }
+        }
+        return t;
+    }
+
+    /** Validates a non-sensitive spider class or CMS API identifier for history site matching. */
+    static String sanitizeSiteApi(String raw) {
+        if (raw == null) return "";
+        String t = raw.trim();
+        if (t.isEmpty() || t.length() > 256) return "";
+        if (t.matches("^csp_[A-Za-z0-9_.-]{1,120}$")) return t;
+        String lower = t.toLowerCase(Locale.ROOT);
+        if (lower.contains("127.0.0.1")
+                || lower.contains("localhost")
+                || lower.contains("token=")
+                || lower.contains("password=")
+                || lower.contains("api_key=")
+                || lower.contains("sign=")
+                || lower.contains("@")) {
+            return "";
+        }
+        if (lower.startsWith("http://")
+                || lower.startsWith("https://")
+                || lower.startsWith("catpaw://")) {
+            int q = t.indexOf('?');
+            return q > 0 ? t.substring(0, q) : t;
+        }
+        return "";
+    }
+
+    static String stripDepotSitePrefix(String rawKey) {
+        if (rawKey == null) return "";
+        String k = rawKey.trim();
+        if (k.matches("^d[0-9]+:.+")) {
+            k = k.substring(k.indexOf(':') + 1).trim();
+        }
+        int scopeSep = k.indexOf("::");
+        if (scopeSep > 0 && scopeSep + 2 < k.length()) {
+            k = k.substring(scopeSep + 2).trim();
+        }
+        return k;
+    }
+
+    static String cleanHistorySiteName(String rawName) {
+        if (rawName == null) return "";
+        String n = rawName.trim();
+        if (n.startsWith("[") && n.indexOf(']') > 1) {
+            String after = n.substring(n.indexOf(']') + 1).trim();
+            if (!after.isEmpty()) n = after;
+        }
+        return n.length() > 120 ? n.substring(0, 120) : n;
+    }
+
+    static void attachSourceContext(
+            Entry entry, Cms.Site site, Cms.Config activeConfig, String fallbackOrigin) {
+        if (entry == null || site == null) return;
+        String rawOrigin = "";
+        if (site.ownerConfig != null
+                && site.ownerConfig.origin != null
+                && !site.ownerConfig.origin.trim().isEmpty()) {
+            rawOrigin = site.ownerConfig.origin.trim();
+        } else if (site.sourceOrigin != null && !site.sourceOrigin.trim().isEmpty()) {
+            rawOrigin = site.sourceOrigin.trim();
+        } else if (activeConfig != null
+                && activeConfig.origin != null
+                && !activeConfig.origin.trim().isEmpty()) {
+            rawOrigin = activeConfig.origin.trim();
+        } else if (fallbackOrigin != null && !fallbackOrigin.trim().isEmpty()) {
+            rawOrigin = fallbackOrigin.trim();
+        }
+        String cleanOrigin = sanitizeSourceOrigin(rawOrigin);
+        if (!cleanOrigin.isEmpty()) {
+            entry.sourceOrigin = cleanOrigin;
+        }
+        String origKey =
+                (site.originalKey != null && !site.originalKey.trim().isEmpty())
+                        ? site.originalKey.trim()
+                        : stripDepotSitePrefix(site.siteId());
+        if (!origKey.isEmpty() && origKey.length() <= 160) {
+            entry.siteOriginalKey = origKey;
+        }
+        String sName = cleanHistorySiteName(site.name);
+        if (!sName.isEmpty()) {
+            entry.siteName = sName;
+        }
+        String rawApi =
+                (site.originalApi != null && !site.originalApi.trim().isEmpty())
+                        ? site.originalApi.trim()
+                        : (site.api == null ? "" : site.api.trim());
+        String cleanApi = sanitizeSiteApi(rawApi);
+        if (!cleanApi.isEmpty()) {
+            entry.siteApi = cleanApi;
+        }
+    }
+
+    static boolean matchesSite(Entry entry, Cms.Site site) {
+        if (entry == null || site == null) return false;
+        if (Objects.equals(entry.site, site.key)) return true;
+        String entryBase =
+                (entry.siteOriginalKey != null && !entry.siteOriginalKey.trim().isEmpty())
+                        ? stripDepotSitePrefix(entry.siteOriginalKey)
+                        : stripDepotSitePrefix(entry.site);
+        String siteBase =
+                (site.originalKey != null && !site.originalKey.trim().isEmpty())
+                        ? stripDepotSitePrefix(site.originalKey)
+                        : stripDepotSitePrefix(site.key);
+        if (!entryBase.isEmpty() && entryBase.equalsIgnoreCase(siteBase)) {
+            return true;
+        }
+        return false;
     }
 
     /** Validates a 4-digit release year ({@code 1900..2099}). */
@@ -888,7 +1029,9 @@ final class WatchHistory {
         sb.append('%').append(HEX_UPPER[(b >>> 4) & 0xF]).append(HEX_UPPER[b & 0xF]);
     }
 
-    /** Exact Dart {@code Uri.encodeQueryComponent} (UTF-8, space -> {@code +}, RFC3986 unreserved). */
+    /**
+     * Exact Dart {@code Uri.encodeQueryComponent} (UTF-8, space -> {@code +}, RFC3986 unreserved).
+     */
     private static String encodeDartQueryComponent(String value) {
         if (value == null || value.isEmpty()) return "";
         byte[] bytes = value.getBytes(java.nio.charset.StandardCharsets.UTF_8);
@@ -906,7 +1049,10 @@ final class WatchHistory {
         return sb.toString();
     }
 
-    /** Exact Dart {@code Uri.decodeQueryComponent} (UTF-8, {@code +} -> space, safe on bad {@code %}). */
+    /**
+     * Exact Dart {@code Uri.decodeQueryComponent} (UTF-8, {@code +} -> space, safe on bad {@code
+     * %}).
+     */
     private static String decodeDartQueryComponent(String raw) {
         if (raw == null || raw.isEmpty()) return "";
         java.io.ByteArrayOutputStream bos = new java.io.ByteArrayOutputStream(raw.length());
@@ -1334,28 +1480,35 @@ final class WatchHistory {
         e.driveKey = driveKey == null ? "" : driveKey;
         e.episode = episodeName == null ? "" : episodeName;
         e.episodeKey = stableEpisodeKey(rawEpisodeUrl);
-        e.episodeMediaId = resolveEpisodeMediaIdForPlayback(rawEpisodeUrl, savedMatchedBookmark);
+        String cleanTmdb = sanitizeTmdbKey(tmdbKey);
+        String cleanDouban = sanitizeDoubanId(doubanId);
+        String cleanYear = sanitizeMediaYear(mediaYear);
+        e.tmdbKey = cleanTmdb;
+        e.doubanId = cleanDouban;
+        e.mediaYear = cleanYear;
+        WatchHistory.Entry compatibleSaved =
+                (savedMatchedBookmark != null && areEntriesSameWork(e, savedMatchedBookmark))
+                        ? savedMatchedBookmark
+                        : null;
+        e.episodeMediaId = resolveEpisodeMediaIdForPlayback(rawEpisodeUrl, compatibleSaved);
         e.episodeUrl = "";
         if (Cms.Site.looksLikeNetdiskShareId(vodId)) {
             e.shareUrl = vodId.trim();
         } else if (Cms.Site.looksLikeNetdiskShareId(rawEpisodeUrl)) {
             e.shareUrl = rawEpisodeUrl.trim();
-        } else if (savedMatchedBookmark != null
-                && savedMatchedBookmark.shareUrl != null
-                && Cms.Site.looksLikeNetdiskShareId(savedMatchedBookmark.shareUrl)) {
-            e.shareUrl = savedMatchedBookmark.shareUrl.trim();
+        } else if (compatibleSaved != null
+                && compatibleSaved.shareUrl != null
+                && Cms.Site.looksLikeNetdiskShareId(compatibleSaved.shareUrl)) {
+            e.shareUrl = compatibleSaved.shareUrl.trim();
         }
-        String cleanTmdb = sanitizeTmdbKey(tmdbKey);
-        if (cleanTmdb.isEmpty() && savedMatchedBookmark != null) {
-            cleanTmdb = sanitizeTmdbKey(savedMatchedBookmark.tmdbKey);
+        if (cleanTmdb.isEmpty() && compatibleSaved != null) {
+            cleanTmdb = sanitizeTmdbKey(compatibleSaved.tmdbKey);
         }
-        String cleanDouban = sanitizeDoubanId(doubanId);
-        if (cleanDouban.isEmpty() && savedMatchedBookmark != null) {
-            cleanDouban = sanitizeDoubanId(savedMatchedBookmark.doubanId);
+        if (cleanDouban.isEmpty() && compatibleSaved != null) {
+            cleanDouban = sanitizeDoubanId(compatibleSaved.doubanId);
         }
-        String cleanYear = sanitizeMediaYear(mediaYear);
-        if (cleanYear.isEmpty() && savedMatchedBookmark != null) {
-            cleanYear = sanitizeMediaYear(savedMatchedBookmark.mediaYear);
+        if (cleanYear.isEmpty() && compatibleSaved != null) {
+            cleanYear = sanitizeMediaYear(compatibleSaved.mediaYear);
         }
         e.tmdbKey = cleanTmdb;
         e.doubanId = cleanDouban;
@@ -1570,7 +1723,11 @@ final class WatchHistory {
                 shareUrl,
                 tmdbKey,
                 doubanId,
-                mediaYear;
+                mediaYear,
+                sourceOrigin,
+                siteOriginalKey,
+                siteName,
+                siteApi;
         int index, position, duration;
         long updated;
 
@@ -1633,6 +1790,23 @@ final class WatchHistory {
             String effYear = sanitizeMediaYear(mediaYear);
             if (!effYear.isEmpty()) {
                 obj.put("mediaYear", effYear);
+            }
+            String effOrigin = sanitizeSourceOrigin(sourceOrigin);
+            if (!effOrigin.isEmpty()) {
+                obj.put("sourceOrigin", effOrigin);
+            }
+            String effOrigKey =
+                    siteOriginalKey == null ? "" : stripDepotSitePrefix(siteOriginalKey);
+            if (!effOrigKey.isEmpty() && effOrigKey.length() <= 160) {
+                obj.put("siteOriginalKey", effOrigKey);
+            }
+            String effSiteName = cleanHistorySiteName(siteName);
+            if (!effSiteName.isEmpty()) {
+                obj.put("siteName", effSiteName);
+            }
+            String effSiteApi = sanitizeSiteApi(siteApi);
+            if (!effSiteApi.isEmpty()) {
+                obj.put("siteApi", effSiteApi);
             }
             return obj;
         }
@@ -1710,7 +1884,10 @@ final class WatchHistory {
         return 0L;
     }
 
-    /** Parses an epoch timestamp across multiple candidate keys (ms, 10-digit sec, numeric string, ISO-8601). */
+    /**
+     * Parses an epoch timestamp across multiple candidate keys (ms, 10-digit sec, numeric string,
+     * ISO-8601).
+     */
     static long parseEpochMs(JSONObject o, String... keys) {
         if (o == null || keys == null) return 0L;
         for (String k : keys) {
@@ -1811,6 +1988,14 @@ final class WatchHistory {
                 e.tmdbKey = sanitizeTmdbKey(optFirstSafeString(o, "tmdbKey", "tmdb_key"));
                 e.doubanId = sanitizeDoubanId(optFirstSafeString(o, "doubanId", "douban_id"));
                 e.mediaYear = sanitizeMediaYear(optFirstSafeString(o, "mediaYear", "media_year"));
+                e.sourceOrigin =
+                        sanitizeSourceOrigin(
+                                optFirstSafeString(o, "sourceOrigin", "source_origin"));
+                e.siteOriginalKey =
+                        stripDepotSitePrefix(
+                                optFirstSafeString(o, "siteOriginalKey", "site_original_key"));
+                e.siteName = cleanHistorySiteName(optFirstSafeString(o, "siteName", "site_name"));
+                e.siteApi = sanitizeSiteApi(optFirstSafeString(o, "siteApi", "site_api"));
                 e.index =
                         (int)
                                 Math.min(
@@ -1861,23 +2046,47 @@ final class WatchHistory {
         }
         Entry toStore = cloneEntry(entry);
         if (toStore != null) {
+            boolean sameWork = prev != null && areEntriesSameWork(prev, toStore);
             String curMid = sanitizeEpisodeMediaId(toStore.episodeMediaId);
-            if (curMid.isEmpty() && isSameConfirmedEpisodeForMediaIdCarry(prev, toStore)) {
+            if (curMid.isEmpty()
+                    && sameWork
+                    && isSameConfirmedEpisodeForMediaIdCarry(prev, toStore)) {
                 toStore.episodeMediaId = sanitizeEpisodeMediaId(prev.episodeMediaId);
             } else {
                 toStore.episodeMediaId = curMid;
             }
+            if ((toStore.poster == null || toStore.poster.trim().isEmpty())
+                    && sameWork
+                    && prev.poster != null
+                    && !prev.poster.trim().isEmpty()) {
+                toStore.poster = prev.poster;
+            }
             toStore.tmdbKey = sanitizeTmdbKey(toStore.tmdbKey);
-            if (toStore.tmdbKey.isEmpty() && prev != null) {
+            if (toStore.tmdbKey.isEmpty() && sameWork) {
                 toStore.tmdbKey = sanitizeTmdbKey(prev.tmdbKey);
             }
             toStore.doubanId = sanitizeDoubanId(toStore.doubanId);
-            if (toStore.doubanId.isEmpty() && prev != null) {
+            if (toStore.doubanId.isEmpty() && sameWork) {
                 toStore.doubanId = sanitizeDoubanId(prev.doubanId);
             }
             toStore.mediaYear = sanitizeMediaYear(toStore.mediaYear);
-            if (toStore.mediaYear.isEmpty() && prev != null) {
+            if (toStore.mediaYear.isEmpty() && sameWork) {
                 toStore.mediaYear = sanitizeMediaYear(prev.mediaYear);
+            }
+            toStore.sourceOrigin = sanitizeSourceOrigin(toStore.sourceOrigin);
+            if (toStore.sourceOrigin.isEmpty() && prev != null) {
+                toStore.sourceOrigin = sanitizeSourceOrigin(prev.sourceOrigin);
+            }
+            if ((toStore.siteOriginalKey == null || toStore.siteOriginalKey.trim().isEmpty())
+                    && prev != null) {
+                toStore.siteOriginalKey = prev.siteOriginalKey;
+            }
+            if ((toStore.siteName == null || toStore.siteName.trim().isEmpty()) && prev != null) {
+                toStore.siteName = prev.siteName;
+            }
+            toStore.siteApi = sanitizeSiteApi(toStore.siteApi);
+            if (toStore.siteApi.isEmpty() && prev != null) {
+                toStore.siteApi = sanitizeSiteApi(prev.siteApi);
             }
             entries.add(0, toStore);
         }
@@ -1972,56 +2181,111 @@ final class WatchHistory {
         return candidate.position > incumbent.position;
     }
 
+    private static final java.util.regex.Pattern CMS_SERIAL_SUFFIX =
+            java.util.regex.Pattern.compile(
+                    "(?i)(?:(?:[\\s\\[\\(（【\\-·:：/]+)?(?:更新至\\s*第?\\s*\\d+\\s*[集话期部]|更至\\s*第?\\s*\\d+\\s*[集话期部]|全\\s*\\d+\\s*[集话期部]|共\\s*\\d+\\s*[集话期部]|已?完结|抢先版|尝鲜版|高清版|蓝光版|未删减版?)|[\\s\\[\\(（【\\-·:：/]+(?:TC|TS|HD|BD|DVD|中字|国语|粤语|英语))(?:[\\]\\)）】\\s]+)?$");
+
+    private static String normalizeWorkTitle(String title) {
+        if (title == null) return "";
+        String cleaned = EpisodeNameCleaner.cleanSearchTitle(title);
+        for (int i = 0; i < 3; i++) {
+            String next = CMS_SERIAL_SUFFIX.matcher(cleaned).replaceFirst("").trim();
+            if (next.isEmpty() || next.equals(cleaned)) break;
+            cleaned = next;
+        }
+        return normalizeCrossDeviceTitle(cleaned);
+    }
+
+    /**
+     * Guard against merging two different works that share a colliding numeric {@code vod_id}
+     * across re-indexed CMS sites or namespaces, which would otherwise backfill the wrong poster.
+     */
+    static boolean areEntriesSameWork(Entry a, Entry b) {
+        if (a == null || b == null) return false;
+        String tmdbA = sanitizeTmdbKey(a.tmdbKey);
+        String tmdbB = sanitizeTmdbKey(b.tmdbKey);
+        String doubanA = sanitizeDoubanId(a.doubanId);
+        String doubanB = sanitizeDoubanId(b.doubanId);
+        if (!tmdbA.isEmpty() && !tmdbB.isEmpty() && !tmdbA.equals(tmdbB)) return false;
+        if (!doubanA.isEmpty() && !doubanB.isEmpty() && !doubanA.equals(doubanB)) return false;
+        if ((!tmdbA.isEmpty() && !tmdbB.isEmpty()) || (!doubanA.isEmpty() && !doubanB.isEmpty())) {
+            return true;
+        }
+        String titleA = normalizeWorkTitle(a.title);
+        String titleB = normalizeWorkTitle(b.title);
+        if (!titleA.isEmpty() && !titleB.isEmpty() && !titleA.equals(titleB)) return false;
+        return true;
+    }
+
     /**
      * Collapses duplicate cross-device history rows (e.g. TV {@code site::8hex} + Mobile {@code
-     * site} for the same show after WebDAV sync) into a single newest-first display list, backfilling
-     * missing poster/title metadata from older siblings while preserving storage & tombstone
-     * compatibility (#266, #274).
+     * site} for the same show after WebDAV sync) into a single newest-first display list,
+     * backfilling missing poster/title metadata from older siblings while preserving storage &
+     * tombstone compatibility (#266, #274).
      */
     static List<Entry> collapseCrossDeviceDuplicates(
             List<Entry> entries, List<Cms.Site> availableSites) {
         if (entries == null || entries.size() <= 1) {
             return entries == null ? Collections.<Entry>emptyList() : new ArrayList<>(entries);
         }
-        Map<String, Entry> grouped = new LinkedHashMap<>();
+        Map<String, List<Entry>> grouped = new LinkedHashMap<>();
         for (Entry raw : entries) {
             if (raw == null) continue;
             String groupKey = crossDeviceDisplayGroupKey(raw, availableSites);
-            Entry cur = grouped.get(groupKey);
-            if (cur == null) {
-                grouped.put(groupKey, cloneEntry(raw));
-            } else if (isEntryNewer(raw, cur)) {
-                Entry winner = cloneEntry(raw);
-                if ((winner.poster == null || winner.poster.trim().isEmpty())
-                        && cur.poster != null
-                        && !cur.poster.trim().isEmpty()) {
-                    winner.poster = cur.poster;
+            List<Entry> bucket = grouped.get(groupKey);
+            if (bucket == null) {
+                bucket = new ArrayList<>(1);
+                grouped.put(groupKey, bucket);
+            }
+            int matchIdx = -1;
+            for (int i = 0; i < bucket.size(); i++) {
+                if (areEntriesSameWork(bucket.get(i), raw)) {
+                    matchIdx = i;
+                    break;
                 }
-                if ((winner.title == null || winner.title.trim().isEmpty())
-                        && cur.title != null
-                        && !cur.title.trim().isEmpty()) {
-                    winner.title = cur.title;
-                }
-                grouped.put(groupKey, winner);
+            }
+            if (matchIdx < 0) {
+                bucket.add(cloneEntry(raw));
             } else {
-                if ((cur.poster == null || cur.poster.trim().isEmpty())
-                        && raw.poster != null
-                        && !raw.poster.trim().isEmpty()) {
-                    cur.poster = raw.poster;
-                }
-                if ((cur.title == null || cur.title.trim().isEmpty())
-                        && raw.title != null
-                        && !raw.title.trim().isEmpty()) {
-                    cur.title = raw.title;
+                Entry cur = bucket.get(matchIdx);
+                if (isEntryNewer(raw, cur)) {
+                    Entry winner = cloneEntry(raw);
+                    if ((winner.poster == null || winner.poster.trim().isEmpty())
+                            && cur.poster != null
+                            && !cur.poster.trim().isEmpty()) {
+                        winner.poster = cur.poster;
+                    }
+                    if ((winner.title == null || winner.title.trim().isEmpty())
+                            && cur.title != null
+                            && !cur.title.trim().isEmpty()) {
+                        winner.title = cur.title;
+                    }
+                    bucket.set(matchIdx, winner);
+                } else {
+                    if ((cur.poster == null || cur.poster.trim().isEmpty())
+                            && raw.poster != null
+                            && !raw.poster.trim().isEmpty()) {
+                        cur.poster = raw.poster;
+                    }
+                    if ((cur.title == null || cur.title.trim().isEmpty())
+                            && raw.title != null
+                            && !raw.title.trim().isEmpty()) {
+                        cur.title = raw.title;
+                    }
                 }
             }
         }
-        List<Entry> result = new ArrayList<>(grouped.values());
+        List<Entry> result = new ArrayList<>(entries.size());
+        for (List<Entry> bucket : grouped.values()) {
+            result.addAll(bucket);
+        }
         Collections.sort(result, (a, b) -> Long.compare(b.updated, a.updated));
         return result;
     }
 
-    /** Returns every storage key belonging to the same cross-device display group as {@code target}. */
+    /**
+     * Returns every storage key belonging to the same cross-device display group as {@code target}.
+     */
     static List<String> matchingDuplicateKeys(
             List<Entry> allEntries, Entry target, List<Cms.Site> availableSites) {
         if (target == null) return Collections.emptyList();
@@ -2032,7 +2296,8 @@ final class WatchHistory {
         String group = crossDeviceDisplayGroupKey(target, availableSites);
         for (Entry e : allEntries) {
             if (e == null) continue;
-            if (group.equals(crossDeviceDisplayGroupKey(e, availableSites))) {
+            if (group.equals(crossDeviceDisplayGroupKey(e, availableSites))
+                    && areEntriesSameWork(target, e)) {
                 String k = e.key();
                 if (k != null && !k.isEmpty()) keys.add(k);
             }

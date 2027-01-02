@@ -4,7 +4,8 @@
 import MarcoIOSCore
 import UIKit
 
-/// Collectible designer postcard variants cycled randomly on each Favorite add.
+/// Collectible designer postcard variants cycled randomly on each Favorite add,
+/// and deterministically assigned per favorite item in the collection gallery.
 public enum FavoritePostcardStyle: Int, CaseIterable, Sendable {
     /// Scalloped wavy postage-stamp border on warm cream cotton paper.
     case wavyPostageStamp = 0
@@ -14,6 +15,25 @@ public enum FavoritePostcardStyle: Int, CaseIterable, Sendable {
     case vintageAirMail = 2
     /// Matte 35mm cinema film frame with top/bottom sprocket perforations.
     case filmFrameCard = 3
+
+    public var displayName: String {
+        switch self {
+        case .wavyPostageStamp: return "波浪邮票"
+        case .cinemaTicketStub: return "影院票根"
+        case .vintageAirMail: return "复古航空信"
+        case .filmFrameCard: return "35mm 胶片"
+        }
+    }
+
+    public static func forFavoriteKey(_ rawKey: String) -> FavoritePostcardStyle {
+        var hash: UInt32 = 0x811c9dc5
+        for byte in rawKey.utf8 {
+            hash ^= UInt32(byte)
+            hash &*= 0x01000193
+        }
+        let all = Self.allCases
+        return all[Int(hash % UInt32(all.count))]
+    }
 }
 
 // MARK: - CoreGraphics Decorative Subviews
@@ -184,22 +204,25 @@ private final class TicketDashLineView: UIView {
 
 // MARK: - Collectible Postcard Card View
 
-private final class CollectiblePostcardView: UIView {
+internal final class CollectiblePostcardView: UIView {
     private let style: FavoritePostcardStyle
     private let cardSurface = UIView()
     private let maskShapeLayer = CAShapeLayer()
     private let developWashView = UIView()
+    private weak var artworkImageView: UIImageView?
+    var displayedArtworkImage: UIImage? { artworkImageView?.image }
 
     init(
         frame: CGRect,
         style: FavoritePostcardStyle,
         video: CmsVideo,
         posterImage: UIImage?,
-        dateStamp: String
+        dateStamp: String,
+        showDevelopWash: Bool = true
     ) {
         self.style = style
         super.init(frame: frame)
-        setup(video: video, posterImage: posterImage, dateStamp: dateStamp)
+        setup(video: video, posterImage: posterImage, dateStamp: dateStamp, showDevelopWash: showDevelopWash)
     }
 
     @available(*, unavailable)
@@ -207,7 +230,7 @@ private final class CollectiblePostcardView: UIView {
         fatalError("init(coder:) has not been implemented")
     }
 
-    private func setup(video: CmsVideo, posterImage: UIImage?, dateStamp: String) {
+    private func setup(video: CmsVideo, posterImage: UIImage?, dateStamp: String, showDevelopWash: Bool) {
         backgroundColor = .clear
         layer.shadowColor = UIColor.black.cgColor
         layer.shadowOpacity = 0.42
@@ -244,7 +267,19 @@ private final class CollectiblePostcardView: UIView {
         developWashView.autoresizingMask = [.flexibleWidth, .flexibleHeight]
         developWashView.backgroundColor = UIColor(red: 1.0, green: 0.973, blue: 0.910, alpha: 0.56)
         developWashView.isUserInteractionEnabled = false
+        developWashView.isHidden = !showDevelopWash
         cardSurface.addSubview(developWashView)
+    }
+
+    func updateArtwork(_ image: UIImage, animated: Bool = false) {
+        guard let iv = artworkImageView else { return }
+        if animated && !UIAccessibility.isReduceMotionEnabled {
+            UIView.transition(with: iv, duration: 0.2, options: [.transitionCrossDissolve, .allowUserInteraction]) {
+                iv.image = image
+            }
+        } else {
+            iv.image = image
+        }
     }
 
     func fadeOutDevelopWash(duration: TimeInterval) {
@@ -352,6 +387,7 @@ private final class CollectiblePostcardView: UIView {
         iv.contentMode = .scaleAspectFill
         iv.applyContinuousCorners(7)
         cardSurface.addSubview(iv)
+        self.artworkImageView = iv
 
         let seal = makeBrandSeal(
             bg: UIColor(red: 0.102, green: 0.098, blue: 0.118, alpha: 1.0),
@@ -424,6 +460,7 @@ private final class CollectiblePostcardView: UIView {
         iv.contentMode = .scaleAspectFill
         iv.clipsToBounds = true
         cardSurface.addSubview(iv)
+        self.artworkImageView = iv
 
         let scrim = UIView()
         scrim.translatesAutoresizingMaskIntoConstraints = false
@@ -530,6 +567,7 @@ private final class CollectiblePostcardView: UIView {
         iv.contentMode = .scaleAspectFill
         iv.applyContinuousCorners(7)
         innerPaper.addSubview(iv)
+        self.artworkImageView = iv
 
         let parAvion = makeBrandSeal(
             bg: UIColor(red: 0.122, green: 0.243, blue: 0.478, alpha: 0.88),
@@ -607,6 +645,7 @@ private final class CollectiblePostcardView: UIView {
         iv.contentMode = .scaleAspectFill
         iv.applyContinuousCorners(6)
         cardSurface.addSubview(iv)
+        self.artworkImageView = iv
 
         let bottomScrim = UIView()
         bottomScrim.translatesAutoresizingMaskIntoConstraints = false

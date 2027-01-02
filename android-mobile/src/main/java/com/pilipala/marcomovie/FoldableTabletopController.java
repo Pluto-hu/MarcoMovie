@@ -5,7 +5,6 @@ import android.content.Context;
 import android.content.Intent;
 import android.content.IntentFilter;
 import android.content.pm.ActivityInfo;
-import android.graphics.Color;
 import android.graphics.Rect;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
@@ -18,9 +17,7 @@ import android.os.Build;
 import android.os.SystemClock;
 import android.text.TextUtils;
 import android.view.Gravity;
-import android.view.MotionEvent;
 import android.view.View;
-import android.view.ViewGroup;
 import android.widget.FrameLayout;
 import android.widget.HorizontalScrollView;
 import android.widget.LinearLayout;
@@ -153,7 +150,7 @@ final class FoldableTabletopController {
     private final MainActivity a;
     private final Cms.Site site;
     private final Cms.Video video;
-    private final Cms.Episode episode;
+    private Cms.Episode episode;
     private final PlaybackControls controls;
     private final SimpleDateFormat clockFmt = new SimpleDateFormat("HH:mm", Locale.US);
 
@@ -1031,6 +1028,14 @@ final class FoldableTabletopController {
         }
     }
 
+    void onSeamlessEpisodeSwitch(Cms.Episode nextEp) {
+        if (destroyed) return;
+        if (nextEp != null) {
+            this.episode = nextEp;
+        }
+        syncDynamicStates();
+    }
+
     void onPlaybackTick() {
         if (!isTabletopActive()) return;
         syncDynamicStates();
@@ -1062,8 +1067,12 @@ final class FoldableTabletopController {
             danmuDot.setVisibility(controls.isDanmakuEnabled() ? View.VISIBLE : View.INVISIBLE);
         }
         if (deckSpeedLabel != null && a.prefs != null) {
-            float spd = a.prefs.getFloat(Prefs.PLAY_SPEED, 1f);
-            deckSpeedLabel.setText(Math.abs(spd - 1f) < 0.01f ? "倍速" : spd + "×");
+            float spd =
+                    PlayerSpeedSliderMath.clampAndQuantize(
+                            a.prefs.getFloat(
+                                    Prefs.PLAY_SPEED, PlayerSpeedSliderMath.DEFAULT_SPEED));
+            deckSpeedLabel.setText(
+                    Math.abs(spd - 1f) < 0.01f ? "倍速" : PlayerSpeedSliderMath.formatSpeed(spd));
         }
         if (deckQualityResLabel != null) {
             String res = a.player != null && a.prepared ? a.player.activeDecodedResolution() : "自动";

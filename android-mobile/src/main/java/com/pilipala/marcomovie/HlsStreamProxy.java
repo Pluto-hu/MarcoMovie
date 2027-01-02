@@ -20,7 +20,6 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
-import java.util.zip.GZIPInputStream;
 
 /**
  * Loopback HLS proxy with real-time 256 KiB MPEG-TS sync detection (strips fake PNG/GIF/JPEG
@@ -29,6 +28,35 @@ import java.util.zip.GZIPInputStream;
  */
 public final class HlsStreamProxy {
     static final int PROBE_LIMIT = 256 * 1024;
+    private static final int FAST_PROBE_LIMIT = 1024;
+
+    /**
+     * Returns true only when the initial bytes look like an image/disguise container header
+     * (PNG, JPEG, GIF, BMP, WEBP, ICO) that pirate HLS CDNs prepend in front of MPEG-TS packets.
+     * Clean MPEG-TS (`0x47`), fMP4 (`ftyp`/`styp`/`moof`), or plain payloads return false so
+     * segment delivery begins immediately after 1 KiB instead of stalling on 256 KiB pre-reads.
+     */
+    private static boolean looksLikeDisguisedImageHeader(byte[] buf, int len) {
+        if (buf == null || len < 4) return false;
+        int b0 = buf[0] & 0xFF;
+        int b1 = buf[1] & 0xFF;
+        int b2 = buf[2] & 0xFF;
+        int b3 = buf[3] & 0xFF;
+        if (b0 == 0x47) return false; // Clean MPEG-TS sync byte at offset 0
+        // PNG: 89 50 4E 47
+        if (b0 == 0x89 && b1 == 0x50 && b2 == 0x4E && b3 == 0x47) return true;
+        // JPEG: FF D8 FF
+        if (b0 == 0xFF && b1 == 0xD8 && b2 == 0xFF) return true;
+        // GIF: 'G' 'I' 'F' '8'
+        if (b0 == 0x47 && b1 == 0x49 && b2 == 0x46 && b3 == 0x38) return true;
+        // BMP: 'B' 'M'
+        if (b0 == 0x42 && b1 == 0x4D) return true;
+        // RIFF/WEBP: 'R' 'I' 'F' 'F'
+        if (b0 == 0x52 && b1 == 0x49 && b2 == 0x46 && b3 == 0x46) return true;
+        // ICO: 00 00 01 00
+        return b0 == 0x00 && b1 == 0x00 && b2 == 0x01 && b3 == 0x00;
+    }
+
     static final int TS_PACKET_SIZE = 188;
     private static final int MAX_SESSIONS = 64;
     private static final Pattern URI_ATTR = Pattern.compile("URI=\"([^\"]+)\"");
@@ -120,6 +148,40 @@ public final class HlsStreamProxy {
 
     private HlsStreamProxy() {}
 
+    public static boolean isHlsPlaylistPath(String path) {
+        return "/hls".equals(path) || "/hls.m3u8".equals(path);
+    }
+
+    public static boolean isHlsSegmentPath(String path) {
+        return "/seg".equals(path) || (path != null && path.startsWith("/seg."));
+    }
+
+    public static boolean isHlsRoutePath(String path) {
+        return isHlsPlaylistPath(path) || isHlsSegmentPath(path);
+    }
+
+    public static boolean isLocalHlsProxyUrl(String url) {
+        if (url == null || url.isEmpty()) return false;
+        String lower = url.toLowerCase(Locale.ROOT);
+        return lower.contains("/hls?") || lower.contains("/hls.m3u8?");
+    }
+
+    static String segmentRouteForUrl(String resolvedUrl, boolean raw) {
+        if (resolvedUrl != null && !resolvedUrl.isEmpty()) {
+            String clean = resolvedUrl.split("[?#]", 2)[0].toLowerCase(Locale.ROOT);
+            if (clean.endsWith(".m4s")) return "/seg.m4s";
+            if (clean.endsWith(".mp4") || clean.endsWith(".cmfv") || clean.endsWith(".cmfa")) {
+                return "/seg.mp4";
+            }
+            if (clean.endsWith(".aac")) return "/seg.aac";
+            if (clean.endsWith(".mp3")) return "/seg.mp3";
+            if (clean.endsWith(".ac3") || clean.endsWith(".eac3")) return "/seg.ac3";
+            if (clean.endsWith(".vtt")) return "/seg.vtt";
+            if (clean.endsWith(".key")) return "/seg.key";
+        }
+        return raw ? "/seg.bin" : "/seg.ts";
+    }
+
     public static boolean looksLikeHls(String url, String declaredMime) {
         if (declaredMime != null && declaredMime.toLowerCase(Locale.ROOT).contains("mpegurl")) {
             return true;
@@ -127,7 +189,10 @@ public final class HlsStreamProxy {
         if (url == null || !Cms.isHttp(url)) return false;
         String lower = url.toLowerCase(Locale.ROOT);
         if (ProxyAddress.isLoopbackHost(safeHost(url))
-                && (lower.contains("/hls?") || lower.contains("/seg?"))) {
+                && (lower.contains("/hls?")
+                        || lower.contains("/hls.m3u8?")
+                        || lower.contains("/seg?")
+                        || lower.contains("/seg."))) {
             return false;
         }
         String path = lower.split("[?#]", 2)[0];
@@ -152,7 +217,7 @@ public final class HlsStreamProxy {
         Session session = new Session(sid, headers, stripAds);
         int rootId = session.registerUrl(playlistUrl);
         SESSIONS.put(sid, session);
-        return buildLocalUrl("/hls", sid, rootId, false);
+        return buildLocalUrl("/hls.m3u8", sid, rootId, false);
     }
 
     /**
@@ -437,7 +502,9 @@ public final class HlsStreamProxy {
     private static boolean isImplicitIvAes128(String keyLine) {
         if (keyLine == null || keyLine.isEmpty()) return false;
         String upper = keyLine.toUpperCase(Locale.ROOT);
-        return upper.contains("METHOD=AES-128") && !upper.contains(",IV=") && !upper.contains(" IV=");
+        return upper.contains("METHOD=AES-128")
+                && !upper.contains(",IV=")
+                && !upper.contains(" IV=");
     }
 
     private static String appendExplicitIv(String keyLine, long mediaSeq) {
@@ -591,7 +658,8 @@ public final class HlsStreamProxy {
             if (t.startsWith("#EXT-X-KEY:")) {
                 runningKeyLine = line;
                 if (current == null) {
-                    // Defer attaching KEY to block 0 so stripping a pre-roll ad never leaks its key.
+                    // Defer attaching KEY to block 0 so stripping a pre-roll ad never leaks its
+                    // key.
                     pendingPreBlockTags.add(line);
                     continue;
                 }
@@ -725,6 +793,9 @@ public final class HlsStreamProxy {
                 dominantKeyDuration >= totalDuration * 0.60
                         && !dominantKey.isEmpty()
                         && !"NONE".equals(dominantKey);
+        String dominantHost = extractHostFromPrefix(dominantPrefix);
+        String dominantDirNorm = normalizeDirectorySignature(dominantPrefix);
+        String dominantStemFamily = normalizeStemFamily(dominantStem);
 
         List<SegmentBlock> kept = new ArrayList<>();
         double removedDuration = 0.0;
@@ -736,10 +807,18 @@ public final class HlsStreamProxy {
                     b.segmentCount > 0 && b.segmentCount <= 20 && b.durationSec <= 60.0;
             boolean compactAdWindow =
                     b.segmentCount > 0 && b.segmentCount <= 16 && b.durationSec <= 45.0;
+            String blockHost = extractHostFromPrefix(b.hostPathPrefix);
+            boolean foreignHost =
+                    !dominantHost.isEmpty()
+                            && !blockHost.isEmpty()
+                            && !dominantHost.equals(blockHost);
             boolean foreignPrefix =
                     hasClearDominantPrefix
                             && !b.hostPathPrefix.isEmpty()
-                            && !dominantPrefix.equals(b.hostPathPrefix);
+                            && !dominantPrefix.equals(b.hostPathPrefix)
+                            && (foreignHost
+                                    || !dominantDirNorm.equals(
+                                            normalizeDirectorySignature(b.hostPathPrefix)));
             boolean flankedByDominant =
                     i > 0
                             && i < blocks.size() - 1
@@ -753,20 +832,27 @@ public final class HlsStreamProxy {
                             && !dominantKey.equals(keySignature(b.entryKeyLine));
             boolean stemDivergenceAd =
                     isLongVodFeature
-                            && compactAdWindow
+                            && b.segmentCount <= 8
+                            && b.durationSec <= 25.0
                             && flankedByDominant
                             && dominantStemDuration >= totalDuration * 0.65
                             && !dominantStem.isEmpty()
                             && !b.stemSignature.isEmpty()
                             && !dominantStem.equals(b.stemSignature)
+                            && !dominantStemFamily.equals(normalizeStemFamily(b.stemSignature))
                             && dominantStem.equals(blocks.get(i - 1).stemSignature)
                             && dominantStem.equals(blocks.get(i + 1).stemSignature);
-            boolean preRollForeignAd = i == 0 && isLongVodFeature && compactAdWindow && foreignPrefix;
+            boolean preRollForeignAd =
+                    i == 0 && isLongVodFeature && compactAdWindow && foreignPrefix;
+            boolean midRollForeignAd =
+                    i > 0
+                            && foreignPrefix
+                            && (foreignHost || (flankedByDominant && compactAdWindow));
             boolean likelyAd =
                     shortBlock
                             && (b.adUrlHint
                                     || b.explicitAdMarker
-                                    || (i > 0 && foreignPrefix)
+                                    || midRollForeignAd
                                     || preRollForeignAd
                                     || encryptionFlipAd
                                     || stemDivergenceAd);
@@ -938,6 +1024,28 @@ public final class HlsStreamProxy {
         }
     }
 
+    private static String extractHostFromPrefix(String hostPathPrefix) {
+        if (hostPathPrefix == null || hostPathPrefix.isEmpty()) return "";
+        int slash = hostPathPrefix.indexOf('/');
+        return slash > 0 ? hostPathPrefix.substring(0, slash) : hostPathPrefix;
+    }
+
+    private static final Pattern DIR_NUM_TOKEN_RE =
+            Pattern.compile("(?<=^|/|[a-zA-Z_-])\\d+(?=/|$)");
+    private static final Pattern DIGITS_RE = Pattern.compile("\\d+");
+
+    private static String normalizeDirectorySignature(String hostPathPrefix) {
+        if (hostPathPrefix == null || hostPathPrefix.isEmpty()) return "";
+        return DIR_NUM_TOKEN_RE.matcher(hostPathPrefix).replaceAll("#");
+    }
+
+    private static String normalizeStemFamily(String stemSig) {
+        if (stemSig == null || stemSig.isEmpty() || stemSig.startsWith("hex:")) {
+            return stemSig == null ? "" : stemSig;
+        }
+        return DIGITS_RE.matcher(stemSig).replaceAll("#");
+    }
+
     static boolean handle(
             String path,
             String method,
@@ -968,7 +1076,7 @@ public final class HlsStreamProxy {
             LocalProxy.simple(out, 404, "HLS target not found");
             return false;
         }
-        if ("/hls".equals(path)) {
+        if (isHlsPlaylistPath(path)) {
             return servePlaylist(session, targetUrl, method, out);
         }
         boolean raw = "1".equals(queryParams.get("raw"));
@@ -1033,7 +1141,10 @@ public final class HlsStreamProxy {
                         (resolved, isPlaylist, isRaw) -> {
                             int id = session.registerUrl(resolved);
                             return buildLocalUrl(
-                                    isPlaylist ? "/hls" : "/seg", session.id, id, isRaw);
+                                    isPlaylist ? "/hls.m3u8" : segmentRouteForUrl(resolved, isRaw),
+                                    session.id,
+                                    id,
+                                    isRaw);
                         },
                         statsOut);
         if (statsOut[0] != null && statsOut[0].hasStrippedAds()) {
@@ -1203,9 +1314,22 @@ public final class HlsStreamProxy {
                 int filled = 0;
                 int strippedOffset = 0;
                 if (!skipProbe) {
-                    probe = new byte[PROBE_LIMIT];
-                    filled = readFullyUpTo(upstream, probe, probe.length);
-                    strippedOffset = findTsSyncOffset(probe, filled);
+                    byte[] fastBuf = new byte[FAST_PROBE_LIMIT];
+                    int fastRead = readFullyUpTo(upstream, fastBuf, fastBuf.length);
+                    if (fastRead >= FAST_PROBE_LIMIT
+                            && looksLikeDisguisedImageHeader(fastBuf, fastRead)) {
+                        probe = new byte[PROBE_LIMIT];
+                        System.arraycopy(fastBuf, 0, probe, 0, fastRead);
+                        filled =
+                                fastRead
+                                        + readFullyUpTo(
+                                                upstream, probe, fastRead, PROBE_LIMIT - fastRead);
+                        strippedOffset = findTsSyncOffset(probe, filled);
+                    } else {
+                        probe = fastBuf;
+                        filled = fastRead;
+                        strippedOffset = findTsSyncOffset(probe, filled);
+                    }
                     ByteArrayInputStream prefixStream =
                             new ByteArrayInputStream(
                                     probe, strippedOffset, Math.max(0, filled - strippedOffset));
@@ -1316,9 +1440,14 @@ public final class HlsStreamProxy {
     }
 
     private static int readFullyUpTo(InputStream in, byte[] dst, int maxBytes) throws IOException {
+        return readFullyUpTo(in, dst, 0, maxBytes);
+    }
+
+    private static int readFullyUpTo(InputStream in, byte[] dst, int offset, int maxBytes)
+            throws IOException {
         int total = 0;
         while (total < maxBytes) {
-            int n = in.read(dst, total, maxBytes - total);
+            int n = in.read(dst, offset + total, maxBytes - total);
             if (n < 0) break;
             total += n;
         }

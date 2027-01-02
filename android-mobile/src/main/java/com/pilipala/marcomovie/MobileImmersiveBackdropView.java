@@ -30,6 +30,7 @@ final class MobileImmersiveBackdropView extends View {
     static final int SCRIM_NONE = 2;
 
     private static final long CROSSFADE_MS = MotionTokens.DURATION_STANDARD_MS;
+    private static final float DEPTH_OVERSCAN_SCALE = 1.075f;
 
     private long bindGeneration = 0L;
     private int displayMode = MODE_FULL_BLEED_PORTRAIT;
@@ -37,6 +38,18 @@ final class MobileImmersiveBackdropView extends View {
     private boolean darkTheme = true;
     private int canvasColor = 0xFF0A0B0E;
     private boolean reducedMotion = false;
+    private boolean depthParallaxEnabled = true;
+    private boolean parallaxRegistered = false;
+    private float depthNormX = 0f;
+    private float depthNormY = 0f;
+    private final float[] depthShiftTmp = new float[2];
+    private final MobileGravityParallax.Listener depthListener =
+            (nx, ny) -> {
+                if (reducedMotion || !depthParallaxEnabled) return;
+                depthNormX = nx;
+                depthNormY = ny;
+                invalidate();
+            };
 
     private Bitmap currentBitmap;
     private boolean currentIsLandscape;
@@ -118,9 +131,41 @@ final class MobileImmersiveBackdropView extends View {
             prevBitmap = null;
         }
         recomputeLayoutMetrics();
+        syncDepthParallaxRegistration();
         if (changed) {
             shadersDirty = true;
             invalidate();
+        }
+    }
+
+    void setDepthParallaxEnabled(boolean enabled) {
+        if (this.depthParallaxEnabled == enabled) return;
+        this.depthParallaxEnabled = enabled;
+        syncDepthParallaxRegistration();
+        invalidate();
+    }
+
+    private void syncDepthParallaxRegistration() {
+        boolean want =
+                depthParallaxEnabled
+                        && !reducedMotion
+                        && getWindowVisibility() == View.VISIBLE
+                        && UiCompat.isAttached(this);
+        if (want && !parallaxRegistered) {
+            try {
+                MobileGravityParallax.register(getContext(), depthListener);
+                parallaxRegistered = true;
+            } catch (Throwable ignored) {
+                parallaxRegistered = false;
+            }
+        } else if (!want && parallaxRegistered) {
+            parallaxRegistered = false;
+            depthNormX = 0f;
+            depthNormY = 0f;
+            try {
+                MobileGravityParallax.unregister(depthListener);
+            } catch (Throwable ignored) {
+            }
         }
     }
 
@@ -187,15 +232,33 @@ final class MobileImmersiveBackdropView extends View {
             boolean isLandscape,
             boolean preferLandscape,
             int slotWidthPx) {
+        return canAcceptArtwork(generation, bmp, isLandscape, preferLandscape, slotWidthPx, false);
+    }
+
+    boolean canAcceptArtwork(
+            long generation,
+            Bitmap bmp,
+            boolean isLandscape,
+            boolean preferLandscape,
+            int slotWidthPx,
+            boolean newIsTextless) {
         if (generation != bindGeneration) return false;
         if (bmp == null || bmp.isRecycled()) return false;
+        if (newIsTextless
+                && !preferLandscape
+                && !isLandscape
+                && bmp.getWidth() >= 480
+                && bmp.getHeight() >= 640) {
+            return true;
+        }
         int curW = 0;
         int curH = 0;
         if (currentBitmap != null && !currentBitmap.isRecycled()) {
             curW = currentBitmap.getWidth();
             curH = currentBitmap.getHeight();
         }
-        int effectiveSlotW = slotWidthPx > 0 ? slotWidthPx : Math.max(getWidth(), getMeasuredWidth());
+        int effectiveSlotW =
+                slotWidthPx > 0 ? slotWidthPx : Math.max(getWidth(), getMeasuredWidth());
         return shouldAcceptArtworkReplacement(
                 curW,
                 curH,
@@ -255,6 +318,30 @@ final class MobileImmersiveBackdropView extends View {
         return recommendedTextRightClearancePx;
     }
 
+    Bitmap getCurrentBitmap() {
+        return (currentBitmap != null && !currentBitmap.isRecycled()) ? currentBitmap : null;
+    }
+
+    boolean isCurrentLandscape() {
+        return currentIsLandscape;
+    }
+
+    int getDominantColor() {
+        return dominantColor;
+    }
+
+    int getSecondaryColor() {
+        return secondaryColor;
+    }
+
+    int getBottomEdgeColor() {
+        return bottomEdgeColor;
+    }
+
+    float getHighKeyFactor() {
+        return highKeyFactor;
+    }
+
     /**
      * Pure-JVM helper determining whether wide portrait ambient extension should activate for a
      * given mode and artwork orientation.
@@ -290,12 +377,13 @@ final class MobileImmersiveBackdropView extends View {
             return 0;
         }
         float ar = hasBitmap ? Math.max(0.50f, Math.min(0.95f, bmpW / (float) bmpH)) : 0.67f;
-        float targetH = viewHeightPx * 0.96f;
-        float targetW = Math.min(viewWidthPx * 0.46f, targetH * ar);
-        float rightMargin = viewWidthPx * 0.035f;
-        float safeBuffer = viewWidthPx * 0.03f;
+        boolean compactWide = (viewWidthPx / (float) Math.max(1, viewHeightPx)) < 1.55f;
+        float maxW = viewWidthPx * (compactWide ? 0.54f : 0.46f);
+        float targetW = Math.min(maxW, viewHeightPx * ar);
+        float rightMargin = viewWidthPx * (compactWide ? 0.02f : 0.035f);
+        float safeBuffer = viewWidthPx * 0.025f;
         int clearance = Math.round(targetW + rightMargin + safeBuffer);
-        return Math.min(Math.round(viewWidthPx * 0.54f), Math.max(0, clearance));
+        return Math.min(Math.round(viewWidthPx * 0.56f), Math.max(0, clearance));
     }
 
     private void recomputeLayoutMetrics() {
@@ -318,7 +406,28 @@ final class MobileImmersiveBackdropView extends View {
     }
 
     @Override
+    protected void onAttachedToWindow() {
+        super.onAttachedToWindow();
+        syncDepthParallaxRegistration();
+    }
+
+    @Override
+    protected void onWindowVisibilityChanged(int visibility) {
+        super.onWindowVisibilityChanged(visibility);
+        syncDepthParallaxRegistration();
+    }
+
+    @Override
     protected void onDetachedFromWindow() {
+        if (parallaxRegistered) {
+            parallaxRegistered = false;
+            try {
+                MobileGravityParallax.unregister(depthListener);
+            } catch (Throwable ignored) {
+            }
+        }
+        depthNormX = 0f;
+        depthNormY = 0f;
         prevBitmap = null;
         fadeProgress = 1f;
         super.onDetachedFromWindow();
@@ -382,7 +491,7 @@ final class MobileImmersiveBackdropView extends View {
             computePortraitPlacementRect(
                     w, h, currentBitmap, displayMode == MODE_TABLETOP_TOP_MEDIA, posterRect);
             float pW = Math.max(1f, posterRect.width());
-            float leftBand = Math.max(12f, pW * 0.30f);
+            float leftBand = Math.max(14f, pW * 0.36f);
             float rightBand = Math.max(10f, pW * 0.18f);
             leftFeatherRect.set(
                     posterRect.left - 2f,
@@ -425,12 +534,13 @@ final class MobileImmersiveBackdropView extends View {
                             Shader.TileMode.CLAMP));
         }
 
-        // Smoothstep bottom dissolve into page canvasColor (zero banding / zero hard seam).
+        // Smooth 7-stop bottom edge-color diffusion into canvasOpaque (starting at 58% so zero
+        // horizontal cut line can ever form at y = h).
         int bottomStartY =
-                Math.round(h * (displayMode == MODE_FULL_BLEED_PORTRAIT ? 0.46f : 0.52f));
+                Math.round(h * (displayMode == MODE_FULL_BLEED_PORTRAIT ? 0.58f : 0.64f));
         int botTone =
                 MobileTheme.blend(
-                        canvasOpaque, bottomEdgeColor | 0xFF000000, darkTheme ? 0.25f : 0.08f);
+                        canvasOpaque, bottomEdgeColor | 0xFF000000, darkTheme ? 0.36f : 0.20f);
         bottomDissolvePaint.setShader(
                 new LinearGradient(
                         0f,
@@ -439,13 +549,14 @@ final class MobileImmersiveBackdropView extends View {
                         h,
                         new int[] {
                             MobileTheme.withAlpha(botTone, 0x00),
-                            MobileTheme.withAlpha(botTone, 0x22),
-                            MobileTheme.withAlpha(botTone, 0x62),
-                            MobileTheme.withAlpha(canvasOpaque, 0xB4),
-                            MobileTheme.withAlpha(canvasOpaque, 0xEA),
+                            MobileTheme.withAlpha(botTone, 0x14),
+                            MobileTheme.withAlpha(botTone, 0x3E),
+                            MobileTheme.withAlpha(canvasOpaque, 0x7A),
+                            MobileTheme.withAlpha(canvasOpaque, 0xBD),
+                            MobileTheme.withAlpha(canvasOpaque, 0xEB),
                             MobileTheme.withAlpha(canvasOpaque, 0xFF)
                         },
-                        new float[] {0f, 0.22f, 0.46f, 0.72f, 0.90f, 1f},
+                        new float[] {0f, 0.20f, 0.42f, 0.64f, 0.82f, 0.93f, 1f},
                         Shader.TileMode.CLAMP));
 
         // Top status-bar / safe-area vignette.
@@ -486,24 +597,31 @@ final class MobileImmersiveBackdropView extends View {
                             new float[] {0f, 0.36f, 0.68f, 1f},
                             Shader.TileMode.CLAMP));
         } else if (scrimMode == SCRIM_BOTTOM_CENTER) {
-            float strength = Math.max(0.56f, Math.min(0.86f, 0.60f + 0.22f * highKeyFactor));
-            int a0 = Math.round(strength * 0.24f * 255f);
-            int a1 = Math.round(strength * 0.68f * 255f);
-            int a2 = Math.round(strength * 255f);
-            int scrimBase = 0xFF07090E;
+            float strength =
+                    darkTheme
+                            ? Math.max(0.42f, Math.min(0.74f, 0.46f + 0.20f * highKeyFactor))
+                            : Math.max(0.18f, Math.min(0.36f, 0.20f + 0.14f * highKeyFactor));
+            int a0 = Math.round(strength * 0.22f * 255f);
+            int a1 = Math.round(strength * 0.58f * 255f);
+            int a2 = Math.round(strength * 0.30f * 255f);
+            int scrimBase =
+                    darkTheme
+                            ? MobileTheme.blend(0xFF07090E, bottomEdgeColor | 0xFF000000, 0.22f)
+                            : MobileTheme.blend(canvasOpaque, 0xFF1E2430, 0.32f);
             scrimPaint.setShader(
                     new LinearGradient(
                             0f,
-                            h * 0.34f,
+                            h * 0.36f,
                             0f,
                             h,
                             new int[] {
-                                0x0007090E,
+                                MobileTheme.withAlpha(scrimBase, 0x00),
                                 MobileTheme.withAlpha(scrimBase, a0),
                                 MobileTheme.withAlpha(scrimBase, a1),
-                                MobileTheme.withAlpha(scrimBase, a2)
+                                MobileTheme.withAlpha(scrimBase, a2),
+                                MobileTheme.withAlpha(scrimBase, 0x00)
                             },
-                            new float[] {0f, 0.28f, 0.66f, 1f},
+                            new float[] {0f, 0.26f, 0.58f, 0.84f, 1f},
                             Shader.TileMode.CLAMP));
         } else {
             scrimPaint.setShader(null);
@@ -516,19 +634,21 @@ final class MobileImmersiveBackdropView extends View {
         if (bmp != null && !bmp.isRecycled() && bmp.getWidth() > 0 && bmp.getHeight() > 0) {
             ar = Math.max(0.45f, Math.min(1.05f, bmp.getWidth() / (float) bmp.getHeight()));
         }
-        float maxW = centerHorizontally ? (w * 0.62f) : (w * 0.46f);
-        float pH = h * 0.96f;
+        boolean compactWide = !centerHorizontally && (w / (float) Math.max(1, h)) < 1.55f;
+        float maxW = centerHorizontally ? (w * 0.62f) : (w * (compactWide ? 0.54f : 0.46f));
+        float pH = h;
         float pW = pH * ar;
+        float top = 0f;
         if (pW > maxW) {
             pW = maxW;
             pH = pW / ar;
+            top = Math.max(0f, (h - pH) * 0.35f);
         }
-        float top = Math.max(0f, (h - pH) * 0.5f);
         float left;
         if (centerHorizontally) {
             left = (w - pW) * 0.5f;
         } else {
-            float rightMargin = w * 0.035f;
+            float rightMargin = w * (compactWide ? 0.02f : 0.035f);
             left = Math.max(0f, w - rightMargin - pW);
         }
         out.set(left, top, left + pW, top + pH);
@@ -602,14 +722,37 @@ final class MobileImmersiveBackdropView extends View {
 
     private void drawBitmapLayer(Canvas canvas, int w, int h, boolean ambientExtMode) {
         float verticalBias = (displayMode == MODE_FULL_BLEED_PORTRAIT) ? 0.22f : 0.18f;
+        boolean applyDepth = depthParallaxEnabled && !reducedMotion;
+        float density = 2.0f;
+        try {
+            if (getResources() != null && getResources().getDisplayMetrics() != null) {
+                density = Math.max(1f, getResources().getDisplayMetrics().density);
+            }
+        } catch (Throwable ignored) {
+        }
+        float depthDx = 0f;
+        float depthDy = 0f;
+        if (applyDepth) {
+            // Opposite direction from foreground Artistic Title for crisp 2-plane 3D spatial depth
+            MobileGravityParallax.computeParallaxShift(
+                    depthNormX,
+                    depthNormY,
+                    -(ambientExtMode ? 8.0f : 14.0f) * density,
+                    -(ambientExtMode ? 5.0f : 9.5f) * density,
+                    depthShiftTmp);
+            depthDx = depthShiftTmp[0];
+            depthDy = depthShiftTmp[1];
+        }
 
         if (prevBitmap != null && !prevBitmap.isRecycled() && fadeProgress < 1f) {
             prevBitmapPaint.setAlpha(255);
             if (ambientExtMode && !prevIsLandscape) {
                 computePortraitPlacementRect(
                         w, h, prevBitmap, displayMode == MODE_TABLETOP_TOP_MEDIA, prevDrawRect);
+                if (applyDepth) prevDrawRect.offset(depthDx, depthDy);
             } else {
                 computeCenterCropRect(w, h, prevBitmap, verticalBias, prevDrawRect);
+                if (applyDepth) applyOverscanDepthOffset(prevDrawRect, w, h, depthDx, depthDy);
             }
             canvas.drawBitmap(prevBitmap, null, prevDrawRect, prevBitmapPaint);
         }
@@ -617,11 +760,30 @@ final class MobileImmersiveBackdropView extends View {
         if (currentBitmap != null && !currentBitmap.isRecycled()) {
             bitmapPaint.setAlpha(Math.max(0, Math.min(255, Math.round(fadeProgress * 255f))));
             if (ambientExtMode) {
-                canvas.drawBitmap(currentBitmap, null, posterRect, bitmapPaint);
+                drawRect.set(posterRect);
+                if (applyDepth) drawRect.offset(depthDx, depthDy);
+                canvas.drawBitmap(currentBitmap, null, drawRect, bitmapPaint);
             } else {
                 computeCenterCropRect(w, h, currentBitmap, verticalBias, drawRect);
+                if (applyDepth) applyOverscanDepthOffset(drawRect, w, h, depthDx, depthDy);
                 canvas.drawBitmap(currentBitmap, null, drawRect, bitmapPaint);
             }
         }
+    }
+
+    private static void applyOverscanDepthOffset(
+            RectF rect, int viewW, int viewH, float dx, float dy) {
+        float cx = rect.centerX();
+        float cy = rect.centerY();
+        float halfW = rect.width() * DEPTH_OVERSCAN_SCALE * 0.5f;
+        float halfH = rect.height() * DEPTH_OVERSCAN_SCALE * 0.5f;
+        rect.set(cx - halfW, cy - halfH, cx + halfW, cy + halfH);
+        float maxPadL = Math.max(0f, -rect.left);
+        float maxPadR = Math.max(0f, rect.right - viewW);
+        float maxPadT = Math.max(0f, -rect.top);
+        float maxPadB = Math.max(0f, rect.bottom - viewH);
+        float safeDx = Math.max(-maxPadR, Math.min(maxPadL, dx));
+        float safeDy = Math.max(-maxPadB, Math.min(maxPadT, dy));
+        rect.offset(safeDx, safeDy);
     }
 }

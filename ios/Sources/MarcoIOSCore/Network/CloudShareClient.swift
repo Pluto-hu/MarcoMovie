@@ -1518,78 +1518,6 @@ public final class CloudShareClient: @unchecked Sendable {
         return ""
     }
 
-    @discardableResult
-    private func cleanOldestUcTempFiles(
-        tempDirFid: String,
-        cookies: inout [String: String],
-        maxDeleteCount: Int = 20
-    ) async -> Int {
-        guard let listUrl = try? buildUrl(
-            base: ucApiBaseUrl,
-            path: "/1/clouddrive/file/sort",
-            query: [
-                "pdir_fid": tempDirFid,
-                "_page": "1",
-                "_size": "100",
-                "_fetch_total": "1",
-                "_fetch_sub_dirs": "0",
-                "_sort": "updated_at:asc",
-                "pr": "UCBrowser",
-                "fr": "pc",
-            ]
-        ) else {
-            return 0
-        }
-        let baseHeaders: [String: String] = [
-            "User-Agent": Self.ucMediaUA,
-            "Referer": "https://drive.uc.cn/",
-            "Origin": "https://drive.uc.cn",
-            "Accept": "application/json",
-            "Cookie": Self.formatCookieMap(cookies),
-        ]
-        guard let (listObj, listHttp) = try? await sendJsonRequest(
-            url: listUrl,
-            method: "GET",
-            headers: baseHeaders,
-            driveKey: "uc"
-        ) else {
-            return 0
-        }
-        for (k, v) in Self.extractSetCookies(from: listHttp) where (k == "__pus" || k == "__puus") && !v.isEmpty {
-            cookies[k] = v
-        }
-        let rows = ((listObj["data"] as? [String: Any])?["list"] as? [[String: Any]]) ?? []
-        let candidateFids = rows.compactMap { row -> String? in
-            let fid = Self.str(row["fid"])
-            return fid.isEmpty ? nil : fid
-        }.prefix(max(1, maxDeleteCount))
-        let fidsToDelete = Array(candidateFids)
-        guard !fidsToDelete.isEmpty,
-              let deleteUrl = try? buildUrl(
-                  base: ucApiBaseUrl,
-                  path: "/1/clouddrive/file/delete",
-                  query: ["pr": "UCBrowser", "fr": "pc"]
-              )
-        else {
-            return 0
-        }
-        _ = try? await sendJsonRequest(
-            url: deleteUrl,
-            method: "POST",
-            headers: baseHeaders.merging([
-                "Content-Type": "application/json",
-                "Cookie": Self.formatCookieMap(cookies),
-            ]) { _, new in new },
-            jsonBody: [
-                "action_type": 2,
-                "filelist": fidsToDelete,
-                "exclude_fids": [],
-            ],
-            driveKey: "uc"
-        )
-        return fidsToDelete.count
-    }
-
     private enum UcSaveAttemptOutcome {
         case saved(String)
         case quotaExceeded
@@ -1695,43 +1623,29 @@ public final class CloudShareClient: @unchecked Sendable {
         ctx: UcShareContext,
         cookies: inout [String: String]
     ) async throws -> String {
-        var (tempDirFid, fromCache) = try await ensureUcTempDirectory(cookies: &cookies)
-        var retriedTempDir = false
-        var cleanedQuotaOnce = false
-
-        while true {
-            do {
-                switch try await attemptUcSaveFileToTemp(
-                    file: file,
-                    ctx: ctx,
-                    toPdirFid: tempDirFid,
-                    cookies: &cookies
-                ) {
-                case .saved(let savedFid):
-                    return savedFid
-                case .quotaExceeded:
-                    if !cleanedQuotaOnce {
-                        cleanedQuotaOnce = true
-                        let deleted = await cleanOldestUcTempFiles(tempDirFid: tempDirFid, cookies: &cookies)
-                        if deleted > 0 {
-                            continue
-                        }
-                    }
-                    throw MarcoError.networkFailure("UC 网盘空间不足，请清理 0000temp 目录后重试")
-                }
-            } catch {
-                if Self.isFatalAuthOrCancellation(error) { throw error }
-                if fromCache && !retriedTempDir {
-                    retriedTempDir = true
-                    fromCache = false
-                    invalidateUcTempDirCache(cookies: cookies)
-                    let refreshed = try await ensureUcTempDirectory(cookies: &cookies)
-                    tempDirFid = refreshed.fid
-                    continue
-                }
-                throw error
-            }
+        let (tempDirFid, fromCache) = try await ensureUcTempDirectory(cookies: &cookies)
+        let outcome: UcSaveAttemptOutcome
+        do {
+            outcome = try await attemptUcSaveFileToTemp(
+                file: file, ctx: ctx, toPdirFid: tempDirFid, cookies: &cookies
+            )
+        } catch {
+            guard fromCache, !Self.isFatalAuthOrCancellation(error) else { throw error }
+            try Task.checkCancellation()
+            invalidateUcTempDirCache(cookies: cookies)
+            let (freshDir, _) = try await ensureUcTempDirectory(cookies: &cookies)
+            // An ambiguous save failure is not permission to save again to the same folder.
+            guard freshDir != tempDirFid else { throw error }
+            try Task.checkCancellation()
+            outcome = try await attemptUcSaveFileToTemp(
+                file: file, ctx: ctx, toPdirFid: freshDir, cookies: &cookies
+            )
         }
+        // A shared folder can contain user files and other episodes still downloading.
+        guard case .saved(let fid) = outcome else {
+            throw MarcoError.storageError("UC 网盘空间不足，请清理空间后重试")
+        }
+        return fid
     }
 
     private func refreshUcTvTokenInternal(
@@ -1895,33 +1809,33 @@ public final class CloudShareClient: @unchecked Sendable {
         throw MarcoError.networkFailure("UC TV 文件接口重试失败")
     }
 
-    private static func extractUcTvDownloadUrl(from payload: [String: Any]) -> URL? {
-        if let dataObj = payload["data"] as? [String: Any] {
-            if let direct = validMediaUrl(str(dataObj["download_url"] ?? dataObj["url"])) {
-                return direct
-            }
-            if let list = dataObj["list"] as? [[String: Any]], let first = list.first,
-               let direct = validMediaUrl(str(first["download_url"] ?? first["url"]))
-            {
-                return direct
+    /// UC returns a direct row, a data array, or data.list depending on the endpoint.
+    /// Never accept an unrelated file just because it appears first.
+    static func ucDownloadURL(from payload: [String: Any], fid: String, size: Int64) -> URL? {
+        let data = payload["data"] as? [String: Any] ?? payload
+        let rows = (payload["data"] as? [[String: Any]]) ?? (data["list"] as? [[String: Any]]) ?? [data]
+        for row in rows where (row["available"] as? Bool) != false {
+            // A single direct response may omit its identity. In a batch the
+            // identity is necessary even when several files have the same size.
+            if rows.count > 1 && str(row["fid"]) != fid { continue }
+            guard !isUcDecoyDownloadRow(row, expectedFid: fid, expectedSize: size) else { continue }
+            for key in ["download_url", "url"] {
+                if let url = validMediaUrl(str(row[key])) { return url }
             }
         }
-        if let dataArr = payload["data"] as? [[String: Any]], let first = dataArr.first,
-           let direct = validMediaUrl(str(first["download_url"] ?? first["url"]))
-        {
-            return direct
-        }
-        return validMediaUrl(str(payload["download_url"]))
+        return nil
     }
 
-    private static func extractUcTvBestStreamingVariant(from payload: [String: Any]) -> (url: URL, badge: String)? {
+    static func extractUcTvBestStreamingVariant(from payload: [String: Any]) -> (url: URL, badge: String)? {
         guard let dataObj = payload["data"] as? [String: Any] else { return nil }
         let rankMap: [String: Int] = ["4k": 6, "2k": 5, "super": 4, "high": 3, "low": 2, "normal": 1]
         let badgeMap: [String: String] = ["4k": "4K HDR", "2k": "2K", "super": "1080P", "high": "720P", "low": "标清", "normal": "流畅"]
 
-        let rawRows: [[String: Any]] = (dataObj["video_info"] as? [[String: Any]])
-            ?? (dataObj["video_list"] as? [[String: Any]])
-            ?? []
+        var rawRows: [[String: Any]] = []
+        for key in ["video_info", "video_list", "list"] {
+            if let rows = dataObj[key] as? [[String: Any]] { rawRows.append(contentsOf: rows) }
+        }
+        if dataObj["video_info"] is [String: Any] { rawRows.append(dataObj) }
         var variants: [(rank: Int, height: Int, size: Int64, badge: String, url: URL)] = []
         for row in rawRows {
             if (row["available"] as? Bool) == false { continue }
@@ -1951,8 +1865,10 @@ public final class CloudShareClient: @unchecked Sendable {
         forceConfigRefresh: Bool
     ) async throws {
         guard forceConfigRefresh || cookies["__puus"] == nil else { return }
-        if forceConfigRefresh && cookies["__pus"] != nil {
-            cookies.removeValue(forKey: "__puus")
+        // Ask for a rotation without discarding the working token if config returns no Set-Cookie.
+        var configCookies = cookies
+        if forceConfigRefresh && configCookies["__pus"] != nil {
+            configCookies.removeValue(forKey: "__puus")
         }
         let cfgUrl = try buildUrl(
             base: ucApiBaseUrl,
@@ -1967,7 +1883,7 @@ public final class CloudShareClient: @unchecked Sendable {
                 "Referer": "https://drive.uc.cn/",
                 "Origin": "https://drive.uc.cn",
                 "Accept": "application/json",
-                "Cookie": Self.formatCookieMap(cookies),
+                "Cookie": Self.formatCookieMap(configCookies),
             ],
             driveKey: "uc"
         )
@@ -1982,7 +1898,8 @@ public final class CloudShareClient: @unchecked Sendable {
         ctx: UcShareContext,
         ucDual initialDual: NetdiskService.UcDualCredential,
         storage: IOSStorageManager?,
-        allowStreamingFallback: Bool
+        allowStreamingFallback: Bool,
+        onSaved: ((String, [String: String]) -> Void)? = nil
     ) async throws -> (url: URL, headers: [String: String], kernelLabel: String, badge: String)? {
         var ucDual = initialDual
         var cookies = NetdiskSessionValidator.parseCookiePairs(ucDual.pcCookie)
@@ -1992,6 +1909,7 @@ public final class CloudShareClient: @unchecked Sendable {
         try await refreshUcPcCookiesIfNeeded(cookies: &cookies, forceConfigRefresh: false)
         let savedFid = try await saveUcFileToTempWithRecovery(file: file, ctx: ctx, cookies: &cookies)
 
+        onSaved?(savedFid, cookies)
         let tvHeaders = ["User-Agent": NetdiskService.ucTvUserAgent]
         do {
             let dlObj = try await requestUcTvFile(
@@ -2000,7 +1918,7 @@ public final class CloudShareClient: @unchecked Sendable {
                 ucDual: &ucDual,
                 storage: storage
             )
-            if let dlUrl = Self.extractUcTvDownloadUrl(from: dlObj) {
+            if let dlUrl = Self.ucDownloadURL(from: dlObj, fid: savedFid, size: file.size) {
                 let badge = NetdiskShareResolver.inferResolutionBadge(from: file.fileName, fallbackQuality: "auto")
                 return (
                     url: dlUrl,
@@ -2045,7 +1963,7 @@ public final class CloudShareClient: @unchecked Sendable {
             }
         }
         let ctx = try await listUcShareInternal(
-            shareUrl: descriptor.normalizedShareUrl,
+            shareUrl: rawUrl,
             cookieProvider: effectiveCookieProvider
         )
         let selected = Self.selectPlaybackFile(
@@ -2054,8 +1972,9 @@ public final class CloudShareClient: @unchecked Sendable {
             rawUrl: rawUrl
         )
 
-        guard let file = selected else {
-            throw MarcoError.networkFailure("原 UC 分享中已找不到此视频")
+        guard let file = selected,
+              descriptor.fid.isEmpty || descriptor.fid == file.fid || descriptor.fid == file.shareFidToken else {
+            throw MarcoError.networkFailure("原 UC 分享中已找不到此视频，请重新选集")
         }
         guard !file.shareFidToken.isEmpty else {
             throw MarcoError.networkFailure("UC 分享缺少文件访问凭据")
@@ -2064,6 +1983,8 @@ public final class CloudShareClient: @unchecked Sendable {
         let rawCred = storage?.netdiskCredential(for: "uc") ?? ""
         let ucDual = NetdiskService.parseUcDualCredential(rawCred)
 
+        var transferred: (fid: String, cookies: [String: String])?
+        var quotaError: MarcoError?
         // 0. UC Dual-Mode TV OpenAPI acceleration (PC cookie transfer to 0000temp + TV OpenAPI free original speed)
         if ucDual.hasPcCookie && ucDual.hasTvToken {
             do {
@@ -2072,7 +1993,8 @@ public final class CloudShareClient: @unchecked Sendable {
                     ctx: ctx,
                     ucDual: ucDual,
                     storage: storage,
-                    allowStreamingFallback: true
+                    allowStreamingFallback: true,
+                    onSaved: { transferred = ($0, $1) }
                 ) {
                     return ResolvedPlayback(
                         originalUrl: tvResult.url.absoluteString,
@@ -2087,8 +2009,11 @@ public final class CloudShareClient: @unchecked Sendable {
                 }
             } catch is CancellationError {
                 throw CancellationError()
+            } catch let failure as MarcoError {
+                // A share URL may still work without saving the file.
+                if case .storageError = failure { quotaError = failure }
             } catch {
-                // Gracefully fall through to guest fast-download -> PC cookie download -> PC transcode
+                try Task.checkCancellation()
             }
         }
 
@@ -2103,6 +2028,19 @@ public final class CloudShareClient: @unchecked Sendable {
             "stoken": ctx.stoken,
             "fids_token": [file.shareFidToken],
         ]
+
+        // A TV failure doesn't invalidate a successful save. Reuse that owned file
+        // before falling back to the more restricted share endpoints.
+        if let owned = transferred {
+            do {
+                return try await resolveAuthenticatedUcMedia(
+                    file: file, ctx: ctx, initialCookies: owned.cookies, ownedFid: owned.fid
+                )
+            } catch {
+                try Task.checkCancellation()
+                if error is CancellationError { throw error }
+            }
+        }
 
         // 1. Guest fast-download first (no login required!)
         var guestError: Error?
@@ -2122,10 +2060,7 @@ public final class CloudShareClient: @unchecked Sendable {
             let code = Self.optInt(respObj["code"])
             let status = Self.optInt(respObj["status"])
             if (code == nil || code == 0) && (status == nil || status == 200),
-               let dataArr = respObj["data"] as? [[String: Any]],
-               let row = dataArr.first,
-               !Self.isUcDecoyDownloadRow(row, expectedFid: file.fid, expectedSize: file.size),
-               let mediaUrl = Self.validMediaUrl(Self.str(row["download_url"]))
+               let mediaUrl = Self.ucDownloadURL(from: respObj, fid: file.fid, size: file.size)
             {
                 var headers: [String: String] = [
                     "User-Agent": Self.ucMediaUA,
@@ -2154,7 +2089,7 @@ public final class CloudShareClient: @unchecked Sendable {
 
         // 2. Authenticated fallback: refresh __puus via /1/clouddrive/config then download or transcode
         let cleanCred = NetdiskSessionValidator.extractCookieHeader(driveKey: "uc", credential: rawCred)
-        var cookies = NetdiskSessionValidator.parseCookiePairs(cleanCred).filter { $0.key == "__pus" || $0.key == "__puus" }
+        let cookies = NetdiskSessionValidator.parseCookiePairs(cleanCred).filter { $0.key == "__pus" || $0.key == "__puus" }
         guard !cookies.isEmpty else {
             if let guestError = guestError {
                 throw MarcoError.netdiskAuthRequired(
@@ -2167,8 +2102,81 @@ public final class CloudShareClient: @unchecked Sendable {
                 message: "此 UC 视频需要已登录账号，请在「设置 -> 4K 网盘账号」登录优汐（UC 网盘）"
             )
         }
-        try await refreshUcPcCookiesIfNeeded(cookies: &cookies, forceConfigRefresh: true)
+        do {
+            return try await resolveAuthenticatedUcMedia(file: file, ctx: ctx, initialCookies: cookies)
+        } catch MarcoError.netdiskSessionExpired where cookies["__pus"] != nil && cookies["__puus"] != nil {
+            // Concurrent episodes must not rotate each other's valid PC session.
+            try Task.checkCancellation()
+            var refreshed = cookies
+            try await refreshUcPcCookiesIfNeeded(cookies: &refreshed, forceConfigRefresh: true)
+            guard refreshed != cookies else {
+                throw MarcoError.netdiskSessionExpired(driveKey: "uc", message: "UC 网盘授权已过期，请重新登录")
+            }
+            return try await resolveAuthenticatedUcMedia(file: file, ctx: ctx, initialCookies: refreshed)
+        } catch {
+            if Self.isFatalAuthOrCancellation(error) { throw error }
+            if let quotaError = quotaError { throw quotaError }
+            throw error
+        }
+    }
 
+    /// Explicit per-episode retry only. Never run cleanup, repeat a save automatically
+    /// or select another episode if the original disappeared from the share.
+    public func resolveUcTransferredDownload(rawUrl: String, credential: String) async throws -> DownloadResolvedStream {
+        let descriptor = try parseUcDescriptor(rawUrl)
+        let cookie = NetdiskSessionValidator.extractCookieHeader(driveKey: "uc", credential: credential)
+        var cookies = NetdiskSessionValidator.parseCookiePairs(cookie).filter { $0.key == "__pus" || $0.key == "__puus" }
+        guard !cookies.isEmpty else {
+            throw MarcoError.netdiskAuthRequired(driveKey: "uc", message: "请先登录 UC 网盘账号")
+        }
+        let ctx = try await listUcShareInternal(shareUrl: rawUrl, cookieProvider: { _ in credential })
+        guard let file = ctx.result.files.first(where: { $0.fid == descriptor.fid || $0.shareFidToken == descriptor.fid }),
+              !descriptor.fid.isEmpty, !file.shareFidToken.isEmpty else {
+            throw MarcoError.networkFailure("原 UC 分享中找不到该集，请重新选集")
+        }
+        try Task.checkCancellation()
+        try await refreshUcPcCookiesIfNeeded(cookies: &cookies, forceConfigRefresh: false)
+        let (directory, _) = try await ensureUcTempDirectory(cookies: &cookies)
+        try Task.checkCancellation()
+        let result = try await attemptUcSaveFileToTemp(file: file, ctx: ctx, toPdirFid: directory, cookies: &cookies)
+        guard case .saved(let fid) = result else {
+            throw MarcoError.networkFailure("UC 网盘空间不足，请清理空间后重试")
+        }
+        try Task.checkCancellation()
+        let media = try await resolveAuthenticatedUcMedia(file: file, ctx: ctx, initialCookies: cookies, ownedFid: fid)
+        let policy = NetdiskHeaderPolicy(
+            originUrl: URL(string: "https://drive.uc.cn/")!,
+            baseHeaders: media.headers,
+            cookieDomains: NetdiskProvider.uc.trustedDomains,
+            defaultUserAgent: Self.ucMediaUA
+        )
+        return DownloadResolvedStream(url: media.playableUrl.absoluteString, headers: policy.headers(for: media.playableUrl))
+    }
+
+    private func resolveAuthenticatedUcMedia(
+        file: CloudShareFileEntry,
+        ctx: UcShareContext,
+        initialCookies: [String: String],
+        ownedFid: String? = nil
+    ) async throws -> ResolvedPlayback {
+        var cookies = initialCookies
+        try await refreshUcPcCookiesIfNeeded(cookies: &cookies, forceConfigRefresh: false)
+        let targetFid = ownedFid ?? file.fid
+        var query = ["fr": "pc", "pr": "UCBrowser"]
+        var payload: [String: Any] = ["fids": [targetFid]]
+        var playPayload: [String: Any] = [
+            "fid": targetFid, "resolutions": "normal,low,high,super,2k,4k", "supports": "fmp4,m3u8"
+        ]
+        if ownedFid == nil {
+            query["entry"] = "ft"
+            payload["pwd_id"] = ctx.pwdId
+            payload["stoken"] = ctx.stoken
+            payload["fids_token"] = [file.shareFidToken]
+            playPayload["pwd_id"] = ctx.pwdId
+            playPayload["stoken"] = ctx.stoken
+            playPayload["share_fid_token"] = file.shareFidToken
+        }
+        let dlUrl = try buildUrl(base: ucApiBaseUrl, path: "/1/clouddrive/file/download", query: query)
         var authDownloadError: Error?
         do {
             let (authObj, authHttp) = try await sendJsonRequest(
@@ -2190,10 +2198,7 @@ public final class CloudShareClient: @unchecked Sendable {
             for (k, v) in Self.extractSetCookies(from: authHttp) where (k == "__pus" || k == "__puus") && !v.isEmpty {
                 cookies[k] = v
             }
-            if let dataArr = authObj["data"] as? [[String: Any]],
-               let row = dataArr.first,
-               !Self.isUcDecoyDownloadRow(row, expectedFid: file.fid, expectedSize: file.size),
-               let mediaUrl = Self.validMediaUrl(Self.str(row["download_url"]))
+            if let mediaUrl = Self.ucDownloadURL(from: authObj, fid: targetFid, size: file.size)
             {
                 let accountCookie = Self.formatCookieMap(cookies)
                 let badge = NetdiskShareResolver.inferResolutionBadge(from: file.fileName, fallbackQuality: "auto")
@@ -2236,62 +2241,40 @@ public final class CloudShareClient: @unchecked Sendable {
                     "Content-Type": "application/json",
                     "Cookie": Self.formatCookieMap(cookies),
                 ],
-                jsonBody: [
-                    "fid": file.fid,
-                    "pwd_id": ctx.pwdId,
-                    "stoken": ctx.stoken,
-                    "share_fid_token": file.shareFidToken,
-                    "resolutions": "normal,low,high,super,2k,4k",
-                    "supports": "fmp4,m3u8",
-                ],
+                jsonBody: playPayload,
                 driveKey: "uc"
             )
             try checkUcPayload(playObj)
             for (k, v) in Self.extractSetCookies(from: playHttp) where (k == "__pus" || k == "__puus") && !v.isEmpty {
                 cookies[k] = v
             }
-            if let dataObj = playObj["data"] as? [String: Any],
-               let list = dataObj["video_list"] as? [[String: Any]]
-            {
-                let rankMap: [String: Int] = ["4k": 6, "2k": 5, "super": 4, "high": 3, "low": 2, "normal": 1]
-                let badgeMap: [String: String] = ["4k": "4K HDR", "2k": "2K", "super": "1080P", "high": "720P", "low": "标清", "normal": "流畅"]
-                var variants: [(rank: Int, badge: String, url: URL)] = []
-                for choice in list {
-                    if (choice["available"] as? Bool) == false { continue }
-                    guard let vInfo = choice["video_info"] as? [String: Any] else { continue }
-                    if (vInfo["available"] as? Bool) == false { continue }
-                    guard let streamUrl = Self.validMediaUrl(Self.str(vInfo["url"])) else { continue }
-                    let res = Self.str(choice["resolution"]).lowercased()
-                    let height = Self.intVal(vInfo["height"])
-                    let rank = rankMap[res] ?? (height / 360)
-                    let badge = badgeMap[res] ?? (height > 0 ? "\(height)P" : "UC 转码")
-                    variants.append((rank, badge, streamUrl))
-                }
-                variants.sort { $0.rank > $1.rank }
-                if let best = variants.first {
-                    let accountCookie = Self.formatCookieMap(cookies)
-                    return ResolvedPlayback(
-                        originalUrl: best.url.absoluteString,
-                        playableUrl: best.url,
-                        headers: [
-                            "Cookie": accountCookie,
-                            "User-Agent": Self.ucMediaUA,
-                            "Referer": "https://drive.uc.cn/",
-                            "Origin": "https://drive.uc.cn",
-                        ],
-                        isProxied: false,
-                        kernelLabel: "UC 转码播放",
-                        resolutionBadge: best.badge,
-                        subtitleUrls: file.subtitleUrls,
-                        containerHint: Self.inferContainerHint(url: best.url, fileName: file.fileName)
-                    )
-                }
+            if let best = Self.extractUcTvBestStreamingVariant(from: playObj) {
+                let accountCookie = Self.formatCookieMap(cookies)
+                return ResolvedPlayback(
+                    originalUrl: best.url.absoluteString,
+                    playableUrl: best.url,
+                    headers: [
+                        "Cookie": accountCookie,
+                        "User-Agent": Self.ucMediaUA,
+                        "Referer": "https://drive.uc.cn/",
+                        "Origin": "https://drive.uc.cn",
+                    ],
+                    isProxied: false,
+                    kernelLabel: "UC 转码播放",
+                    resolutionBadge: best.badge,
+                    subtitleUrls: file.subtitleUrls,
+                    containerHint: Self.inferContainerHint(url: best.url, fileName: file.fileName)
+                )
             }
         } catch {
             if Self.isFatalAuthOrCancellation(error) { throw error }
+            throw authDownloadError ?? error
         }
 
-        throw authDownloadError ?? MarcoError.networkFailure("UC 登录后仍未返回原始文件或转码地址，请检查账号权限")
+        if let failure = authDownloadError { throw failure }
+        throw MarcoError.networkFailure(ownedFid == nil
+            ? "UC 未提供该分享的原画或转码链接，请检查下载权限或重试"
+            : "文件已转存到 UC 的 0000temp，但账号未获得下载地址")
     }
 
     private func resolveUcSubtitleDownload(

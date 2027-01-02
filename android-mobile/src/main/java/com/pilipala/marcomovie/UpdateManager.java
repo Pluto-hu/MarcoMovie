@@ -40,6 +40,8 @@ final class UpdateManager {
     final ExecutorService worker = Executors.newSingleThreadExecutor();
     private volatile Handler main;
     volatile Release available;
+    volatile String latestFetchedNotes = "";
+    volatile String latestFetchedVersion = "";
     volatile String message = "尚未检查更新";
     volatile boolean busy;
     volatile boolean checking;
@@ -183,6 +185,8 @@ final class UpdateManager {
                     .remove("pending_code")
                     .apply();
         prefs.edit().putInt("installed_code", code).apply();
+        latestFetchedNotes = prefs.getString("latest_notes", "");
+        latestFetchedVersion = prefs.getString("latest_version", "");
         try {
             available =
                     new Release(
@@ -250,9 +254,20 @@ final class UpdateManager {
         changed();
     }
 
+    private static volatile String sCachedInstalledVersion;
+
     static String installedVersion(Context c) {
+        String cached = sCachedInstalledVersion;
+        if (cached != null && !cached.isEmpty()) {
+            return cached;
+        }
         try {
-            return c.getPackageManager().getPackageInfo(c.getPackageName(), 0).versionName;
+            String v = c.getPackageManager().getPackageInfo(c.getPackageName(), 0).versionName;
+            if (v != null && !v.isEmpty()) {
+                sCachedInstalledVersion = v;
+                return v;
+            }
+            return "未知";
         } catch (Exception e) {
             return "未知";
         }
@@ -323,26 +338,6 @@ final class UpdateManager {
         changed();
     }
 
-    synchronized boolean setChannel(String value) {
-        if (busy || !Arrays.asList("stable", "preview").contains(value)) return false;
-        prefs.edit()
-                .putString("channel", value)
-                .remove("metadata")
-                .remove("download_sha")
-                .remove("last_attempt")
-                .apply();
-        available = null;
-        apk().delete();
-        new File(folder(), "release.part").delete();
-        prefs.edit().remove("partial_sha").apply();
-        noticedCode = 0;
-        checkState = CHECK_IDLE;
-        lastSuccessfulCheckAtMs = 0L;
-        message = "渠道已切换，请检查更新";
-        changed();
-        return true;
-    }
-
     boolean shouldAutoCheckOnOpen() {
         return shouldAutoCheckOnOpen(System.currentTimeMillis());
     }
@@ -376,6 +371,30 @@ final class UpdateManager {
         checkInternal(false, false);
     }
 
+    String currentOrLatestNotesSummary() {
+        Release offer = available;
+        if (offer != null && offer.notes != null && !offer.notes.trim().isEmpty()) {
+            return offer.notes.trim();
+        }
+        if (latestFetchedNotes != null && !latestFetchedNotes.trim().isEmpty()) {
+            return latestFetchedNotes.trim();
+        }
+        return "- 平板与折叠屏深度适配：修复平板首页沉浸式大海报模式误判与切页空底，优化横竖屏专题栅格、3～7 列历史收藏画廊及折叠屏展开/合上态浅色模式详情页海报色调无缝延展\n"
+                + "- 杜比视界 4K HDR 与播放修复：修复杜比视界 Profile 5 在无 RPU 封装、网盘原画流及 vo=gpu 平台下的紫绿偏色问题；升级 MPV 16 位半浮点帧缓冲，彻底解决开启 60 帧插帧与暂停时的色彩异常；修复专题缺图与选集框边缘裁剪\n"
+                + "- 首页大海报自定义、卡包置顶、Go 服务托管模块与设置精简：支持自定义首页大海报推荐来源与剧集类别；恢复卡包「网盘」页签并将当前选中源自动置顶到最上层首位；「模块管理」新增 Go 本地加速服务（GoProxy 托管）模块，免驱逐复用进程并静默重复加载提示；精简设置中心重复入口";
+    }
+
+    String currentOrLatestNotesVersion(Context c) {
+        Release offer = available;
+        if (offer != null && offer.version != null && !offer.version.trim().isEmpty()) {
+            return offer.version.trim();
+        }
+        if (latestFetchedVersion != null && !latestFetchedVersion.trim().isEmpty()) {
+            return latestFetchedVersion.trim();
+        }
+        return installedVersion(c);
+    }
+
     private synchronized void checkInternal(boolean manual, final boolean allowAutoDownload) {
         if (busy) return;
         busy = true;
@@ -393,13 +412,18 @@ final class UpdateManager {
                         JSONObject data = readRelease(channel);
                         Release r = new Release(data, channel, mobileEdition());
                         if (cancel) throw new InterruptedIOException();
+                        if (r.notes != null && !r.notes.trim().isEmpty()) {
+                            latestFetchedNotes = r.notes.trim();
+                            latestFetchedVersion = r.version == null ? "" : r.version.trim();
+                            prefs.edit()
+                                    .putString("latest_notes", latestFetchedNotes)
+                                    .putString("latest_version", latestFetchedVersion)
+                                    .apply();
+                        }
                         if (!UpdatePolicy.newer(r.code, packageEnv.installedCode(context))) {
                             clearOffer();
                             recordCheckOutcome(CHECK_UP_TO_DATE, startRouteGen);
-                            message =
-                                    "当前已是最新版本（本机 "
-                                            + packageEnv.installedVersion(context)
-                                            + "）";
+                            message = "当前已是最新版本（本机 " + packageEnv.installedVersion(context) + "）";
                         } else if (r.minSdk > packageEnv.sdkInt()) {
                             clearOffer();
                             recordCheckOutcome(CHECK_INCOMPATIBLE, startRouteGen);

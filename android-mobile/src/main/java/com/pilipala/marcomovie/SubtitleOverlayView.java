@@ -44,10 +44,6 @@ final class SubtitleOverlayView extends FrameLayout {
         Color.WHITE
     };
 
-    static String bgStyleLabel(int preset) {
-        return styleName(preset);
-    }
-
     private static final String PREVIEW_LINE_CN = "那晚的星光穿过银幕，落在了故事开始的地方";
     private static final String PREVIEW_LINE_EN = "The starlight fell where the story began.";
 
@@ -132,36 +128,14 @@ final class SubtitleOverlayView extends FrameLayout {
         invalidate();
     }
 
-    void setSubtitleWeight(int weight) {
-        this.currentWeight = Prefs.clampSubtitleWeight(weight);
-        applyStylePreset(this.currentStylePreset, this.currentWeight);
-        invalidate();
-    }
-
     void setHorizontalOffsetPercent(int offsetPercent) {
         this.currentOffsetX = Prefs.clampSubtitleOffsetX(offsetPercent);
         updateDelegateTranslationX(getWidth());
         invalidate();
     }
 
-    int getHorizontalOffsetPercent() {
-        return currentOffsetX;
-    }
-
     int getSubtitleBottomDp() {
         return currentBottomDp;
-    }
-
-    int getSubtitleSizeValue() {
-        return currentSize;
-    }
-
-    int getSubtitleWeight() {
-        return currentWeight;
-    }
-
-    int getStylePreset() {
-        return currentStylePreset;
     }
 
     private void updateWillNotDraw() {
@@ -307,16 +281,14 @@ final class SubtitleOverlayView extends FrameLayout {
             origTop -= origH;
         }
 
-        float scale =
-                Math.max(
-                        0.55f,
-                        Math.min(1.60f, Prefs.clampSubtitleSize(subtitleSize) / 45f));
+        float scale = Math.max(0.55f, Math.min(1.60f, Prefs.clampSubtitleSize(subtitleSize) / 45f));
         float pad = 4f * d;
         float maxW = Math.max(1f, Math.min(vw * 0.96f, vw - pad * 2f));
         float maxH = Math.max(1f, Math.min(vh * 0.90f, vh - pad * 2f));
         float rawW = origW * scale;
         float rawH = origH * scale;
-        float uniformClamp = Math.min(1f, Math.min(maxW / Math.max(1f, rawW), maxH / Math.max(1f, rawH)));
+        float uniformClamp =
+                Math.min(1f, Math.min(maxW / Math.max(1f, rawW), maxH / Math.max(1f, rawH)));
         float scaledW = rawW * uniformClamp;
         float scaledH = rawH * uniformClamp;
 
@@ -529,9 +501,7 @@ final class SubtitleOverlayView extends FrameLayout {
                                 ? 0.85f
                                 : cue.line;
                 int lineAnchor =
-                        cue.lineAnchor == Cue.TYPE_UNSET
-                                ? Cue.ANCHOR_TYPE_START
-                                : cue.lineAnchor;
+                        cue.lineAnchor == Cue.TYPE_UNSET ? Cue.ANCHOR_TYPE_START : cue.lineAnchor;
                 float sizeFrac = cue.size == Cue.DIMEN_UNSET ? -1f : cue.size;
                 float heightFrac = cue.bitmapHeight == Cue.DIMEN_UNSET ? -1f : cue.bitmapHeight;
                 computeBitmapCueRect(
@@ -700,7 +670,11 @@ final class SubtitleOverlayView extends FrameLayout {
             fillPaint.setTextSize(subTextPx);
             canvas.drawText(PREVIEW_LINE_EN, subCenterX, line2Y, fillPaint);
         } else {
-            tempRect.set(subCenterX - dp(40), subCenterY - dp(16), subCenterX + dp(40), subCenterY + dp(16));
+            tempRect.set(
+                    subCenterX - dp(40),
+                    subCenterY - dp(16),
+                    subCenterX + dp(40),
+                    subCenterY + dp(16));
         }
 
         // 3. Draw small alignment pill badge right above the subtitle bounding box

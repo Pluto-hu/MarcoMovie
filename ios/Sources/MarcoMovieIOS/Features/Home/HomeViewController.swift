@@ -1324,7 +1324,7 @@ private final class HomeHeroSlideCell: UICollectionViewCell {
     }()
 
     private let artworkContainer = UIView()
-    private let artworkView = UIImageView()
+    private let artworkView = SpatialPosterImageView()
     private let topVignetteLayer = CAGradientLayer()
     private let artworkAlphaMaskLayer = CAGradientLayer()
     private let duoTrailingBackdropContainer = UIView()
@@ -2131,7 +2131,7 @@ private final class HomeHeroSlideCell: UICollectionViewCell {
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         artworkView.layer.contentsRect = CGRect(x: 0.0, y: 0.0, width: 1.0, height: 1.0)
-        artworkView.layer.transform = CATransform3DIdentity
+        artworkView.applyDepth(.zero, over: CATransform3DIdentity)
         badgeRow.layer.transform = CATransform3DIdentity
         heroRatingRow.layer.transform = CATransform3DIdentity
         heroTaxonomyRow.layer.transform = CATransform3DIdentity
@@ -2568,7 +2568,7 @@ private final class HomeHeroSlideCell: UICollectionViewCell {
         CATransaction.setDisableActions(true)
         defer { CATransaction.commit() }
 
-        artworkView.layer.transform = CATransform3DIdentity
+        artworkView.applyDepth(.zero, over: CATransform3DIdentity)
         badgeRow.layer.transform = CATransform3DIdentity
         heroRatingRow.layer.transform = CATransform3DIdentity
         heroTaxonomyRow.layer.transform = CATransform3DIdentity
@@ -2619,7 +2619,21 @@ private final class HomeHeroSlideCell: UICollectionViewCell {
         isRotationTransitionInFlight = false
     }
 
-    /// Pure-GPU 120Hz 3-plane CATransform3D parallax (Plane 0 poster, Plane 1 metadata, Plane 2 depth title + gyro tilt).
+    func applyTitleTilt(_ tilt: DeviceTiltParallaxDriver.TiltOffset) {
+        lastTilt = tilt
+        guard !isRotationTransitionInFlight else { return }
+        if UIAccessibility.isReduceMotionEnabled {
+            applyThreePlaneParallax(
+                horizontalRelativeOffset: lastHorizontalRel, containerWidth: lastContainerWidth,
+                verticalScrollOffset: lastVerticalOffset, tilt: .zero
+            )
+        } else {
+            artworkView.applyDepth(tilt.titleOffset)
+            depthTitleView.applyTitleTilt(tilt)
+        }
+    }
+
+    /// Pure-GPU 120Hz 3-plane CATransform3D parallax (Plane 0 poster, Plane 1 metadata, Plane 2 depth title + gravity).
     func applyThreePlaneParallax(
         horizontalRelativeOffset clampedRel: CGFloat,
         containerWidth: CGFloat,
@@ -2668,7 +2682,7 @@ private final class HomeHeroSlideCell: UICollectionViewCell {
         }
 
         if UIAccessibility.isReduceMotionEnabled || isRotationTransitionInFlight {
-            artworkView.layer.transform = CATransform3DIdentity
+            artworkView.applyDepth(.zero, over: CATransform3DIdentity)
             badgeRow.layer.transform = CATransform3DIdentity
             heroRatingRow.layer.transform = CATransform3DIdentity
             heroTaxonomyRow.layer.transform = CATransform3DIdentity
@@ -2714,7 +2728,7 @@ private final class HomeHeroSlideCell: UICollectionViewCell {
         }
         let scaleTransform = CATransform3DMakeScale(finalScale, finalScale, 1.0)
         let translateTransform = CATransform3DMakeTranslation(tx, ty, 0)
-        artworkView.layer.transform = CATransform3DConcat(scaleTransform, translateTransform)
+        artworkView.applyDepth(tilt.titleOffset, over: CATransform3DConcat(scaleTransform, translateTransform))
 
         // Plane 1 (midground metadata, z = +18)
         let midTx = -boundedRel * (isDualCabin ? 0.10 : 0.18)
@@ -3057,6 +3071,8 @@ private final class HomeHeroSlideCell: UICollectionViewCell {
         extraRatings: HeroExtraRatings? = nil
     ) {
         guard currentVideoId == video.id else { return }
+        let prevDoubanMeta = currentDoubanMeta
+        let prevTmdbMeta = currentTmdbMeta
         if let dm = doubanMeta { currentDoubanMeta = dm }
         if let tm = tmdbMeta { currentTmdbMeta = tm }
         if let rt = rtScoreOverride { currentRtScoreOverride = rt }
@@ -3087,7 +3103,13 @@ private final class HomeHeroSlideCell: UICollectionViewCell {
         guard let cfg = lastHeroConfig, cfg.video.id == video.id, !cfg.isPrivate else { return }
 
         let cleanedBaseTitle = CanonicalTitleCleaner.clean(video.title).trimmingCharacters(in: .whitespacesAndNewlines)
+        let prevCanonical = prevDoubanMeta?.canonicalTitle.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         let canonicalTitle = effectiveDoubanMeta?.canonicalTitle.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let prevOriginal = [
+            prevDoubanMeta?.originalTitle ?? "",
+            prevTmdbMeta?.originalTitle ?? "",
+        ].first { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }?
+            .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         let originalTitle = [
             effectiveDoubanMeta?.originalTitle ?? "",
             currentTmdbMeta?.originalTitle ?? "",
@@ -3097,16 +3119,18 @@ private final class HomeHeroSlideCell: UICollectionViewCell {
         let prevArea = previousCfg?.video.area.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         let newYear = video.year.trimmingCharacters(in: .whitespacesAndNewlines)
         let newArea = video.area.trimmingCharacters(in: .whitespacesAndNewlines)
+        let prevHdPoster = prevDoubanMeta?.hdPosterUrl.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         let hdPosterUrl = effectiveDoubanMeta?.hdPosterUrl.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
 
-        let canonicalChanged = !canonicalTitle.isEmpty && canonicalTitle != cleanedBaseTitle
-        let hasOriginalTitle = !originalTitle.isEmpty
+        let canonicalNewlyArrived = !canonicalTitle.isEmpty && canonicalTitle != prevCanonical && canonicalTitle != cleanedBaseTitle
+        let originalNewlyArrived = !originalTitle.isEmpty && originalTitle != prevOriginal
+        let hdPosterNewlyArrived = !hdPosterUrl.isEmpty && hdPosterUrl != prevHdPoster
         let yearOrAreaUpdated = (!newYear.isEmpty && newYear != prevYear) || (!newArea.isEmpty && newArea != prevArea)
-        let hasEnrichedLookupSignal = canonicalChanged || hasOriginalTitle || yearOrAreaUpdated
+        let hasNewLookupSignal = canonicalNewlyArrived || originalNewlyArrived || yearOrAreaUpdated
 
-        // 1. Immediately re-trigger ClearLogo resolution with enriched canonical/original/year/area metadata
-        //    if ClearLogo has not yet displayed.
-        if !depthTitleView.isShowingClearLogo && hasEnrichedLookupSignal {
+        // 1. Immediately re-trigger ClearLogo resolution only when genuinely new canonical/original/year/area
+        //    metadata arrives so repeated willDisplay/swipe syncs never cancel in-flight loads or wipe miss caches.
+        if !depthTitleView.isShowingClearLogo && hasNewLookupSignal {
             StylizedTitleLogoService.shared.clearMissCache(for: video, override: nil)
             StylizedTitleLogoService.shared.clearMissCache(for: cfg.video, override: effectiveOverride)
             let snapshot = resolvedPostureSnapshot()
@@ -3126,7 +3150,8 @@ private final class HomeHeroSlideCell: UICollectionViewCell {
             )
         }
 
-        // 2. Re-trigger clean textless key-art / HD poster upgrade when enriched canonical title or HD poster arrives.
+        // 2. Re-trigger clean textless key-art / HD poster upgrade when genuinely new lookup metadata arrives
+        //    or no artwork request is currently in flight.
         let snapshot = resolvedPostureSnapshot()
         let isPad = snapshot.isPad || UIDevice.current.userInterfaceIdiom == .pad
         let heroMaxPixelDim: CGFloat = isPad ? 2800 : 2600
@@ -3183,7 +3208,7 @@ private final class HomeHeroSlideCell: UICollectionViewCell {
             )
         }
 
-        if !hasAppliedTextlessKeyArt && (hasEnrichedLookupSignal || !hasLoadedRealImage) {
+        if !hasAppliedTextlessKeyArt && (hasNewLookupSignal || (textlessLoadToken == nil && !hasLoadedRealImage && imageToken == nil)) {
             let overrideTitle = effectiveOverride?.matchedTitle.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
             let lookupTitle = !overrideTitle.isEmpty ? overrideTitle : cleanedBaseTitle
             let overrideYear = effectiveOverride?.matchedYear.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
@@ -3247,7 +3272,7 @@ private final class HomeHeroSlideCell: UICollectionViewCell {
         }
 
         if (AppStateStore.shared.isSimulatorDemoMode || (textlessLoadToken == nil && !hasAppliedTextlessKeyArt))
-            && !hasLoadedRealImage && !hdPosterUrl.isEmpty
+            && !hasLoadedRealImage && !hdPosterUrl.isEmpty && (hdPosterNewlyArrived || imageToken == nil)
         {
             startDoubanFallbackLoad()
         }
@@ -3273,16 +3298,15 @@ private final class HomeHeroSlideCell: UICollectionViewCell {
         }
     }
 
-    private func applyEditorialMetadata(video: CmsVideo) {
-        let snapshot = resolvedPostureSnapshot()
-        let textAlignment: NSTextAlignment = usesLeftAlignedEditorialHero(for: snapshot) ? .left : .center
-        metaLabel.textAlignment = textAlignment
-        castLabel.textAlignment = textAlignment
-        overviewLabel.textAlignment = textAlignment
-        heroRatingRow.alignment = textAlignment
-        heroTaxonomyRow.alignment = textAlignment
-
-        let options = currentDisplayOptions
+    // Home and the detail route must agree even when enrichment finishes
+    // between rendering the cell and tapping it.
+    static func editorialContent(
+        video: CmsVideo,
+        currentDoubanMeta: StylizedTitleLogoService.DoubanFastMetadataResult?,
+        currentTmdbMeta: TmdbNetworkCoordinator.TmdbFastMetadataResult?,
+        currentRtScoreOverride: Int?,
+        currentExtraRatings: HeroExtraRatings?
+    ) -> (meta: HeroEditorialMetadata, video: CmsVideo) {
         let cleanRemarks = video.sanitizedRemarks
         let curatedGenreFallback = Self.firstNonEmpty(
             CuratedDiscoveryService.genreFor(video),
@@ -3295,6 +3319,62 @@ private final class HomeHeroSlideCell: UICollectionViewCell {
             rtScoreOverride: currentRtScoreOverride,
             curatedGenreFallback: curatedGenreFallback,
             extraRatings: currentExtraRatings
+        )
+
+        let cardSubParsed = Self.parseDoubanCardSubtitleIfPresent(video.description)
+        let metaText = heroMeta.formattedSummaryLine.isEmpty ? "精选高清影院" : heroMeta.formattedSummaryLine
+        let rawActor = Self.firstNonEmpty(video.actor, currentDoubanMeta?.actors, cardSubParsed?.actor)
+        let rawDirector = Self.firstNonEmpty(video.director, currentDoubanMeta?.directors, cardSubParsed?.director)
+        let primarySynopsis = Self.extractCleanPlotSynopsis(
+            from: HeroEditorialMetadataResolver.meaningfulText(video.description),
+            isDoubanCardSubtitle: cardSubParsed != nil,
+            metaText: metaText,
+            actorRaw: rawActor,
+            directorRaw: rawDirector
+        )
+        let fallbackSynopsisSource = Self.firstNonEmpty(currentDoubanMeta?.intro, currentTmdbMeta?.overview)
+        let cleanSynopsis = !primarySynopsis.isEmpty
+            ? primarySynopsis
+            : Self.extractCleanPlotSynopsis(
+                from: fallbackSynopsisSource,
+                isDoubanCardSubtitle: false,
+                metaText: metaText,
+                actorRaw: rawActor,
+                directorRaw: rawDirector
+            )
+        var snapshot = video
+        snapshot.description = cleanSynopsis
+        snapshot.actor = rawActor
+        snapshot.director = rawDirector
+        snapshot.area = heroMeta.countryArea
+        snapshot.year = heroMeta.year
+        snapshot.tag = heroMeta.genres.joined(separator: " · ")
+        snapshot.mediaCategory = heroMeta.mediaCategory
+        snapshot.doubanScore = heroMeta.doubanScore
+        snapshot.tmdbScore = heroMeta.tmdbScore
+        snapshot.rtScore = heroMeta.rtScore
+        snapshot.rtAudienceScore = heroMeta.rtAudienceScore
+        snapshot.imdbScore = heroMeta.imdbScore
+        snapshot.metacriticScore = heroMeta.metacriticScore
+        snapshot.traktScore = heroMeta.traktScore
+        snapshot.letterboxdScore = heroMeta.letterboxdScore
+        return (heroMeta, snapshot)
+    }
+
+    private func applyEditorialMetadata(video: CmsVideo) {
+        let snapshot = resolvedPostureSnapshot()
+        let textAlignment: NSTextAlignment = usesLeftAlignedEditorialHero(for: snapshot) ? .left : .center
+        metaLabel.textAlignment = textAlignment
+        castLabel.textAlignment = textAlignment
+        overviewLabel.textAlignment = textAlignment
+        heroRatingRow.alignment = textAlignment
+        heroTaxonomyRow.alignment = textAlignment
+
+        let options = currentDisplayOptions
+        let cleanRemarks = video.sanitizedRemarks
+        let (heroMeta, snapshotVideo) = Self.editorialContent(
+            video: video, currentDoubanMeta: currentDoubanMeta, currentTmdbMeta: currentTmdbMeta,
+            currentRtScoreOverride: currentRtScoreOverride, currentExtraRatings: currentExtraRatings
         )
 
         // 1. Frameless Branded Rating Emblems (豆瓣 / TMDB / 烂番茄 / 爆米花 / IMDb / Metacritic / Trakt / Letterboxd)
@@ -3362,7 +3442,6 @@ private final class HomeHeroSlideCell: UICollectionViewCell {
         badgeRow.isHidden = remarksPill.isHidden && ratingPill.isHidden
 
         // 4. Keep `metaLabel` populated & mounted for Plane-1 parallax contract and empty-taxonomy fallback
-        let cardSubParsed = Self.parseDoubanCardSubtitleIfPresent(video.description)
         let metaText = heroMeta.formattedSummaryLine.isEmpty ? "精选高清影院" : heroMeta.formattedSummaryLine
         metaLabel.attributedText = Self.makeEditorialAttributedText(
             metaText,
@@ -3373,8 +3452,8 @@ private final class HomeHeroSlideCell: UICollectionViewCell {
         metaLabel.accessibilityLabel = metaText
         metaLabel.isHidden = heroTaxonomyRow.hasVisiblePills || !options.anyTaxonomyEnabled
 
-        let rawActor = Self.firstNonEmpty(video.actor, currentDoubanMeta?.actors, cardSubParsed?.actor)
-        let rawDirector = Self.firstNonEmpty(video.director, currentDoubanMeta?.directors, cardSubParsed?.director)
+        let rawActor = snapshotVideo.actor
+        let rawDirector = snapshotVideo.director
         let actors = Self.parsePersonNames(from: rawActor, limit: 4)
         let directors = Self.parsePersonNames(from: rawDirector, limit: 3)
 
@@ -3400,23 +3479,7 @@ private final class HomeHeroSlideCell: UICollectionViewCell {
             castLabel.isHidden = true
         }
 
-        let primarySynopsis = Self.extractCleanPlotSynopsis(
-            from: video.description,
-            isDoubanCardSubtitle: cardSubParsed != nil,
-            metaText: metaText,
-            actorRaw: rawActor,
-            directorRaw: rawDirector
-        )
-        let fallbackSynopsisSource = Self.firstNonEmpty(currentDoubanMeta?.intro, currentTmdbMeta?.overview)
-        let cleanSynopsis = !primarySynopsis.isEmpty
-            ? primarySynopsis
-            : Self.extractCleanPlotSynopsis(
-                from: fallbackSynopsisSource,
-                isDoubanCardSubtitle: false,
-                metaText: metaText,
-                actorRaw: rawActor,
-                directorRaw: rawDirector
-            )
+        let cleanSynopsis = snapshotVideo.description
         if !cleanSynopsis.isEmpty {
             overviewLabel.attributedText = Self.makeEditorialAttributedText(
                 cleanSynopsis,
@@ -4105,7 +4168,7 @@ private final class HomeHeroSlideCell: UICollectionViewCell {
 
     private static func firstNonEmpty(_ values: String?...) -> String {
         for v in values {
-            if let s = v?.trimmingCharacters(in: .whitespacesAndNewlines), !s.isEmpty {
+            if let s = v.map(HeroEditorialMetadataResolver.meaningfulText), !s.isEmpty {
                 return s
             }
         }
@@ -4220,8 +4283,7 @@ private final class HomeHeroSlideCell: UICollectionViewCell {
         ).trimmingCharacters(in: .whitespacesAndNewlines)
 
         guard !text.isEmpty else { return "" }
-        let junkValues: Set<String> = ["暂无简介", "暂无剧情", "暂无", "暂无介绍", "无"]
-        if junkValues.contains(text) { return "" }
+        guard !HeroEditorialMetadataResolver.meaningfulText(text).isEmpty else { return "" }
 
         let normText = text.replacingOccurrences(of: " ", with: "")
         let normMeta = metaText.replacingOccurrences(of: " ", with: "")
@@ -6351,6 +6413,7 @@ public final class HomeViewController: UIViewController,
     private var lastHeroPageWidth: CGFloat = 0
     private var lastPrefetchedHeroSlideIndex: Int?
     private var lastPrefetchedHeroVersion: Int = -1
+    private let tiltDriverId = "home.hero.\(UUID().uuidString)"
     private var isRegisteredWithTiltDriver: Bool = false
     private var isRotationTransitionInFlight: Bool = false
     private var heroAutoScrollTimer: Timer?
@@ -6380,18 +6443,22 @@ public final class HomeViewController: UIViewController,
     private var loadTask: Task<Void, Never>?
     private var curatedTask: Task<Void, Never>?
     private var heroEnrichmentTasksByKey: [String: Task<Void, Never>] = [:]
+    private var heroEnrichmentTaskTokenByKey: [String: UUID] = [:]
     private var studioLogoPrewarmTask: Task<Void, Never>?
     private var hasScheduledStudioLogoPrewarm = false
     private var enrichedHeroVideoKeys = Set<String>()
+    private var heroEnrichmentRetryCountByKey: [String: Int] = [:]
     private var enrichedHeroDoubanMetaById: [String: StylizedTitleLogoService.DoubanFastMetadataResult] = [:]
     private var enrichedHeroTmdbMetaById: [String: TmdbNetworkCoordinator.TmdbFastMetadataResult] = [:]
     private var enrichedHeroRtScoreById: [String: Int] = [:]
     private var enrichedHeroExtraRatingsById: [String: HeroExtraRatings] = [:]
     private var enrichedHeroVideoById: [String: CmsVideo] = [:]
+    private var pendingGridHydrationVideos: [CmsVideo] = []
     private var heroDiskCachePersistWorkItem: DispatchWorkItem?
     private var heroEnrichmentSession: URLSession = HomeViewController.makeHeroEnrichmentSession()
 
     private func cancelAllHeroEnrichmentTasks(removeInFlightKeys: Bool = true) {
+        pendingGridHydrationVideos.removeAll()
         for (key, task) in heroEnrichmentTasksByKey {
             task.cancel()
             if removeInFlightKeys {
@@ -6399,6 +6466,7 @@ public final class HomeViewController: UIViewController,
             }
         }
         heroEnrichmentTasksByKey.removeAll()
+        heroEnrichmentTaskTokenByKey.removeAll()
     }
 
     private static let siteHeroCacheFilename = "marco_home_site_hero_cache_v1.json"
@@ -6520,8 +6588,9 @@ public final class HomeViewController: UIViewController,
         }
         studioLogoPrewarmTask?.cancel()
         if isRegisteredWithTiltDriver {
+            let driverId = tiltDriverId
             Task { @MainActor in
-                DeviceTiltParallaxDriver.shared.unregister(id: "home.hero")
+                DeviceTiltParallaxDriver.shared.unregister(id: driverId)
             }
         }
         if let observer = networkObserver {
@@ -6574,11 +6643,17 @@ public final class HomeViewController: UIViewController,
     public override func viewDidAppear(_ animated: Bool) {
         super.viewDidAppear(animated)
         isRegisteredWithTiltDriver = true
-        DeviceTiltParallaxDriver.shared.register(id: "home.hero") { @MainActor [weak self] tilt in
-            guard let self = self else { return }
+        DeviceTiltParallaxDriver.shared.register(id: tiltDriverId, in: view) { [weak self] tilt in
+            guard let self = self, !self.isRotationTransitionInFlight else { return }
             self.currentHeroTiltOffset = tilt
-            guard self.hasActiveHero, !self.isRotationTransitionInFlight else { return }
-            self.pushHeroThreePlaneParallaxToVisibleCells()
+            // Sensor ticks only change transforms on currently visible slides.
+            if self.isDuoSplitStageActive {
+                self.duoSplitHeroSlideView.applyTitleTilt(tilt)
+            } else {
+                for case let cell as HomeHeroSlideCell in self.collectionView.visibleCells {
+                    cell.applyTitleTilt(tilt)
+                }
+            }
         }
     }
 
@@ -6588,9 +6663,11 @@ public final class HomeViewController: UIViewController,
         stopHeroAutoScrollTimer()
         if isRegisteredWithTiltDriver {
             isRegisteredWithTiltDriver = false
-            DeviceTiltParallaxDriver.shared.unregister(id: "home.hero")
+            DeviceTiltParallaxDriver.shared.unregister(id: tiltDriverId)
         }
         currentHeroTiltOffset = .zero
+        duoSplitHeroSlideView.applyTitleTilt(.zero)
+        for case let cell as HomeHeroSlideCell in collectionView.visibleCells { cell.applyTitleTilt(.zero) }
     }
 
     public override func updateViewConstraints() {
@@ -6650,6 +6727,7 @@ public final class HomeViewController: UIViewController,
         super.viewWillTransition(to: size, with: coordinator)
         guard isViewLoaded else { return }
         isRotationTransitionInFlight = true
+        currentHeroTiltOffset = .zero
         coordinator.animate(alongsideTransition: { [weak self] _ in
             guard let self = self, self.isViewLoaded, size.width > 1.0 else { return }
             let targetSnapshot = self.currentHomePostureSnapshot(overrideSize: size)
@@ -6970,6 +7048,7 @@ public final class HomeViewController: UIViewController,
         duoSplitHeroSlideView.onDominantColorResolved = { [weak self] videoId, color in
             self?.handleHeroSlideDominantColor(videoId: videoId, color: color)
         }
+        duoSplitHeroSlideView.applyTitleTilt(currentHeroTiltOffset)
         duoSplitHeroSlideView.refreshForPostureChange()
         duoSplitHeroPageControl.numberOfPages = heroSlides.count
         duoSplitHeroPageControl.currentPage = safeIdx
@@ -7268,7 +7347,7 @@ public final class HomeViewController: UIViewController,
                     accessibilityIdentifier: "marco.home.vertical_dock.config",
                     onTap: { [weak self] in
                         guard let self = self else { return }
-                        ConfigCenterViewController.presentSheet(from: self, store: self.store)
+                        SourceConfigCenterDetailViewController.chooseSource(from: self, store: self.store, includeGlobal: true)
                     }
                 ),
                 MarcoVerticalDockActionItem(
@@ -7302,7 +7381,7 @@ public final class HomeViewController: UIViewController,
                     image: MarcoSymbols.image("slider.horizontal.3", pointSize: 15, weight: .medium)
                 ) { [weak self] _ in
                     guard let self = self else { return }
-                    ConfigCenterViewController.presentSheet(from: self, store: self.store)
+                    SourceConfigCenterDetailViewController.chooseSource(from: self, store: self.store, includeGlobal: true)
                 },
                 UIAction(
                     title: "刷新首页",
@@ -7354,6 +7433,7 @@ public final class HomeViewController: UIViewController,
         // (stale-while-revalidate) so refreshing Home never tears down displayed immersive posters
         // or flashes plain text titles before re-showing ClearLogo wordmarks.
         enrichedHeroVideoKeys.removeAll()
+        heroEnrichmentRetryCountByKey.removeAll()
         TmdbNetworkCoordinator.shared.resetCircuitBreakers()
         StylizedTitleLogoService.shared.resetTransientStateForSiteChangeOrRefresh()
         PosterImageLoader.shared.clearTransientFailureCachesForRefresh()
@@ -7820,7 +7900,7 @@ public final class HomeViewController: UIViewController,
         configPill.setLabelCompressionResistance(.required)
         configPill.onTap = { [weak self] in
             guard let self = self else { return }
-            ConfigCenterViewController.presentSheet(from: self, store: self.store)
+            SourceConfigCenterDetailViewController.chooseSource(from: self, store: self.store, includeGlobal: true)
         }
         configPill.menuProvider = { [weak self] in self?.makeConfigCenterMenu() }
 
@@ -8410,7 +8490,6 @@ public final class HomeViewController: UIViewController,
                     guard let self = self else { return }
                     self.loadTask?.cancel()
                     self.cancelAllHeroEnrichmentTasks(removeInFlightKeys: true)
-                    self.store.cmsClient.abortInFlightScriptHosts(resetRuntimePools: false)
                     let storeRef = self.store
                     do {
                         _ = try await marcoWithHardTimeout(
@@ -8466,15 +8545,7 @@ public final class HomeViewController: UIViewController,
                 image: UIImage(systemName: "gearshape.2")
             ) { [weak self] _ in
                 guard let self = self else { return }
-                if configCenters.count == 1, let single = configCenters.first {
-                    SourceConfigCenterDetailViewController.presentOrPush(from: self, store: self.store, site: single)
-                } else {
-                    ConfigCenterViewController.presentSheet(
-                        from: self,
-                        store: self.store,
-                        focusSourceConfigCenters: true
-                    )
-                }
+                SourceConfigCenterDetailViewController.chooseSource(from: self, store: self.store, sites: configCenters)
             }
             return UIMenu(title: "源管理", children: [inlineList, openSourceCenters, openPicker])
         }
@@ -8523,11 +8594,7 @@ public final class HomeViewController: UIViewController,
                         image: UIImage(systemName: "ellipsis.circle")
                     ) { [weak self] _ in
                         guard let self = self else { return }
-                        ConfigCenterViewController.presentSheet(
-                            from: self,
-                            store: self.store,
-                            focusSourceConfigCenters: true
-                        )
+                        SourceConfigCenterDetailViewController.chooseSource(from: self, store: self.store, sites: sourceCenters)
                     }
                 )
             }
@@ -9190,29 +9257,52 @@ public final class HomeViewController: UIViewController,
     }
 
     private func formattedCardSubtitle(for video: CmsVideo, siteName: String?, mode: String) -> String? {
-        let cleanRemarks = video.sanitizedRemarks
-        let cleanTag = video.sanitizedTag
-        switch mode {
-        case "none":
-            return nil
-        case "remarks":
-            if !cleanRemarks.isEmpty { return cleanRemarks }
-            let ya = [video.year, video.area].filter { !$0.isEmpty }.joined(separator: " · ")
-            return ya.isEmpty ? (cleanTag.isEmpty ? nil : cleanTag) : ya
-        case "site":
-            let s = siteName?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-            if !s.isEmpty { return s }
-            let ya = [video.year, video.area].filter { !$0.isEmpty }.joined(separator: " · ")
-            return ya.isEmpty ? nil : ya
-        case "year_area":
-            let ya = [video.year, video.area].filter { !$0.isEmpty }.joined(separator: " · ")
-            if !ya.isEmpty { return ya }
-            return cleanTag.isEmpty ? (cleanRemarks.isEmpty ? nil : cleanRemarks) : cleanTag
-        default:
-            if !cleanRemarks.isEmpty { return cleanRemarks }
-            let ya = [video.year, video.area].filter { !$0.isEmpty }.joined(separator: " · ")
-            return ya.isEmpty ? (cleanTag.isEmpty ? nil : cleanTag) : ya
+        let isPriv = (store.activeSite?.isEffectivelyPrivate ?? false) || store.isPrivacySpaceUnlocked
+        let merged = (!isPriv ? enrichedHeroVideoById[video.id].map { Self.mergeEnrichedHeroVideo(base: video, enriched: $0) } : nil) ?? video
+        return HeroEditorialMetadataResolver.resolvePosterCardPresentation(
+            video: merged,
+            siteName: siteName,
+            subtitleMode: mode,
+            doubanMeta: isPriv ? nil : enrichedHeroDoubanMetaById[video.id],
+            tmdbMeta: isPriv ? nil : enrichedHeroTmdbMetaById[video.id]
+        ).subtitle
+    }
+
+    private func makeGridPosterCardModel(
+        for rawVideo: CmsVideo,
+        isPrivate: Bool,
+        activeHeaders: [String: String],
+        activeSiteName: String?,
+        subtitleMode: String
+    ) -> PosterCardModel {
+        let effectivePrivate = isPrivate || store.isPrivacySpaceUnlocked
+        let effectiveVideo: CmsVideo
+        if !effectivePrivate, let cached = enrichedHeroVideoById[rawVideo.id] {
+            effectiveVideo = Self.mergeEnrichedHeroVideo(base: rawVideo, enriched: cached)
+        } else {
+            effectiveVideo = rawVideo
         }
+        let presentation = HeroEditorialMetadataResolver.resolvePosterCardPresentation(
+            video: effectiveVideo,
+            siteName: activeSiteName,
+            subtitleMode: subtitleMode,
+            doubanMeta: effectivePrivate ? nil : enrichedHeroDoubanMetaById[rawVideo.id],
+            tmdbMeta: effectivePrivate ? nil : enrichedHeroTmdbMetaById[rawVideo.id]
+        )
+        let gridDecision = AnimeContextResolver.resolve(video: effectiveVideo)
+        return PosterCardModel(
+            id: "grid|\(effectiveVideo.id)",
+            title: effectiveVideo.title,
+            subtitle: presentation.subtitle,
+            badge: presentation.badge,
+            rating: presentation.rating,
+            posterURL: effectiveVideo.poster,
+            headers: activeHeaders,
+            isPrivate: effectivePrivate,
+            year: effectiveVideo.year,
+            wantMotionComic: gridDecision.isMotionComic,
+            isAnime: gridDecision.isAnime
+        )
     }
 
     private func resolvedHeroVideo(at index: Int, fallback: CmsVideo) -> CmsVideo {
@@ -9374,22 +9464,30 @@ public final class HomeViewController: UIViewController,
                 return cell
 
             case .radarVideo(let video):
-                let sub = self.formattedCardSubtitle(for: video, siteName: "精选发现", mode: subtitleMode)
-                let explicitBackdrop = CuratedDiscoveryService.explicitBackdropFor(video)
-                let radarDecision = AnimeContextResolver.resolve(video: video)
-                let radarRemarks = video.sanitizedRemarks
+                let effectiveVideo = self.enrichedHeroVideoById[video.id].map {
+                    Self.mergeEnrichedHeroVideo(base: video, enriched: $0)
+                } ?? video
+                let radarPres = HeroEditorialMetadataResolver.resolvePosterCardPresentation(
+                    video: effectiveVideo,
+                    siteName: "精选发现",
+                    subtitleMode: subtitleMode,
+                    doubanMeta: self.enrichedHeroDoubanMetaById[video.id],
+                    tmdbMeta: self.enrichedHeroTmdbMetaById[video.id]
+                )
+                let explicitBackdrop = CuratedDiscoveryService.explicitBackdropFor(effectiveVideo)
+                let radarDecision = AnimeContextResolver.resolve(video: effectiveVideo)
                 let model = PosterCardModel(
-                    id: "radar|\(video.id)",
-                    title: video.title,
-                    subtitle: sub,
-                    badge: video.doubanScore.flatMap { $0 > 0 ? String(format: "★ %.1f", $0) : nil } ?? (radarRemarks.isEmpty ? nil : radarRemarks),
-                    posterURL: video.poster,
+                    id: "radar|\(effectiveVideo.id)",
+                    title: effectiveVideo.title,
+                    subtitle: radarPres.subtitle,
+                    badge: radarPres.rating.map { "★ \($0)" } ?? radarPres.badge,
+                    posterURL: effectiveVideo.poster,
                     isPrivate: false,
-                    year: video.year,
+                    year: effectiveVideo.year,
                     wantMotionComic: radarDecision.isMotionComic,
                     isAnime: radarDecision.isAnime,
                     backdropURL: explicitBackdrop.isEmpty ? nil : explicitBackdrop,
-                    videoId: video.id,
+                    videoId: effectiveVideo.id,
                     tmdbApiKey: self.cachedTmdbApiKey
                 )
                 let radarSnapshot = self.currentHomePostureSnapshot()
@@ -9431,18 +9529,27 @@ public final class HomeViewController: UIViewController,
                     withReuseIdentifier: PosterCardCell.reuseIdentifier,
                     for: indexPath
                 ) as! PosterCardCell
-                let rating = video.doubanScore.flatMap { $0 > 0 ? String(format: "%.1f", $0) : nil }
-                let sub = self.formattedCardSubtitle(for: video, siteName: "精选发现", mode: subtitleMode)
-                let hotDecision = AnimeContextResolver.resolve(video: video)
+                let effectiveVideo = self.enrichedHeroVideoById[video.id].map {
+                    Self.mergeEnrichedHeroVideo(base: video, enriched: $0)
+                } ?? video
+                let hotPres = HeroEditorialMetadataResolver.resolvePosterCardPresentation(
+                    video: effectiveVideo,
+                    siteName: "精选发现",
+                    subtitleMode: subtitleMode,
+                    explicitBadgeOverride: "TOP \(rank)",
+                    doubanMeta: self.enrichedHeroDoubanMetaById[video.id],
+                    tmdbMeta: self.enrichedHeroTmdbMetaById[video.id]
+                )
+                let hotDecision = AnimeContextResolver.resolve(video: effectiveVideo)
                 cell.configure(with: PosterCardModel(
-                    id: "hot|\(video.id)",
-                    title: video.title,
-                    subtitle: sub,
-                    badge: "TOP \(rank)",
-                    rating: rating,
-                    posterURL: video.poster,
+                    id: "hot|\(effectiveVideo.id)",
+                    title: effectiveVideo.title,
+                    subtitle: hotPres.subtitle,
+                    badge: hotPres.badge,
+                    rating: hotPres.rating,
+                    posterURL: effectiveVideo.poster,
                     isPrivate: false,
-                    year: video.year,
+                    year: effectiveVideo.year,
                     wantMotionComic: hotDecision.isMotionComic,
                     isAnime: hotDecision.isAnime
                 ))
@@ -9516,23 +9623,15 @@ public final class HomeViewController: UIViewController,
                     withReuseIdentifier: PosterCardCell.reuseIdentifier,
                     for: indexPath
                 ) as! PosterCardCell
-                let rating = video.doubanScore.flatMap { $0 > 0 ? String(format: "%.1f", $0) : nil }
-                let sub = self.formattedCardSubtitle(for: video, siteName: activeSiteName, mode: subtitleMode)
-                let gridDecision = AnimeContextResolver.resolve(video: video)
-                let gridRemarks = video.sanitizedRemarks
-                cell.configure(with: PosterCardModel(
-                    id: "grid|\(video.id)",
-                    title: video.title,
-                    subtitle: sub,
-                    badge: gridRemarks.isEmpty ? nil : gridRemarks,
-                    rating: rating,
-                    posterURL: video.poster,
-                    headers: activeHeaders,
-                    isPrivate: isPrivate,
-                    year: video.year,
-                    wantMotionComic: gridDecision.isMotionComic,
-                    isAnime: gridDecision.isAnime
-                ))
+                cell.configure(
+                    with: self.makeGridPosterCardModel(
+                        for: video,
+                        isPrivate: isPrivate,
+                        activeHeaders: activeHeaders,
+                        activeSiteName: activeSiteName,
+                        subtitleMode: subtitleMode
+                    )
+                )
                 return cell
 
             case .gridSkeleton:
@@ -10110,6 +10209,15 @@ public final class HomeViewController: UIViewController,
         let c2 = dominantColorByVideoId[heroSlides[toIndex].id] ?? Self.defaultCinemaSlideColor
         ambientGlowView.setBlendedColor(from: c1, to: c2, progress: progress)
         updateHeroPageIndicatorPolarity()
+        if progress > 0.05,
+           let dataSource = dataSource,
+           let heroSecIdx = dataSource.snapshot().sectionIdentifiers.firstIndex(of: .hero),
+           heroSecIdx < collectionView.numberOfSections,
+           toIndex >= 0 && toIndex < collectionView.numberOfItems(inSection: heroSecIdx),
+           let targetCell = collectionView.cellForItem(at: IndexPath(item: toIndex, section: heroSecIdx)) as? HomeHeroSlideCell
+        {
+            syncCachedEnrichedMetadata(to: targetCell, for: heroSlides[toIndex])
+        }
     }
 
     private func handleActiveHeroSlideChanged(index: Int) {
@@ -10117,10 +10225,22 @@ public final class HomeViewController: UIViewController,
         heroPageIndicatorView?.updateCurrentPage(index)
         prefetchAdjacentHeroSlides(around: index)
         guard index < heroSlides.count else { return }
-        if let cached = dominantColorByVideoId[heroSlides[index].id] {
+        let slide = heroSlides[index]
+        if let cached = dominantColorByVideoId[slide.id] {
             ambientGlowView.setDominantColor(cached, animated: true)
             updateHeroPageIndicatorPolarity()
             syncEditorialBackdropPolarity()
+        }
+        if let dataSource = dataSource,
+           let heroSecIdx = dataSource.snapshot().sectionIdentifiers.firstIndex(of: .hero),
+           heroSecIdx < collectionView.numberOfSections,
+           index >= 0 && index < collectionView.numberOfItems(inSection: heroSecIdx),
+           let heroCell = collectionView.cellForItem(at: IndexPath(item: index, section: heroSecIdx)) as? HomeHeroSlideCell
+        {
+            syncCachedEnrichedMetadata(to: heroCell, for: slide)
+        }
+        if enrichedHeroDoubanMetaById[slide.id] == nil && enrichedHeroTmdbMetaById[slide.id] == nil {
+            enrichHeroSlidesMetadataIfNeeded()
         }
     }
 
@@ -10235,7 +10355,16 @@ public final class HomeViewController: UIViewController,
         // so alias titles (`被杀的那天` -> `诱拐之日`, `神之乐团` -> `神的乐团`), foreign original
         // titles (`后室` -> `Backrooms`), multi-platform ratings (Douban/TMDB/RT/Popcornmeter/IMDb/Metacritic/Trakt/Letterboxd),
         // and country/category/genre taxonomy are resolved concurrently at t = 0ms.
-        let candidates = Array(heroSlides.prefix(6)).filter { video in
+        let topSlides = Array(heroSlides.prefix(6))
+        var orderedSlides: [CmsVideo] = []
+        orderedSlides.reserveCapacity(topSlides.count)
+        if activeHeroSlideIndex >= 0 && activeHeroSlideIndex < topSlides.count {
+            orderedSlides.append(topSlides[activeHeroSlideIndex])
+        }
+        for (idx, slide) in topSlides.enumerated() where idx != activeHeroSlideIndex {
+            orderedSlides.append(slide)
+        }
+        let candidates = orderedSlides.filter { video in
             let dedupKey = "\(scopePrefix)|\(video.id)"
             return !enrichedHeroVideoKeys.contains(dedupKey)
         }
@@ -10264,353 +10393,381 @@ public final class HomeViewController: UIViewController,
             || displayOpts.anyTaxonomyEnabled
             || (displayOpts.anyExternalApiRatingEnabled && (!mdblistApiKey.isEmpty || !omdbApiKey.isEmpty || !traktClientId.isEmpty))
 
-        for slide in candidates {
+        for (batchOffset, slide) in candidates.enumerated() {
             let dedupKey = "\(scopePrefix)|\(slide.id)"
+            let staggerNs = UInt64(batchOffset) * 160_000_000
+            heroEnrichmentTasksByKey[dedupKey]?.cancel()
+            let taskToken = UUID()
+            heroEnrichmentTaskTokenByKey[dedupKey] = taskToken
             let slideTask = Task { [weak self] in
+                var producedAnyMetadata = false
                 defer {
+                    let didProduce = producedAnyMetadata
+                    let wasCancelled = Task.isCancelled
                     Task { @MainActor [weak self] in
-                        self?.heroEnrichmentTasksByKey.removeValue(forKey: dedupKey)
+                        guard let self = self else { return }
+                        let isCurrentTask = (self.heroEnrichmentTaskTokenByKey[dedupKey] == taskToken)
+                        if isCurrentTask {
+                            self.heroEnrichmentTaskTokenByKey.removeValue(forKey: dedupKey)
+                            self.heroEnrichmentTasksByKey.removeValue(forKey: dedupKey)
+                            if wasCancelled {
+                                self.enrichedHeroVideoKeys.remove(dedupKey)
+                            } else if !didProduce && self.store.activeSite?.key == expectedSiteKey {
+                                let retries = self.heroEnrichmentRetryCountByKey[dedupKey] ?? 0
+                                if retries < 2 {
+                                    self.heroEnrichmentRetryCountByKey[dedupKey] = retries + 1
+                                    self.enrichedHeroVideoKeys.remove(dedupKey)
+                                }
+                            }
+                        }
+                        self.drainPendingGridHydrationQueueIfNeeded()
                     }
                 }
+                if staggerNs > 0 {
+                    try? await Task.sleep(nanoseconds: staggerNs)
+                }
                 guard !Task.isCancelled, let self = self else {
-                    await MainActor.run { [weak self] in
-                        self?.enrichedHeroVideoKeys.remove(dedupKey)
-                    }
                     return
                 }
                 let slideIsCurated = isCuratedFallback || slide.id.hasPrefix("curated:")
                 if !slideIsCurated && activeIsPrivate {
+                    producedAnyMetadata = true
                     return
                 }
-                        var subjectIdHint: String?
-                        if slide.id.hasPrefix("curated:") {
-                            let tail = slide.id.components(separatedBy: ":").last ?? ""
-                            if !tail.isEmpty && tail.allSatisfy(\.isNumber) {
-                                subjectIdHint = tail
-                            }
-                        }
+                let subjectIdHint: String? = {
+                    guard slide.id.hasPrefix("curated:") else { return nil }
+                    let tail = slide.id.components(separatedBy: ":").last ?? ""
+                    return (!tail.isEmpty && tail.allSatisfy(\.isNumber)) ? tail : nil
+                }()
 
-                        let preferAnime = AnimeContextResolver.resolve(video: slide, override: nil).isAnime
+                let preferAnime = AnimeContextResolver.resolve(video: slide, override: nil).isAnime
 
-                        // Stage 1: Fetch Douban Rexxar + TMDB (API key or keyless read-only web fallback) concurrently
-                        async let doubanTask: StylizedTitleLogoService.DoubanFastMetadataResult? = shouldQueryDouban
-                            ? StylizedTitleLogoService.resolveDoubanFastMetadata(
-                                title: slide.title,
-                                year: slide.year,
-                                subjectIdHint: subjectIdHint,
-                                session: session
-                            )
-                            : nil
-                        async let tmdbTask: TmdbNetworkCoordinator.TmdbFastMetadataResult? = shouldQueryTmdb
-                            ? TmdbNetworkCoordinator.shared.fetchTmdbFastMetadata(
-                                title: slide.title,
-                                year: slide.year.isEmpty ? nil : slide.year,
-                                originalTitle: nil,
-                                apiKey: tmdbApiKey,
-                                session: session,
-                                storage: storage,
-                                preferAnime: preferAnime
-                            )
-                            : nil
-                        let (doubanMeta, initialTmdbMeta) = await (doubanTask, tmdbTask)
-                        guard !Task.isCancelled else { return }
+                // Stage 1: Fetch Douban Rexxar + TMDB (API key or keyless read-only web fallback) concurrently
+                async let doubanTask: StylizedTitleLogoService.DoubanFastMetadataResult? = shouldQueryDouban
+                    ? StylizedTitleLogoService.resolveDoubanFastMetadata(
+                        title: slide.title,
+                        year: slide.year,
+                        subjectIdHint: subjectIdHint,
+                        session: session,
+                        timeoutSeconds: 4.5
+                    )
+                    : nil
+                async let tmdbTask: TmdbNetworkCoordinator.TmdbFastMetadataResult? = shouldQueryTmdb
+                    ? TmdbNetworkCoordinator.shared.fetchTmdbFastMetadata(
+                        title: slide.title,
+                        year: slide.year.isEmpty ? nil : slide.year,
+                        originalTitle: nil,
+                        apiKey: tmdbApiKey,
+                        session: session,
+                        storage: storage,
+                        preferAnime: preferAnime,
+                        timeoutSeconds: 4.5
+                    )
+                    : nil
+                let (doubanMeta, initialTmdbMeta) = await (doubanTask, tmdbTask)
+                guard !Task.isCancelled else { return }
 
-                        // If TMDB missed on a localized/alias title, retry once with Douban's canonical/original title
-                        var resolvedTmdbMeta = initialTmdbMeta
-                        if shouldQueryTmdb, resolvedTmdbMeta == nil, let dm = doubanMeta {
-                            let canonical = dm.canonicalTitle.trimmingCharacters(in: .whitespacesAndNewlines)
-                            let orig = dm.originalTitle.trimmingCharacters(in: .whitespacesAndNewlines)
-                            let retryTitle = canonical.isEmpty ? slide.title : canonical
-                            let retryYear = dm.year.isEmpty ? slide.year : dm.year
-                            if retryTitle != slide.title || !orig.isEmpty {
-                                resolvedTmdbMeta = await TmdbNetworkCoordinator.shared.fetchTmdbFastMetadata(
-                                    title: retryTitle,
-                                    year: retryYear.isEmpty ? nil : retryYear,
-                                    originalTitle: orig.isEmpty ? nil : orig,
-                                    apiKey: tmdbApiKey,
-                                    session: session,
-                                    storage: storage,
-                                    preferAnime: preferAnime
-                                )
-                            }
-                        }
-                        guard !Task.isCancelled else { return }
-
-                        let canonicalForLookup: String = {
-                            let c = doubanMeta?.canonicalTitle.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-                            return c.isEmpty ? slide.title : c
-                        }()
-                        let stage1KnownRt = slide.rtScore
-                            ?? CuratedDiscoveryService.lookupKnownRtScore(forTitle: canonicalForLookup)
-                            ?? CuratedDiscoveryService.lookupKnownRtScore(forTitle: slide.title)
-
-                        let stage1Year = [doubanMeta?.year ?? "", resolvedTmdbMeta?.year ?? ""]
-                            .first { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty } ?? ""
-                        let stage1Area = [doubanMeta?.area ?? "", resolvedTmdbMeta?.area ?? ""]
-                            .first { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty } ?? ""
-                        let stage1Category = [doubanMeta?.mediaCategory ?? "", resolvedTmdbMeta?.mediaCategory ?? ""]
-                            .first { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty } ?? ""
-                        let stage1Genres = [doubanMeta?.genres ?? "", resolvedTmdbMeta?.genres ?? ""]
-                            .first { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty } ?? ""
-                        let stage1Intro = [doubanMeta?.intro ?? "", resolvedTmdbMeta?.overview ?? ""]
-                            .first { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty } ?? ""
-
-                        let stage1Patch = CmsVideo(
-                            id: slide.id,
-                            title: slide.title,
-                            poster: doubanMeta?.hdPosterUrl ?? "",
-                            year: stage1Year,
-                            area: stage1Area,
-                            actor: doubanMeta?.actors ?? "",
-                            director: doubanMeta?.directors ?? "",
-                            description: stage1Intro,
-                            tag: stage1Genres,
-                            doubanScore: doubanMeta?.rating,
-                            tmdbScore: resolvedTmdbMeta?.tmdbScore,
-                            rtScore: stage1KnownRt,
-                            mediaCategory: stage1Category
+                // If TMDB missed on a localized/alias title, retry once with Douban's canonical/original title
+                var resolvedTmdbMeta = initialTmdbMeta
+                if shouldQueryTmdb, resolvedTmdbMeta == nil, let dm = doubanMeta {
+                    let canonical = dm.canonicalTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+                    let orig = dm.originalTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+                    let retryTitle = canonical.isEmpty ? slide.title : canonical
+                    let retryYear = dm.year.isEmpty ? slide.year : dm.year
+                    if retryTitle != slide.title || !orig.isEmpty || (!retryYear.isEmpty && retryYear != slide.year) {
+                        resolvedTmdbMeta = await TmdbNetworkCoordinator.shared.fetchTmdbFastMetadata(
+                            title: retryTitle,
+                            year: retryYear.isEmpty ? nil : retryYear,
+                            originalTitle: orig.isEmpty ? nil : orig,
+                            apiKey: tmdbApiKey,
+                            session: session,
+                            storage: storage,
+                            preferAnime: preferAnime,
+                            timeoutSeconds: 4.5
                         )
-                        var latestVideo = Self.mergeEnrichedHeroVideo(base: slide, enriched: stage1Patch)
-                        var latestRtScore = stage1KnownRt
-                        var latestExtra = HeroExtraRatings(
-                            rtScore: latestRtScore ?? latestVideo.rtScore,
-                            rtAudienceScore: latestVideo.rtAudienceScore,
-                            imdbScore: latestVideo.imdbScore,
-                            metacriticScore: latestVideo.metacriticScore,
-                            traktScore: latestVideo.traktScore,
-                            letterboxdScore: latestVideo.letterboxdScore
-                        )
-                        if doubanMeta != nil || resolvedTmdbMeta != nil || stage1KnownRt != nil {
-                            let videoSnapshot = latestVideo
-                            let rtSnapshot = latestRtScore
-                            let extraSnapshot = latestExtra
-                            await MainActor.run { [weak self] in
-                                guard let self = self, self.store.activeSite?.key == expectedSiteKey else { return }
-                                self.applyEnrichedHeroVideoInPlace(
-                                    videoSnapshot,
-                                    doubanMeta: doubanMeta,
-                                    tmdbMeta: resolvedTmdbMeta,
-                                    rtScore: rtSnapshot,
-                                    extraRatings: extraSnapshot
-                                )
-                            }
-                        }
+                    }
+                }
+                guard !Task.isCancelled else { return }
+                let finalTmdbMeta = resolvedTmdbMeta
 
-                        guard !Task.isCancelled else { return }
+                let canonicalForLookup: String = {
+                    let c = doubanMeta?.canonicalTitle.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                    return c.isEmpty ? slide.title : c
+                }()
+                let stage1KnownRt = slide.rtScore
+                    ?? CuratedDiscoveryService.lookupKnownRtScore(forTitle: canonicalForLookup)
+                    ?? CuratedDiscoveryService.lookupKnownRtScore(forTitle: slide.title)
 
-                        let originalForLookup = [
-                            doubanMeta?.originalTitle ?? "",
-                            resolvedTmdbMeta?.originalTitle ?? "",
-                        ].first { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty } ?? ""
+                let stage1Year = [doubanMeta?.year ?? "", finalTmdbMeta?.year ?? ""]
+                    .first { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty } ?? ""
+                let stage1Area = [doubanMeta?.area ?? "", finalTmdbMeta?.area ?? ""]
+                    .first { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty } ?? ""
+                let stage1Category = [doubanMeta?.mediaCategory ?? "", finalTmdbMeta?.mediaCategory ?? ""]
+                    .first { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty } ?? ""
+                let stage1Genres = [doubanMeta?.genres ?? "", finalTmdbMeta?.genres ?? ""]
+                    .first { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty } ?? ""
+                let stage1Intro = [doubanMeta?.intro ?? "", finalTmdbMeta?.overview ?? ""]
+                    .first { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty } ?? ""
 
-                        // Stage 1.5: Official Multi-Rating API Routes (MDBList / OMDb / Trakt) with configurable
-                        // route priority (`auto` / `mdblist_first` / `omdb_first`) and optional custom mirrors.
-                        var resolvedAfterStage1 = HeroEditorialMetadataResolver.resolve(
-                            video: latestVideo,
+                let stage1Patch = CmsVideo(
+                    id: slide.id,
+                    title: slide.title,
+                    poster: doubanMeta?.hdPosterUrl ?? "",
+                    year: stage1Year,
+                    area: stage1Area,
+                    actor: doubanMeta?.actors ?? "",
+                    director: doubanMeta?.directors ?? "",
+                    description: stage1Intro,
+                    tag: stage1Genres,
+                    doubanScore: doubanMeta?.rating,
+                    tmdbScore: finalTmdbMeta?.tmdbScore,
+                    rtScore: stage1KnownRt,
+                    mediaCategory: stage1Category
+                )
+                var latestVideo = Self.mergeEnrichedHeroVideo(base: slide, enriched: stage1Patch)
+                var latestRtScore = stage1KnownRt
+                var latestExtra = HeroExtraRatings(
+                    rtScore: latestRtScore ?? latestVideo.rtScore,
+                    rtAudienceScore: latestVideo.rtAudienceScore,
+                    imdbScore: latestVideo.imdbScore,
+                    metacriticScore: latestVideo.metacriticScore,
+                    traktScore: latestVideo.traktScore,
+                    letterboxdScore: latestVideo.letterboxdScore
+                )
+                if doubanMeta != nil || finalTmdbMeta != nil || stage1KnownRt != nil {
+                    producedAnyMetadata = true
+                    let videoSnapshot = latestVideo
+                    let rtSnapshot = latestRtScore
+                    let extraSnapshot = latestExtra
+                    await MainActor.run { [weak self] in
+                        guard let self = self, self.store.activeSite?.key == expectedSiteKey else { return }
+                        self.applyEnrichedHeroVideoInPlace(
+                            videoSnapshot,
                             doubanMeta: doubanMeta,
-                            tmdbMeta: resolvedTmdbMeta,
-                            rtScoreOverride: latestRtScore,
-                            extraRatings: latestExtra
+                            tmdbMeta: finalTmdbMeta,
+                            rtScore: rtSnapshot,
+                            extraRatings: extraSnapshot
                         )
-                        let mediaTypeHint = resolvedTmdbMeta?.mediaType ?? (stage1Category == "电影" ? "movie" : "tv")
-                        var resolvedImdbId = ""
-                        var stage15Tmdb: Double? = nil
-                        var stage15Rt: Int? = latestExtra.rtScore
-                        var stage15RtAud: Int? = latestExtra.rtAudienceScore
-                        var stage15Imdb: Double? = latestExtra.imdbScore
-                        var stage15Mc: Int? = latestExtra.metacriticScore
-                        var stage15Trakt: Double? = latestExtra.traktScore
-                        var stage15Lb: Double? = latestExtra.letterboxdScore
-                        var stage15Mutated = false
+                    }
+                }
 
-                        func runMdblistIfNeeded() async {
-                            guard !mdblistApiKey.isEmpty, !Task.isCancelled else { return }
-                            let needAnyFromMdblist =
-                                (displayOpts.showRottenTomatoesRating && stage15Rt == nil)
-                                || (displayOpts.showRtAudienceRating && stage15RtAud == nil)
-                                || (displayOpts.showImdbRating && stage15Imdb == nil)
-                                || (displayOpts.showMetacriticRating && stage15Mc == nil)
-                                || (displayOpts.showTraktRating && stage15Trakt == nil)
-                                || (displayOpts.showLetterboxdRating && stage15Lb == nil)
-                                || (displayOpts.showTmdbRating && resolvedAfterStage1.tmdbScore == nil)
-                            guard needAnyFromMdblist else { return }
-                            if let mdb = await StylizedTitleLogoService.fetchMdblistRatings(
-                                tmdbId: resolvedTmdbMeta?.tmdbId,
-                                mediaType: mediaTypeHint,
-                                title: canonicalForLookup,
-                                originalTitle: originalForLookup,
-                                year: resolvedAfterStage1.year,
-                                apiKey: mdblistApiKey,
-                                session: session,
-                                mirrorBaseUrl: mdblistMirror
-                            ), !Task.isCancelled {
-                                if !mdb.imdbId.isEmpty && resolvedImdbId.isEmpty {
-                                    resolvedImdbId = mdb.imdbId
-                                }
-                                if stage15Rt == nil, let v = mdb.rtScore { stage15Rt = v; stage15Mutated = true }
-                                if stage15RtAud == nil, let v = mdb.rtAudienceScore { stage15RtAud = v; stage15Mutated = true }
-                                if stage15Tmdb == nil, let v = mdb.tmdbScore { stage15Tmdb = v; stage15Mutated = true }
-                                if stage15Imdb == nil, let v = mdb.imdbScore { stage15Imdb = v; stage15Mutated = true }
-                                if stage15Mc == nil, let v = mdb.metacriticScore { stage15Mc = v; stage15Mutated = true }
-                                if stage15Trakt == nil, let v = mdb.traktScore { stage15Trakt = v; stage15Mutated = true }
-                                if stage15Lb == nil, let v = mdb.letterboxdScore { stage15Lb = v; stage15Mutated = true }
-                            }
+                guard !Task.isCancelled else { return }
+
+                let originalForLookup = [
+                    doubanMeta?.originalTitle ?? "",
+                    finalTmdbMeta?.originalTitle ?? "",
+                ].first { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty } ?? ""
+
+                // Stage 1.5: Official Multi-Rating API Routes (MDBList / OMDb / Trakt) with configurable
+                // route priority (`auto` / `mdblist_first` / `omdb_first`) and optional custom mirrors.
+                var resolvedAfterStage1 = HeroEditorialMetadataResolver.resolve(
+                    video: latestVideo,
+                    doubanMeta: doubanMeta,
+                    tmdbMeta: finalTmdbMeta,
+                    rtScoreOverride: latestRtScore,
+                    extraRatings: latestExtra
+                )
+                let mediaTypeHint = finalTmdbMeta?.mediaType ?? (stage1Category == "电影" ? "movie" : "tv")
+                var resolvedImdbId = ""
+                var stage15Tmdb: Double? = nil
+                var stage15Rt: Int? = latestExtra.rtScore
+                var stage15RtAud: Int? = latestExtra.rtAudienceScore
+                var stage15Imdb: Double? = latestExtra.imdbScore
+                var stage15Mc: Int? = latestExtra.metacriticScore
+                var stage15Trakt: Double? = latestExtra.traktScore
+                var stage15Lb: Double? = latestExtra.letterboxdScore
+                var stage15Mutated = false
+
+                func runMdblistIfNeeded() async {
+                    guard !mdblistApiKey.isEmpty, !Task.isCancelled else { return }
+                    let needAnyFromMdblist =
+                        (displayOpts.showRottenTomatoesRating && stage15Rt == nil)
+                        || (displayOpts.showRtAudienceRating && stage15RtAud == nil)
+                        || (displayOpts.showImdbRating && stage15Imdb == nil)
+                        || (displayOpts.showMetacriticRating && stage15Mc == nil)
+                        || (displayOpts.showTraktRating && stage15Trakt == nil)
+                        || (displayOpts.showLetterboxdRating && stage15Lb == nil)
+                        || (displayOpts.showTmdbRating && resolvedAfterStage1.tmdbScore == nil)
+                    guard needAnyFromMdblist else { return }
+                    if let mdb = await StylizedTitleLogoService.fetchMdblistRatings(
+                        tmdbId: finalTmdbMeta?.tmdbId,
+                        mediaType: mediaTypeHint,
+                        title: canonicalForLookup,
+                        originalTitle: originalForLookup,
+                        year: resolvedAfterStage1.year,
+                        apiKey: mdblistApiKey,
+                        session: session,
+                        mirrorBaseUrl: mdblistMirror
+                    ), !Task.isCancelled {
+                        if !mdb.imdbId.isEmpty && resolvedImdbId.isEmpty {
+                            resolvedImdbId = mdb.imdbId
                         }
+                        if stage15Rt == nil, let v = mdb.rtScore { stage15Rt = v; stage15Mutated = true }
+                        if stage15RtAud == nil, let v = mdb.rtAudienceScore { stage15RtAud = v; stage15Mutated = true }
+                        if stage15Tmdb == nil, let v = mdb.tmdbScore { stage15Tmdb = v; stage15Mutated = true }
+                        if stage15Imdb == nil, let v = mdb.imdbScore { stage15Imdb = v; stage15Mutated = true }
+                        if stage15Mc == nil, let v = mdb.metacriticScore { stage15Mc = v; stage15Mutated = true }
+                        if stage15Trakt == nil, let v = mdb.traktScore { stage15Trakt = v; stage15Mutated = true }
+                        if stage15Lb == nil, let v = mdb.letterboxdScore { stage15Lb = v; stage15Mutated = true }
+                    }
+                }
 
-                        func runOmdbIfNeeded() async {
-                            guard !omdbApiKey.isEmpty, !Task.isCancelled else { return }
-                            let needAnyFromOmdb =
-                                (displayOpts.showRottenTomatoesRating && stage15Rt == nil)
-                                || (displayOpts.showImdbRating && stage15Imdb == nil)
-                                || (displayOpts.showMetacriticRating && stage15Mc == nil)
-                            guard needAnyFromOmdb else { return }
-                            if let omdb = await StylizedTitleLogoService.fetchOmdbRatings(
-                                imdbId: resolvedImdbId.isEmpty ? nil : resolvedImdbId,
-                                title: canonicalForLookup,
-                                originalTitle: originalForLookup,
-                                year: resolvedAfterStage1.year,
-                                mediaType: mediaTypeHint,
-                                apiKey: omdbApiKey,
-                                mirrorBaseUrl: omdbMirror,
-                                session: session
-                            ), !Task.isCancelled {
-                                if !omdb.imdbId.isEmpty && resolvedImdbId.isEmpty {
-                                    resolvedImdbId = omdb.imdbId
-                                }
-                                if stage15Rt == nil, let v = omdb.rtScore { stage15Rt = v; stage15Mutated = true }
-                                if stage15Imdb == nil, let v = omdb.imdbScore { stage15Imdb = v; stage15Mutated = true }
-                                if stage15Mc == nil, let v = omdb.metacriticScore { stage15Mc = v; stage15Mutated = true }
-                            }
+                func runOmdbIfNeeded() async {
+                    guard !omdbApiKey.isEmpty, !Task.isCancelled else { return }
+                    let needAnyFromOmdb =
+                        (displayOpts.showRottenTomatoesRating && stage15Rt == nil)
+                        || (displayOpts.showImdbRating && stage15Imdb == nil)
+                        || (displayOpts.showMetacriticRating && stage15Mc == nil)
+                    guard needAnyFromOmdb else { return }
+                    if let omdb = await StylizedTitleLogoService.fetchOmdbRatings(
+                        imdbId: resolvedImdbId.isEmpty ? nil : resolvedImdbId,
+                        title: canonicalForLookup,
+                        originalTitle: originalForLookup,
+                        year: resolvedAfterStage1.year,
+                        mediaType: mediaTypeHint,
+                        apiKey: omdbApiKey,
+                        mirrorBaseUrl: omdbMirror,
+                        session: session
+                    ), !Task.isCancelled {
+                        if !omdb.imdbId.isEmpty && resolvedImdbId.isEmpty {
+                            resolvedImdbId = omdb.imdbId
                         }
+                        if stage15Rt == nil, let v = omdb.rtScore { stage15Rt = v; stage15Mutated = true }
+                        if stage15Imdb == nil, let v = omdb.imdbScore { stage15Imdb = v; stage15Mutated = true }
+                        if stage15Mc == nil, let v = omdb.metacriticScore { stage15Mc = v; stage15Mutated = true }
+                    }
+                }
 
-                        func runTraktIfNeeded() async {
-                            guard !traktClientId.isEmpty, !Task.isCancelled else { return }
-                            let needTraktScore = displayOpts.showTraktRating && stage15Trakt == nil
-                            let needImdbBridgeForOmdb = resolvedImdbId.isEmpty && !omdbApiKey.isEmpty && (
-                                (displayOpts.showImdbRating && stage15Imdb == nil)
-                                    || (displayOpts.showMetacriticRating && stage15Mc == nil)
-                                    || (displayOpts.showRottenTomatoesRating && stage15Rt == nil)
-                            )
-                            guard needTraktScore || needImdbBridgeForOmdb else { return }
-                            if let trakt = await StylizedTitleLogoService.fetchTraktRatings(
-                                tmdbId: resolvedTmdbMeta?.tmdbId,
-                                mediaType: mediaTypeHint,
-                                title: canonicalForLookup,
-                                originalTitle: originalForLookup,
-                                year: resolvedAfterStage1.year,
-                                clientId: traktClientId,
-                                mirrorBaseUrl: traktMirror,
-                                session: session
-                            ), !Task.isCancelled {
-                                if !trakt.imdbId.isEmpty && resolvedImdbId.isEmpty {
-                                    resolvedImdbId = trakt.imdbId
-                                }
-                                if stage15Trakt == nil, let v = trakt.traktScore { stage15Trakt = v; stage15Mutated = true }
-                            }
+                func runTraktIfNeeded() async {
+                    guard !traktClientId.isEmpty, !Task.isCancelled else { return }
+                    let needTraktScore = displayOpts.showTraktRating && stage15Trakt == nil
+                    let needImdbBridgeForOmdb = resolvedImdbId.isEmpty && !omdbApiKey.isEmpty && (
+                        (displayOpts.showImdbRating && stage15Imdb == nil)
+                            || (displayOpts.showMetacriticRating && stage15Mc == nil)
+                            || (displayOpts.showRottenTomatoesRating && stage15Rt == nil)
+                    )
+                    guard needTraktScore || needImdbBridgeForOmdb else { return }
+                    if let trakt = await StylizedTitleLogoService.fetchTraktRatings(
+                        tmdbId: finalTmdbMeta?.tmdbId,
+                        mediaType: mediaTypeHint,
+                        title: canonicalForLookup,
+                        originalTitle: originalForLookup,
+                        year: resolvedAfterStage1.year,
+                        clientId: traktClientId,
+                        mirrorBaseUrl: traktMirror,
+                        session: session
+                    ), !Task.isCancelled {
+                        if !trakt.imdbId.isEmpty && resolvedImdbId.isEmpty {
+                            resolvedImdbId = trakt.imdbId
                         }
+                        if stage15Trakt == nil, let v = trakt.traktScore { stage15Trakt = v; stage15Mutated = true }
+                    }
+                }
 
-                        if routePriority == "omdb_first" {
-                            await runTraktIfNeeded()
-                            await runOmdbIfNeeded()
-                            await runMdblistIfNeeded()
-                        } else {
-                            await runMdblistIfNeeded()
-                            await runTraktIfNeeded()
-                            await runOmdbIfNeeded()
-                        }
+                if routePriority == "omdb_first" {
+                    await runTraktIfNeeded()
+                    await runOmdbIfNeeded()
+                    await runMdblistIfNeeded()
+                } else {
+                    await runMdblistIfNeeded()
+                    await runTraktIfNeeded()
+                    await runOmdbIfNeeded()
+                }
 
-                        if stage15Mutated && !Task.isCancelled {
-                            let extraPatch = HeroExtraRatings(
-                                rtScore: stage15Rt,
-                                rtAudienceScore: stage15RtAud,
-                                imdbScore: stage15Imdb,
-                                metacriticScore: stage15Mc,
-                                traktScore: stage15Trakt,
-                                letterboxdScore: stage15Lb
-                            )
-                            let apiPatch = CmsVideo(
-                                id: slide.id,
-                                title: slide.title,
-                                tmdbScore: stage15Tmdb,
-                                rtScore: stage15Rt,
-                                rtAudienceScore: stage15RtAud,
-                                imdbScore: stage15Imdb,
-                                metacriticScore: stage15Mc,
-                                traktScore: stage15Trakt,
-                                letterboxdScore: stage15Lb
-                            )
-                            latestVideo = Self.mergeEnrichedHeroVideo(base: latestVideo, enriched: apiPatch)
-                            latestRtScore = stage15Rt ?? latestRtScore
-                            latestExtra = extraPatch
-                            let videoSnapshot = latestVideo
-                            let rtSnapshot = latestRtScore
-                            await MainActor.run { [weak self] in
-                                guard let self = self, self.store.activeSite?.key == expectedSiteKey else { return }
-                                self.applyEnrichedHeroVideoInPlace(
-                                    videoSnapshot,
-                                    doubanMeta: doubanMeta,
-                                    tmdbMeta: resolvedTmdbMeta,
-                                    rtScore: rtSnapshot,
-                                    extraRatings: extraPatch
-                                )
-                            }
-                            resolvedAfterStage1 = HeroEditorialMetadataResolver.resolve(
-                                video: latestVideo,
-                                doubanMeta: doubanMeta,
-                                tmdbMeta: resolvedTmdbMeta,
-                                rtScoreOverride: latestRtScore,
-                                extraRatings: extraPatch
-                            )
-                        }
-
-                        guard !Task.isCancelled else { return }
-
-                        // Stage 2: Zero-VPN Bing Tri-Rating Bridge for still-missing enabled scores
-                        let needRt = displayOpts.showRottenTomatoesRating && (resolvedAfterStage1.rtScore == nil)
-                        let needTmdb = displayOpts.showTmdbRating && (resolvedAfterStage1.tmdbScore == nil)
-                        let needDouban = displayOpts.showDoubanRating && (resolvedAfterStage1.doubanScore == nil)
-                        guard needRt || needTmdb || needDouban else { return }
-
-                        let fallback = await StylizedTitleLogoService.resolveRottenTomatoesAndFallbackScores(
-                            title: canonicalForLookup,
-                            originalTitle: originalForLookup,
-                            year: resolvedAfterStage1.year,
-                            needRt: needRt,
-                            needTmdb: needTmdb,
-                            needDouban: needDouban,
-                            session: session
+                if stage15Mutated && !Task.isCancelled {
+                    producedAnyMetadata = true
+                    let extraPatch = HeroExtraRatings(
+                        rtScore: stage15Rt,
+                        rtAudienceScore: stage15RtAud,
+                        imdbScore: stage15Imdb,
+                        metacriticScore: stage15Mc,
+                        traktScore: stage15Trakt,
+                        letterboxdScore: stage15Lb
+                    )
+                    let apiPatch = CmsVideo(
+                        id: slide.id,
+                        title: slide.title,
+                        tmdbScore: stage15Tmdb,
+                        rtScore: stage15Rt,
+                        rtAudienceScore: stage15RtAud,
+                        imdbScore: stage15Imdb,
+                        metacriticScore: stage15Mc,
+                        traktScore: stage15Trakt,
+                        letterboxdScore: stage15Lb
+                    )
+                    latestVideo = Self.mergeEnrichedHeroVideo(base: latestVideo, enriched: apiPatch)
+                    latestRtScore = stage15Rt ?? latestRtScore
+                    latestExtra = extraPatch
+                    let videoSnapshot = latestVideo
+                    let rtSnapshot = latestRtScore
+                    await MainActor.run { [weak self] in
+                        guard let self = self, self.store.activeSite?.key == expectedSiteKey else { return }
+                        self.applyEnrichedHeroVideoInPlace(
+                            videoSnapshot,
+                            doubanMeta: doubanMeta,
+                            tmdbMeta: finalTmdbMeta,
+                            rtScore: rtSnapshot,
+                            extraRatings: extraPatch
                         )
-                        guard !Task.isCancelled else { return }
+                    }
+                    resolvedAfterStage1 = HeroEditorialMetadataResolver.resolve(
+                        video: latestVideo,
+                        doubanMeta: doubanMeta,
+                        tmdbMeta: finalTmdbMeta,
+                        rtScoreOverride: latestRtScore,
+                        extraRatings: extraPatch
+                    )
+                }
 
-                        if fallback.rtScore != nil || fallback.tmdbScore != nil || fallback.doubanScore != nil {
-                            let stage2Patch = CmsVideo(
-                                id: slide.id,
-                                title: slide.title,
-                                doubanScore: fallback.doubanScore,
-                                tmdbScore: fallback.tmdbScore,
-                                rtScore: fallback.rtScore
-                            )
-                            let stage2Video = Self.mergeEnrichedHeroVideo(base: latestVideo, enriched: stage2Patch)
-                            let finalRt = fallback.rtScore ?? latestRtScore
-                            let finalExtra = HeroExtraRatings(
-                                rtScore: finalRt ?? latestExtra.rtScore,
-                                rtAudienceScore: latestExtra.rtAudienceScore,
-                                imdbScore: latestExtra.imdbScore,
-                                metacriticScore: latestExtra.metacriticScore,
-                                traktScore: latestExtra.traktScore,
-                                letterboxdScore: latestExtra.letterboxdScore
-                            )
-                            await MainActor.run { [weak self] in
-                                guard let self = self, self.store.activeSite?.key == expectedSiteKey else { return }
-                                self.applyEnrichedHeroVideoInPlace(
-                                    stage2Video,
-                                    doubanMeta: doubanMeta,
-                                    tmdbMeta: resolvedTmdbMeta,
-                                    rtScore: finalRt,
-                                    extraRatings: finalExtra
-                                )
-                            }
-                        }
+                guard !Task.isCancelled else { return }
+
+                // Stage 2: Zero-VPN Bing Tri-Rating Bridge for still-missing enabled scores
+                let needRt = displayOpts.showRottenTomatoesRating && (resolvedAfterStage1.rtScore == nil)
+                let needTmdb = displayOpts.showTmdbRating && (resolvedAfterStage1.tmdbScore == nil)
+                let needDouban = displayOpts.showDoubanRating && (resolvedAfterStage1.doubanScore == nil)
+                guard needRt || needTmdb || needDouban else { return }
+
+                let fallback = await StylizedTitleLogoService.resolveRottenTomatoesAndFallbackScores(
+                    title: canonicalForLookup,
+                    originalTitle: originalForLookup,
+                    year: resolvedAfterStage1.year,
+                    needRt: needRt,
+                    needTmdb: needTmdb,
+                    needDouban: needDouban,
+                    session: session
+                )
+                guard !Task.isCancelled else { return }
+
+                if fallback.rtScore != nil || fallback.tmdbScore != nil || fallback.doubanScore != nil {
+                    producedAnyMetadata = true
+                    let stage2Patch = CmsVideo(
+                        id: slide.id,
+                        title: slide.title,
+                        doubanScore: fallback.doubanScore,
+                        tmdbScore: fallback.tmdbScore,
+                        rtScore: fallback.rtScore
+                    )
+                    let stage2Video = Self.mergeEnrichedHeroVideo(base: latestVideo, enriched: stage2Patch)
+                    let finalRt = fallback.rtScore ?? latestRtScore
+                    let finalExtra = HeroExtraRatings(
+                        rtScore: finalRt ?? latestExtra.rtScore,
+                        rtAudienceScore: latestExtra.rtAudienceScore,
+                        imdbScore: latestExtra.imdbScore,
+                        metacriticScore: latestExtra.metacriticScore,
+                        traktScore: latestExtra.traktScore,
+                        letterboxdScore: latestExtra.letterboxdScore
+                    )
+                    await MainActor.run { [weak self] in
+                        guard let self = self, self.store.activeSite?.key == expectedSiteKey else { return }
+                        self.applyEnrichedHeroVideoInPlace(
+                            stage2Video,
+                            doubanMeta: doubanMeta,
+                            tmdbMeta: finalTmdbMeta,
+                            rtScore: finalRt,
+                            extraRatings: finalExtra
+                        )
+                    }
+                }
             }
             heroEnrichmentTasksByKey[dedupKey] = slideTask
         }
@@ -10659,6 +10816,9 @@ public final class HomeViewController: UIViewController,
         if let cIdx = catalogVideos.firstIndex(where: { $0.id == updated.id }) {
             catalogVideos[cIdx] = Self.mergeEnrichedHeroVideo(base: catalogVideos[cIdx], enriched: updated)
         }
+        if let hIdx = store.activeSiteHomeVideos.firstIndex(where: { $0.id == updated.id }) {
+            store.activeSiteHomeVideos[hIdx] = Self.mergeEnrichedHeroVideo(base: store.activeSiteHomeVideos[hIdx], enriched: updated)
+        }
         if updatedSiteHero,
            let site = store.activeSite,
            !site.isEffectivelyPrivate
@@ -10672,6 +10832,7 @@ public final class HomeViewController: UIViewController,
         let cachedRt = enrichedHeroRtScoreById[updated.id]
         let cachedExtra = enrichedHeroExtraRatingsById[updated.id]
 
+        var updatedHeroCellIds = Set<ObjectIdentifier>()
         if isDuoSplitStageActive && duoSplitHeroSlideView.currentHeroVideoId == updated.id {
             duoSplitHeroSlideView.updateEnrichedMetadata(
                 video: latest,
@@ -10683,6 +10844,7 @@ public final class HomeViewController: UIViewController,
         }
         for cell in collectionView.visibleCells {
             if let heroCell = cell as? HomeHeroSlideCell, heroCell.currentHeroVideoId == updated.id {
+                updatedHeroCellIds.insert(ObjectIdentifier(heroCell))
                 heroCell.updateEnrichedMetadata(
                     video: latest,
                     doubanMeta: cachedDouban,
@@ -10692,6 +10854,262 @@ public final class HomeViewController: UIViewController,
                 )
             }
         }
+        if let dataSource = dataSource,
+           let heroSecIdx = dataSource.snapshot().sectionIdentifiers.firstIndex(of: .hero),
+           heroSecIdx < collectionView.numberOfSections,
+           let heroItemIdx = heroSlides.firstIndex(where: { $0.id == updated.id }),
+           heroItemIdx < collectionView.numberOfItems(inSection: heroSecIdx),
+           let offscreenHeroCell = collectionView.cellForItem(at: IndexPath(item: heroItemIdx, section: heroSecIdx)) as? HomeHeroSlideCell,
+           offscreenHeroCell.currentHeroVideoId == updated.id,
+           !updatedHeroCellIds.contains(ObjectIdentifier(offscreenHeroCell))
+        {
+            offscreenHeroCell.updateEnrichedMetadata(
+                video: latest,
+                doubanMeta: cachedDouban,
+                tmdbMeta: cachedTmdb,
+                rtScoreOverride: cachedRt,
+                extraRatings: cachedExtra
+            )
+        }
+
+        if let dataSource = dataSource {
+            let isPrivate = (store.activeSite?.isEffectivelyPrivate ?? false) || store.isPrivacySpaceUnlocked
+            if !isPrivate {
+                let activeHeaders = store.activeSite?.headers ?? [:]
+                let activeSiteName = store.activeSite?.name
+                let subtitleMode = store.storage.preferences().cardSubtitleMode
+                for indexPath in collectionView.indexPathsForVisibleItems {
+                    guard let item = dataSource.itemIdentifier(for: indexPath) else { continue }
+                    switch item {
+                    case .gridVideo(let gridVid) where gridVid.id == updated.id:
+                        if let posterCell = collectionView.cellForItem(at: indexPath) as? PosterCardCell {
+                            let baseVideo = catalogVideos.first(where: { $0.id == updated.id }) ?? gridVid
+                            posterCell.syncEnrichedModel(
+                                makeGridPosterCardModel(
+                                    for: baseVideo,
+                                    isPrivate: false,
+                                    activeHeaders: activeHeaders,
+                                    activeSiteName: activeSiteName,
+                                    subtitleMode: subtitleMode
+                                )
+                            )
+                        }
+                    case .hotStreamVideo(let rank, let hotVid) where hotVid.id == updated.id:
+                        if let posterCell = collectionView.cellForItem(at: indexPath) as? PosterCardCell {
+                            let effectiveVideo = enrichedHeroVideoById[updated.id].map {
+                                Self.mergeEnrichedHeroVideo(base: hotVid, enriched: $0)
+                            } ?? hotVid
+                            let hotPres = HeroEditorialMetadataResolver.resolvePosterCardPresentation(
+                                video: effectiveVideo,
+                                siteName: "精选发现",
+                                subtitleMode: subtitleMode,
+                                explicitBadgeOverride: "TOP \(rank)",
+                                doubanMeta: cachedDouban,
+                                tmdbMeta: cachedTmdb
+                            )
+                            let hotDecision = AnimeContextResolver.resolve(video: effectiveVideo)
+                            posterCell.syncEnrichedModel(PosterCardModel(
+                                id: "hot|\(effectiveVideo.id)",
+                                title: effectiveVideo.title,
+                                subtitle: hotPres.subtitle,
+                                badge: hotPres.badge,
+                                rating: hotPres.rating,
+                                posterURL: effectiveVideo.poster,
+                                isPrivate: false,
+                                year: effectiveVideo.year,
+                                wantMotionComic: hotDecision.isMotionComic,
+                                isAnime: hotDecision.isAnime
+                            ))
+                        }
+                    default:
+                        break
+                    }
+                }
+            }
+        }
+    }
+
+    private func catalogVideoNeedsCardHydration(_ video: CmsVideo) -> Bool {
+        let merged = enrichedHeroVideoById[video.id].map { Self.mergeEnrichedHeroVideo(base: video, enriched: $0) } ?? video
+        let meta = HeroEditorialMetadataResolver.resolve(
+            video: merged,
+            doubanMeta: enrichedHeroDoubanMetaById[video.id],
+            tmdbMeta: enrichedHeroTmdbMetaById[video.id]
+        )
+        let hasYearAndArea = !meta.year.isEmpty && !meta.countryArea.isEmpty
+        let hasScore = (meta.doubanScore != nil || meta.tmdbScore != nil || meta.imdbScore != nil)
+        return !(hasYearAndArea && hasScore)
+    }
+
+    private func prewarmInitialCatalogGridMetadataIfNeeded() {
+        guard !store.isSimulatorDemoMode,
+              !store.isPrivacySpaceUnlocked,
+              !catalogVideos.isEmpty,
+              let activeSite = store.activeSite,
+              !activeSite.isEffectivelyPrivate
+        else { return }
+        for video in catalogVideos.prefix(18) where !video.isBrowsableFolderItem {
+            enqueueCatalogGridVideoHydrationIfNeeded(video)
+        }
+    }
+
+    private func enqueueCatalogGridVideoHydrationIfNeeded(_ video: CmsVideo) {
+        guard !store.isSimulatorDemoMode,
+              !store.isPrivacySpaceUnlocked,
+              !video.isBrowsableFolderItem,
+              let activeSite = store.activeSite,
+              !activeSite.isEffectivelyPrivate,
+              catalogVideoNeedsCardHydration(video)
+        else { return }
+        let dedupKey = "\(activeSite.key)|\(video.id)"
+        guard !enrichedHeroVideoKeys.contains(dedupKey) else { return }
+        if !pendingGridHydrationVideos.contains(where: { $0.id == video.id }) {
+            if pendingGridHydrationVideos.count >= 24 {
+                pendingGridHydrationVideos.removeFirst()
+            }
+            pendingGridHydrationVideos.append(video)
+        }
+        drainPendingGridHydrationQueueIfNeeded()
+    }
+
+    private func drainPendingGridHydrationQueueIfNeeded() {
+        guard !store.isSimulatorDemoMode,
+              !store.isPrivacySpaceUnlocked,
+              let activeSite = store.activeSite,
+              !activeSite.isEffectivelyPrivate
+        else {
+            pendingGridHydrationVideos.removeAll()
+            return
+        }
+        let maxConcurrentEnrichments = 10
+        let expectedSiteKey = activeSite.key
+        let session = heroEnrichmentSession
+        let tmdbApiKey = cachedTmdbApiKey.isEmpty ? store.storage.tmdbApiKey() : cachedTmdbApiKey
+        let storage = store.storage
+
+        while heroEnrichmentTasksByKey.count < maxConcurrentEnrichments && !pendingGridHydrationVideos.isEmpty {
+            let candidate = pendingGridHydrationVideos.removeFirst()
+            let dedupKey = "\(expectedSiteKey)|\(candidate.id)"
+            guard !enrichedHeroVideoKeys.contains(dedupKey),
+                  catalogVideoNeedsCardHydration(candidate)
+            else { continue }
+
+            enrichedHeroVideoKeys.insert(dedupKey)
+            let taskToken = UUID()
+            heroEnrichmentTaskTokenByKey[dedupKey] = taskToken
+            let preferAnime = AnimeContextResolver.resolve(video: candidate, override: nil).isAnime
+
+            let gridTask = Task { [weak self] in
+                var producedAnyMetadata = false
+                defer {
+                    let didProduce = producedAnyMetadata
+                    let wasCancelled = Task.isCancelled
+                    Task { @MainActor [weak self] in
+                        guard let self = self else { return }
+                        if self.heroEnrichmentTaskTokenByKey[dedupKey] == taskToken {
+                            self.heroEnrichmentTaskTokenByKey.removeValue(forKey: dedupKey)
+                            self.heroEnrichmentTasksByKey.removeValue(forKey: dedupKey)
+                            if wasCancelled {
+                                self.enrichedHeroVideoKeys.remove(dedupKey)
+                            } else if !didProduce && self.store.activeSite?.key == expectedSiteKey {
+                                let retries = self.heroEnrichmentRetryCountByKey[dedupKey] ?? 0
+                                if retries < 1 {
+                                    self.heroEnrichmentRetryCountByKey[dedupKey] = retries + 1
+                                    self.enrichedHeroVideoKeys.remove(dedupKey)
+                                }
+                            }
+                        }
+                        self.drainPendingGridHydrationQueueIfNeeded()
+                    }
+                }
+
+                async let doubanTask = StylizedTitleLogoService.resolveDoubanFastMetadata(
+                    title: candidate.title,
+                    year: candidate.year,
+                    subjectIdHint: nil,
+                    session: session,
+                    timeoutSeconds: 4.0
+                )
+                async let tmdbTask = TmdbNetworkCoordinator.shared.fetchTmdbFastMetadata(
+                    title: candidate.title,
+                    year: candidate.year.isEmpty ? nil : candidate.year,
+                    originalTitle: nil,
+                    apiKey: tmdbApiKey,
+                    session: session,
+                    storage: storage,
+                    preferAnime: preferAnime,
+                    timeoutSeconds: 4.0
+                )
+                let (doubanMeta, tmdbMeta) = await (doubanTask, tmdbTask)
+                guard !Task.isCancelled else { return }
+                guard doubanMeta != nil || tmdbMeta != nil else { return }
+
+                producedAnyMetadata = true
+                let patchYear = [doubanMeta?.year ?? "", tmdbMeta?.year ?? ""]
+                    .first { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty } ?? ""
+                let patchArea = [doubanMeta?.area ?? "", tmdbMeta?.area ?? ""]
+                    .first { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty } ?? ""
+                let patchCategory = [doubanMeta?.mediaCategory ?? "", tmdbMeta?.mediaCategory ?? ""]
+                    .first { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty } ?? ""
+                let patchGenres = [doubanMeta?.genres ?? "", tmdbMeta?.genres ?? ""]
+                    .first { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty } ?? ""
+                let patchIntro = [doubanMeta?.intro ?? "", tmdbMeta?.overview ?? ""]
+                    .first { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty } ?? ""
+
+                let patch = CmsVideo(
+                    id: candidate.id,
+                    title: candidate.title,
+                    poster: doubanMeta?.hdPosterUrl ?? "",
+                    year: patchYear,
+                    area: patchArea,
+                    actor: doubanMeta?.actors ?? "",
+                    director: doubanMeta?.directors ?? "",
+                    description: patchIntro,
+                    tag: patchGenres,
+                    doubanScore: doubanMeta?.rating,
+                    tmdbScore: tmdbMeta?.tmdbScore,
+                    mediaCategory: patchCategory
+                )
+                let merged = Self.mergeEnrichedHeroVideo(base: candidate, enriched: patch)
+                await MainActor.run { [weak self] in
+                    guard let self = self,
+                          !self.store.isPrivacySpaceUnlocked,
+                          self.store.activeSite?.key == expectedSiteKey
+                    else { return }
+                    self.applyEnrichedHeroVideoInPlace(
+                        merged,
+                        doubanMeta: doubanMeta,
+                        tmdbMeta: tmdbMeta
+                    )
+                }
+            }
+            heroEnrichmentTasksByKey[dedupKey] = gridTask
+        }
+    }
+
+    private func syncCachedEnrichedMetadata(to heroCell: HomeHeroSlideCell, for video: CmsVideo) {
+        let slideIsCurated = heroSlidesAreCuratedFallback || video.id.hasPrefix("curated:")
+        let effectivePrivate = slideIsCurated ? false : (store.activeSite?.isEffectivelyPrivate ?? false)
+        guard !effectivePrivate, heroCell.currentHeroVideoId == video.id else { return }
+        let cachedDouban = enrichedHeroDoubanMetaById[video.id]
+        let cachedTmdb = enrichedHeroTmdbMetaById[video.id]
+        let cachedRt = enrichedHeroRtScoreById[video.id]
+        let cachedExtra = enrichedHeroExtraRatingsById[video.id]
+        let cachedVideo = enrichedHeroVideoById[video.id]
+        guard cachedDouban != nil
+            || cachedTmdb != nil
+            || cachedRt != nil
+            || (cachedExtra?.hasAnyScore ?? false)
+            || cachedVideo != nil
+        else { return }
+        let latest = heroSlides.first(where: { $0.id == video.id }) ?? cachedVideo ?? video
+        heroCell.updateEnrichedMetadata(
+            video: latest,
+            doubanMeta: cachedDouban,
+            tmdbMeta: cachedTmdb,
+            rtScoreOverride: cachedRt,
+            extraRatings: cachedExtra
+        )
     }
 
     private static func mergeEnrichedHeroVideo(base: CmsVideo, enriched: CmsVideo) -> CmsVideo {
@@ -10884,7 +11302,9 @@ public final class HomeViewController: UIViewController,
             StylizedTitleLogoService.shared.clearAllCaches()
             CinemaDepthTitleView.clearAllDecodedLogoCaches()
             PosterImageLoader.shared.clearTransientFailureCachesForRefresh()
+            cancelAllHeroEnrichmentTasks(removeInFlightKeys: true)
             enrichedHeroVideoKeys.removeAll()
+            heroEnrichmentRetryCountByKey.removeAll()
             enrichedHeroTmdbMetaById.removeAll()
             heroDataVersion &+= 1
         }
@@ -10934,6 +11354,9 @@ public final class HomeViewController: UIViewController,
             }
         }
 
+        if store.isPrivacySpaceUnlocked {
+            cancelAllHeroEnrichmentTasks(removeInFlightKeys: true)
+        }
         let currentSiteKey = store.activeSite?.key
         let siteKeyChanged = (currentSiteKey != lastLoadedSiteKey)
         updateFloatingHeaderControls()
@@ -10960,8 +11383,11 @@ public final class HomeViewController: UIViewController,
         } else {
             applySnapshot()
             if heroDisplayOptsChanged || ratingKeysChanged {
+                cancelAllHeroEnrichmentTasks(removeInFlightKeys: true)
                 enrichedHeroVideoKeys.removeAll()
+                heroEnrichmentRetryCountByKey.removeAll()
                 enrichHeroSlidesMetadataIfNeeded()
+                prewarmInitialCatalogGridMetadataIfNeeded()
             }
             if subtitleModeChanged {
                 var reloadSnap = dataSource.snapshot()
@@ -10972,6 +11398,7 @@ public final class HomeViewController: UIViewController,
                     reloadSnap.reloadSections(posterSections)
                     dataSource.apply(reloadSnap, animatingDifferences: false)
                 }
+                prewarmInitialCatalogGridMetadataIfNeeded()
             }
         }
     }
@@ -10985,6 +11412,7 @@ public final class HomeViewController: UIViewController,
         cancelAllHeroEnrichmentTasks(removeInFlightKeys: true)
         studioLogoPrewarmTask?.cancel()
         enrichedHeroVideoKeys.removeAll()
+        heroEnrichmentRetryCountByKey.removeAll()
         enrichedHeroDoubanMetaById.removeAll()
         enrichedHeroTmdbMetaById.removeAll()
         enrichedHeroRtScoreById.removeAll()
@@ -10993,9 +11421,6 @@ public final class HomeViewController: UIViewController,
         siteHeroSlides = []
         StylizedTitleLogoService.shared.resetTransientStateForSiteChangeOrRefresh()
         PosterImageLoader.shared.clearTransientFailureCachesForRefresh()
-        if !store.isSimulatorDemoMode {
-            store.cmsClient.abortInFlightScriptHosts(resetRuntimePools: false)
-        }
         updateFloatingHeaderControls()
         let nextSiteKey = store.activeSite?.key
         if let nextSiteKey = nextSiteKey {
@@ -11825,6 +12250,7 @@ public final class HomeViewController: UIViewController,
             prefetchAdjacentHeroSlides(around: activeHeroSlideIndex)
         }
         enrichHeroSlidesMetadataIfNeeded()
+        prewarmInitialCatalogGridMetadataIfNeeded()
         scheduleIdleStudioLogoPrewarmIfNeeded()
     }
 
@@ -11964,6 +12390,10 @@ public final class HomeViewController: UIViewController,
 
     // MARK: - Scroll Handling (120Hz Zero-Allocation Path: Full-Screen Backdrop Fade, Smooth Ink, Overscroll & Dock Morph)
 
+    public func scrollViewWillBeginDragging(_ scrollView: UIScrollView) {
+        marcoRootCoordinator?.beginHomeDockDrag(at: scrollView.contentOffset.y + scrollView.contentInset.top)
+    }
+
     public func scrollViewDidScroll(_ scrollView: UIScrollView) {
         let offsetY = scrollView.contentOffset.y
         let effectiveOffsetY = offsetY + scrollView.contentInset.top
@@ -11983,7 +12413,8 @@ public final class HomeViewController: UIViewController,
         // 3. Forward scroll offset to compact floating dock scroll-shrink morph
         marcoRootCoordinator?.updateHomeScrollOffset(
             effectiveOffsetY,
-            isDragging: scrollView.isDragging || scrollView.isTracking || scrollView.isDecelerating
+            isDragging: scrollView.isDragging,
+            isDecelerating: scrollView.isDecelerating
         )
 
         // 4. Hero 3-plane 120Hz pure-GPU CATransform3D vertical parallax + top-anchored pull elastic zoom
@@ -12276,9 +12707,37 @@ public final class HomeViewController: UIViewController,
         willDisplay cell: UICollectionViewCell,
         forItemAt indexPath: IndexPath
     ) {
-        if !(cell is HomeHeroSlideCell) {
+        if let heroCell = cell as? HomeHeroSlideCell {
+            heroCell.updateDisplayOptions(store.storage.preferences().heroMetadataDisplayOptions)
+            if indexPath.item >= 0 && indexPath.item < heroSlides.count {
+                syncCachedEnrichedMetadata(to: heroCell, for: heroSlides[indexPath.item])
+            }
+        } else {
             let useDarkBackdropStyle = hasActiveHero && currentBackdropFadeProgress < 0.55
             cell.overrideUserInterfaceStyle = useDarkBackdropStyle ? .dark : .unspecified
+            if let posterCell = cell as? PosterCardCell,
+               let item = dataSource?.itemIdentifier(for: indexPath),
+               case .gridVideo(let gridVid) = item
+            {
+                let isPrivate = (store.activeSite?.isEffectivelyPrivate ?? false) || store.isPrivacySpaceUnlocked
+                if !isPrivate,
+                   enrichedHeroVideoById[gridVid.id] != nil
+                    || enrichedHeroDoubanMetaById[gridVid.id] != nil
+                    || enrichedHeroTmdbMetaById[gridVid.id] != nil
+                {
+                    let latestVid = catalogVideos.first(where: { $0.id == gridVid.id }) ?? gridVid
+                    posterCell.syncEnrichedModel(
+                        makeGridPosterCardModel(
+                            for: latestVid,
+                            isPrivate: false,
+                            activeHeaders: store.activeSite?.headers ?? [:],
+                            activeSiteName: store.activeSite?.name,
+                            subtitleMode: store.storage.preferences().cardSubtitleMode
+                        )
+                    )
+                }
+                enqueueCatalogGridVideoHydrationIfNeeded(gridVid)
+            }
         }
         let sections = dataSource.snapshot().sectionIdentifiers
         guard indexPath.section < sections.count,
@@ -12471,23 +12930,9 @@ public final class HomeViewController: UIViewController,
     private func openDetail(for video: CmsVideo, site explicitSite: CmsSite?, sourceView: UIView?) {
         guard let site = explicitSite ?? resolveActiveSite() else { return }
         if site.isConfigCenterSite || CspBridge.isConfigCenterItem(video, in: site) {
-            if let matchedDrive = NetdiskCredentialSyncBridge.detectDriveProvider(
-                forConfigItemTitle: video.title,
-                id: video.id,
-                description: video.description
-            ), !site.isConfigCenterSite {
-                ConfigCenterViewController.presentSheet(
-                    from: self,
-                    store: store,
-                    initialDriveFilter: matchedDrive
-                )
-            } else {
-                SourceConfigCenterDetailViewController.presentOrPush(
-                    from: self,
-                    store: store,
-                    site: site
-                )
-            }
+            SourceConfigCenterDetailViewController.presentOrPush(
+                from: self, store: store, site: site, initialItem: video
+            )
             return
         }
         if video.isBrowsableFolderItem {
@@ -12498,10 +12943,23 @@ public final class HomeViewController: UIViewController,
             navigationController?.pushViewController(browser, animated: true)
             return
         }
+        let cached = enrichedHeroVideoById[video.id]
+        // Never join a private or unrelated catalogue entry by bare source ID.
+        let useCache = !site.isEffectivelyPrivate && !store.isPrivacySpaceUnlocked
+            && cached?.title == video.title
+            && (video.year.isEmpty || cached?.year.isEmpty == true || cached?.year == video.year)
+        let base = useCache ? Self.mergeEnrichedHeroVideo(base: video, enriched: cached ?? video) : video
+        let snapshot = HomeHeroSlideCell.editorialContent(
+            video: base,
+            currentDoubanMeta: useCache ? enrichedHeroDoubanMetaById[video.id] : nil,
+            currentTmdbMeta: useCache ? enrichedHeroTmdbMetaById[video.id] : nil,
+            currentRtScoreOverride: useCache ? enrichedHeroRtScoreById[video.id] : nil,
+            currentExtraRatings: useCache ? enrichedHeroExtraRatingsById[video.id] : nil
+        ).video
         let detail = VideoDetailViewController(
             store: store,
             site: site,
-            video: video,
+            video: snapshot.withPlaybackResources(from: video),
             initialSources: [],
             autoResumeHistory: nil
         )
@@ -12517,9 +12975,7 @@ public final class HomeViewController: UIViewController,
     }
 
     private func resumeHistory(_ item: WatchHistoryItem, autoResume: Bool, sourceView: UIView? = nil) {
-        let site = store.storage.resolveSite(matching: item.site, in: store.visibleAvailableSites())
-            ?? store.activeSite
-            ?? AppStateStore.makeSyntheticPlaybackSite(key: item.site, name: "续播片源")
+        let site = store.resolveSiteForWatchHistory(item)
         var video = CmsVideo(id: item.id, title: item.title, poster: item.poster)
         #if DEBUG || targetEnvironment(simulator)
         if store.isSimulatorDemoMode,
@@ -12528,12 +12984,17 @@ public final class HomeViewController: UIViewController,
             video = demoVideo
         }
         #endif
+        if autoResume {
+            let mini = SplitMiniPlayerViewController.resuming(item, store: store, site: site, video: video)
+            MarcoZoomTransitionHelper.push(mini, on: navigationController, from: { [weak sourceView] in sourceView })
+            return
+        }
         let detail = VideoDetailViewController(
             store: store,
             site: site,
             video: video,
             initialSources: [],
-            autoResumeHistory: autoResume ? item : nil
+            autoResumeHistory: nil
         )
         MarcoZoomTransitionHelper.push(
             detail,

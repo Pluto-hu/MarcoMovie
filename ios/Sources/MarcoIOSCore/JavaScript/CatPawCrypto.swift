@@ -75,7 +75,7 @@ public enum CatPawCrypto {
         switch mode {
         case "inflateRaw":
             rawDeflate = input
-        case "inflate":
+        case "inflate", "zlib":
             rawDeflate = try stripZlibWrapper(input)
         case "gunzip":
             rawDeflate = try stripGzipWrapper(input)

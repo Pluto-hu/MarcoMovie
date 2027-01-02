@@ -1,11 +1,13 @@
 package com.pilipala.marcomovie;
 
 import android.app.Application;
+
+import org.json.JSONObject;
+
 import java.io.*;
 import java.net.*;
 import java.util.*;
 import java.util.concurrent.*;
-import org.json.JSONObject;
 
 /** Independent loopback-only implementation of the observed CSP HTTP response ABI. */
 public final class LocalProxy implements Closeable {
@@ -14,7 +16,7 @@ public final class LocalProxy implements Closeable {
     }
 
     final Application app;
-    final Cms.Config config;
+    volatile Cms.Config config;
     final ServerSocket server;
     final String token = UUID.randomUUID().toString().replace("-", "");
     final ThreadPoolExecutor requests = createRequestExecutor();
@@ -226,7 +228,9 @@ public final class LocalProxy implements Closeable {
         return ProxyAddress.base();
     }
 
-    /** Only the CSP host's reserved /proxy URLs are relocated, never arbitrary loopback services. */
+    /**
+     * Only the CSP host's reserved /proxy URLs are relocated, never arbitrary loopback services.
+     */
     static String rewrite(String value) {
         return ProxyAddress.rewrite(value, ProxyAddress.port, ProxyAddress.token);
     }
@@ -321,19 +325,27 @@ public final class LocalProxy implements Closeable {
 
     static long[] parseContentRange(String contentRange) {
         if (contentRange == null) return null;
-        // e.g. "bytes 0-1048575/4582918231"
+        // e.g. "bytes 0-1048575/4582918231" or non-standard "bytes=0-1048575/4582918231"
         String s = contentRange.trim();
-        if (!s.regionMatches(true, 0, "bytes ", 0, 6)) return null;
-        int slash = s.indexOf('/');
-        String rangePart = (slash > 6 ? s.substring(6, slash) : s.substring(6)).trim();
-        String totalPart = slash > 6 ? s.substring(slash + 1).trim() : "*";
+        if (s.length() <= 6 || !s.regionMatches(true, 0, "bytes", 0, 5)) return null;
+        char sep = s.charAt(5);
+        if (sep != ' ' && sep != '=') return null;
+        int slash = s.indexOf('/', 6);
+        if (slash <= 6 || slash >= s.length() - 1) return null;
+        String rangePart = s.substring(6, slash).trim();
+        String totalPart = s.substring(slash + 1).trim();
         int dash = rangePart.indexOf('-');
         if (dash <= 0 || dash >= rangePart.length() - 1) return null;
         try {
             long start = Long.parseLong(rangePart.substring(0, dash).trim());
             long end = Long.parseLong(rangePart.substring(dash + 1).trim());
-            long total = "*".equals(totalPart) ? -1L : Long.parseLong(totalPart);
-            if (end >= start && start >= 0) return new long[] {start, end, total};
+            if (start < 0L || end < start || (end - start) >= Long.MAX_VALUE) return null;
+            if ("*".equals(totalPart)) {
+                return new long[] {start, end, -1L};
+            }
+            long total = Long.parseLong(totalPart);
+            if (total <= 0L || end >= total) return null;
+            return new long[] {start, end, total};
         } catch (NumberFormatException ignored) {
         }
         return null;
@@ -445,7 +457,8 @@ public final class LocalProxy implements Closeable {
                                 && !rootCanon.contains("/Android/data/");
                 File candidate = new File(root, rel);
                 if (!candidate.isFile() && rel.indexOf('/') < 0) {
-                    // Case-insensitive match inside sandboxed root (e.g. Altoken.txt vs altoken.txt)
+                    // Case-insensitive match inside sandboxed root (e.g. Altoken.txt vs
+                    // altoken.txt)
                     File[] kids = root.listFiles();
                     if (kids != null) {
                         for (File kid : kids) {
@@ -594,7 +607,7 @@ public final class LocalProxy implements Closeable {
                 "/proxy".equals(path)
                         && (method.equals("GET") || method.equals("HEAD") || method.equals("POST"));
         boolean isHlsRoute =
-                ("/hls".equals(path) || "/seg".equals(path))
+                HlsStreamProxy.isHlsRoutePath(path)
                         && (method.equals("GET") || method.equals("HEAD"));
         boolean isDiskCacheRoute =
                 path.startsWith("/kcache/") && (method.equals("GET") || method.equals("HEAD"));
@@ -1008,18 +1021,46 @@ public final class LocalProxy implements Closeable {
                             || fixedBytes == null
                             || !contentRange.matches("bytes [0-9]+-[0-9]+/([0-9]+|\\*)")
                             || (!contentRange.endsWith("/*") && (cr[2] <= 0 || cr[1] >= cr[2]))
-                            || (!method.equals("HEAD") && cr[1] - cr[0] + 1 != fixedBytes.length))) {
+                            || (!method.equals("HEAD")
+                                    && cr[1] - cr[0] + 1 != fixedBytes.length))) {
                 simple(out, 502, "Invalid script byte range");
                 return false;
             }
             if (isJs && code == 206 && method.equals("HEAD")) contentLength = cr[1] - cr[0] + 1;
-            if (isJs && code == 200) extraHeaders.remove("Content-Range");
-
             long[] reqRange = parseClientRangeSpec(headers.get("range"));
             boolean isSuffixReq = reqRange != null && reqRange[2] == 1L;
             long clientReqStart = reqRange != null && !isSuffixReq ? reqRange[0] : -1L;
             long clientReqEnd = reqRange != null && !isSuffixReq ? reqRange[1] : -1L;
             long suffixLen = isSuffixReq ? reqRange[3] : -1L;
+
+            if (isJs && code == 200) {
+                extraHeaders.remove("Content-Range");
+            } else if (!isJs && code == 200 && cr != null) {
+                if (reqRange == null && cr[0] == 0L && cr[2] > 0L && cr[1] == cr[2] - 1L) {
+                    // Full-representation 0..(total-1)/total wrapped in HTTP 200 by a JAR spider
+                    // on a non-ranged request: drop Content-Range so standard HTTP 200 clients see
+                    // clean full-body headers.
+                    extraHeaders.remove("Content-Range");
+                    cr = null;
+                    contentRange = null;
+                } else if (reqRange == null && cr[0] > 0L) {
+                    simple(out, 502, "Unsolicited non-zero Content-Range");
+                    return false;
+                } else if ((cr[0] == 0L && (cr[2] < 0L || cr[1] < cr[2] - 1L))
+                        || (reqRange != null
+                                && !isSuffixReq
+                                && clientReqStart >= 0L
+                                && cr[0] <= clientReqStart
+                                && cr[1] >= clientReqStart)) {
+                    // Partial chunk wrapped in HTTP 200 by a JAR spider: promote to 206 Partial
+                    // Content across both initial and continuation offsets!
+                    code = 206;
+                } else {
+                    simple(out, 502, "Misaligned Content-Range");
+                    return false;
+                }
+            }
+
             long desiredStart = cr != null ? cr[0] : 0L;
             long desiredEnd = -1L;
             long initialSkip = 0L;
@@ -1043,6 +1084,19 @@ public final class LocalProxy implements Closeable {
                 contentRange = "bytes " + sStart + "-" + sEnd + "/" + total;
                 extraHeaders.put("Content-Range", contentRange);
                 contentLength = slice.length;
+            }
+
+            if (!isJs
+                    && reqRange != null
+                    && code == 206
+                    && cr == null
+                    && !isSuffixReq
+                    && clientReqStart == 0L
+                    && clientReqEnd < 0L) {
+                // 3-element CatVod spider tuple (new Object[]{206, mime, stream}) carries no
+                // Content-Range and starts at byte 0; normalize to 200 on open Range: bytes=0- so
+                // both ChunkedProxyDataSource and DownloadManager consume the full stream cleanly.
+                code = 200;
             }
 
             if (!isJs && reqRange != null && code == 206) {
@@ -1071,8 +1125,7 @@ public final class LocalProxy implements Closeable {
                     initialSkip = clientReqStart - cr[0];
                     desiredStart = clientReqStart;
                     if (clientReqEnd >= desiredStart) {
-                        desiredEnd =
-                                cr[2] > 0L ? Math.min(clientReqEnd, cr[2] - 1L) : clientReqEnd;
+                        desiredEnd = cr[2] > 0L ? Math.min(clientReqEnd, cr[2] - 1L) : clientReqEnd;
                     } else if (cr[2] > 0L) {
                         desiredEnd = cr[2] - 1L;
                     } else {
@@ -1110,8 +1163,7 @@ public final class LocalProxy implements Closeable {
                     if (cr[1] < desiredEnd) {
                         chainChunks = true;
                         extraHeaders.put(
-                                "Content-Range",
-                                "bytes " + cr[0] + "-" + desiredEnd + "/" + cr[2]);
+                                "Content-Range", "bytes " + cr[0] + "-" + desiredEnd + "/" + cr[2]);
                         contentLength = (desiredEnd - cr[0]) + 1L;
                     }
                 }
@@ -1136,7 +1188,8 @@ public final class LocalProxy implements Closeable {
                     prefetched = probe;
                     prefetchedLen = r;
                     if (contentLength == 0L) {
-                        contentLength = -1L; // Spider returned bogus Content-Length: 0 for live stream
+                        contentLength =
+                                -1L; // Spider returned bogus Content-Length: 0 for live stream
                     }
                 } else if (isDanmuRoute) {
                     // Spider's do=danmu proxy returned 0 bytes; if query url= is an external direct
@@ -1224,10 +1277,7 @@ public final class LocalProxy implements Closeable {
                                         payload.read(
                                                 buffer,
                                                 0,
-                                                (int)
-                                                        Math.min(
-                                                                buffer.length,
-                                                                firstRemaining));
+                                                (int) Math.min(buffer.length, firstRemaining));
                             } catch (IOException firstReadErr) {
                                 // Upstream read interrupted mid-chunk: recover via continuation
                                 // range if this is a ranged 206 stream.
@@ -1271,7 +1321,8 @@ public final class LocalProxy implements Closeable {
                             Object[] nextResp = null;
                             try {
                                 if (!isJs && FtyBaiduStream.ACTION.equals(params.get("do"))) {
-                                    nextResp = FtyBaiduStream.resolve(params.get("stream"), headers);
+                                    nextResp =
+                                            FtyBaiduStream.resolve(params.get("stream"), headers);
                                 } else {
                                     nextResp =
                                             isJs
@@ -1301,8 +1352,24 @@ public final class LocalProxy implements Closeable {
                                 break;
                             }
                             int nextCode = ((Number) nextResp[0]).intValue();
-                            // Strictly reject HTTP 200 (or anything other than 206) on continuation
-                            // ranges so byte 0 can NEVER be silently concatenated at currentOffset.
+                            long[] nextCr =
+                                    nextResp.length > 3
+                                            ? parseContentRange(
+                                                    extractHeaderIgnoreCase(
+                                                            nextResp[3], "Content-Range"))
+                                            : null;
+                            if (nextCode == 200
+                                    && nextCr != null
+                                    && nextCr[0] <= currentOffset
+                                    && nextCr[1] >= currentOffset
+                                    && (cr == null
+                                            || cr[2] <= 0L
+                                            || (nextCr[2] > 0L && nextCr[2] == cr[2]))) {
+                                nextCode = 206;
+                            }
+                            // Strictly reject true non-ranged HTTP 200 (or anything other than 206)
+                            // on continuation ranges so byte 0 can NEVER be silently concatenated
+                            // at currentOffset.
                             if (nextCode != 206) {
                                 closeQuietly(nextResp[2]);
                                 boolean retryableStatus =
@@ -1324,12 +1391,6 @@ public final class LocalProxy implements Closeable {
                                 keepAlive = false;
                                 break;
                             }
-                            long[] nextCr =
-                                    nextResp.length > 3
-                                            ? parseContentRange(
-                                                    extractHeaderIgnoreCase(
-                                                            nextResp[3], "Content-Range"))
-                                            : null;
                             if (nextCr == null
                                     || nextCr[0] > currentOffset
                                     || nextCr[1] < currentOffset
@@ -1599,7 +1660,10 @@ public final class LocalProxy implements Closeable {
                                 + status
                                 + " "
                                 + reasonPhrase(status)
-                                + "\r\nContent-Type: text/plain; charset=utf-8\r\nConnection: close\r\nContent-Length: "
+                                + "\r\n"
+                                + "Content-Type: text/plain; charset=utf-8\r\n"
+                                + "Connection: close\r\n"
+                                + "Content-Length: "
                                 + b.length
                                 + "\r\n\r\n")
                         .getBytes("US-ASCII"));

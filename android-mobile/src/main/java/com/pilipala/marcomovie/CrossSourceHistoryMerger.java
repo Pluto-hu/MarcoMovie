@@ -1,5 +1,7 @@
 package com.pilipala.marcomovie;
 
+import org.json.JSONObject;
+
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.LinkedHashMap;
@@ -8,9 +10,7 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
-import java.util.Set;
 import java.util.regex.Pattern;
-import org.json.JSONObject;
 
 /**
  * Pure-JVM cross-source watch-history identity resolver, display merger, and resume matcher.
@@ -170,7 +170,8 @@ final class CrossSourceHistoryMerger {
         String cleanYear = WatchHistory.sanitizeMediaYear(rawYear);
 
         String cleanedTitle =
-                HistoryResumeMatcher.cleanSearchTitle(EpisodeNameCleaner.cleanSearchTitle(rawTitle));
+                HistoryResumeMatcher.cleanSearchTitle(
+                        EpisodeNameCleaner.cleanSearchTitle(rawTitle));
         // Strip trailing bracketed/inline edition modifiers (e.g. 国语版/未删减/蓝光) before season parse.
         String editionCleaned =
                 P_EDITION_TAIL
@@ -205,7 +206,9 @@ final class CrossSourceHistoryMerger {
         }
         String normBase = SeasonParser.normalizeBaseKey(baseTitle);
         boolean eligible =
-                !cleanTmdb.isEmpty() || !cleanDouban.isEmpty() || hasSufficientTitleLength(normBase);
+                !cleanTmdb.isEmpty()
+                        || !cleanDouban.isEmpty()
+                        || hasSufficientTitleLength(normBase);
         return new WorkIdentity(cleanTmdb, cleanDouban, normBase, season, cleanYear, eligible);
     }
 
@@ -478,6 +481,16 @@ final class CrossSourceHistoryMerger {
         return new ArrayList<>(keys);
     }
 
+    private static boolean isSameWorkForVideo(
+            WatchHistory.Entry entry, Cms.Video video, String tmdbKey, String doubanId) {
+        if (entry == null || video == null) return false;
+        WatchHistory.Entry probe = new WatchHistory.Entry();
+        probe.title = video.title == null ? "" : video.title;
+        probe.tmdbKey = tmdbKey == null ? "" : tmdbKey;
+        probe.doubanId = doubanId == null ? "" : doubanId;
+        return WatchHistory.areEntriesSameWork(entry, probe);
+    }
+
     /**
      * Finds the freshest watch-history bookmark for {@code (curSite, video)}, checking exact
      * same-source storage first and (when {@code mergeAcrossSources} is {@code true}) comparing
@@ -497,8 +510,9 @@ final class CrossSourceHistoryMerger {
         WatchHistory.Entry sameSource = null;
         for (WatchHistory.Entry e : allHistory) {
             if (e != null
-                    && Objects.equals(e.site, curSite.key)
-                    && Objects.equals(e.id, video.id)) {
+                    && WatchHistory.matchesSite(e, curSite)
+                    && Objects.equals(e.id, video.id)
+                    && isSameWorkForVideo(e, video, tmdbKey, doubanId)) {
                 sameSource = e;
                 break;
             }
@@ -506,19 +520,21 @@ final class CrossSourceHistoryMerger {
         if (!mergeAcrossSources || isExcludedSite(curSite.key)) {
             return sameSource == null
                     ? null
-                    : new BookmarkMatchResult(WatchHistory.cloneEntry(sameSource), false, MATCH_NONE);
+                    : new BookmarkMatchResult(
+                            WatchHistory.cloneEntry(sameSource), false, MATCH_NONE);
         }
         WorkIdentity targetId = extractIdentity(curSite, video, tmdbKey, doubanId, fallbackYear);
         if (!targetId.eligible) {
             return sameSource == null
                     ? null
-                    : new BookmarkMatchResult(WatchHistory.cloneEntry(sameSource), false, MATCH_NONE);
+                    : new BookmarkMatchResult(
+                            WatchHistory.cloneEntry(sameSource), false, MATCH_NONE);
         }
         WatchHistory.Entry bestCross = null;
         int bestCrossKind = MATCH_NONE;
         for (WatchHistory.Entry cand : allHistory) {
             if (cand == null || isExcludedSite(cand.site)) continue;
-            if (Objects.equals(cand.site, curSite.key) && Objects.equals(cand.id, video.id)) {
+            if (WatchHistory.matchesSite(cand, curSite) && Objects.equals(cand.id, video.id)) {
                 continue;
             }
             int kind = matchKind(targetId, extractIdentity(cand));
@@ -579,8 +595,9 @@ final class CrossSourceHistoryMerger {
         WatchHistory.Entry sameSiteEntry = null;
         for (WatchHistory.Entry entry : allHistory) {
             if (entry != null
-                    && curSite.key.equals(entry.site)
-                    && Objects.equals(video.id, entry.id)) {
+                    && WatchHistory.matchesSite(entry, curSite)
+                    && Objects.equals(video.id, entry.id)
+                    && isSameWorkForVideo(entry, video, tmdbKey, doubanId)) {
                 sameSiteEntry = entry;
                 if (HistoryResumeMatcher.matchesBookmarkSelection(line, ep, epIdx, entry)) {
                     sameExact = entry;
@@ -602,7 +619,9 @@ final class CrossSourceHistoryMerger {
                 if (cand == null || isExcludedSite(cand.site)) continue;
                 if (sameExact != null && cand.key().equals(sameExact.key())) continue;
                 boolean sameSiteDiffLine =
-                        curSite.key.equals(cand.site) && Objects.equals(video.id, cand.id);
+                        WatchHistory.matchesSite(cand, curSite)
+                                && Objects.equals(video.id, cand.id)
+                                && isSameWorkForVideo(cand, video, tmdbKey, doubanId);
                 int kind;
                 if (sameSiteDiffLine) {
                     kind = MATCH_TMDB;
@@ -654,7 +673,10 @@ final class CrossSourceHistoryMerger {
         return "";
     }
 
-    /** Resolves canonical Douban ID from live Detail state, video metadata, scrape binding, or cache. */
+    /**
+     * Resolves canonical Douban ID from live Detail state, video metadata, scrape binding, or
+     * cache.
+     */
     static String resolveDoubanId(
             MainActivity a, Cms.Site site, Cms.Video video, String activeDoubanId) {
         String direct = WatchHistory.sanitizeDoubanId(activeDoubanId);
@@ -682,7 +704,8 @@ final class CrossSourceHistoryMerger {
                 return MobileDetailRoutePicker.cleanSiteDisplayName(found.name);
             }
         }
-        String stripped = CatalogScreen.stripSiteNamespace(CatalogScreen.stripTvScopedKey(rawSiteKey));
+        String stripped =
+                CatalogScreen.stripSiteNamespace(CatalogScreen.stripTvScopedKey(rawSiteKey));
         return stripped.isEmpty() ? rawSiteKey.trim() : stripped;
     }
 

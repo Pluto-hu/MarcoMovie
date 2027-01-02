@@ -2341,6 +2341,27 @@ public enum StreamQualityAutoRouter {
         return "\(stream.episodeName) \(stream.lineName) \(stream.videoTitle) \(stream.videoRemarks) \(stream.containerHint) \(stream.audioCodecHint) \(decodedUrl)"
     }
 
+    /// A transcoded playlist can carry the original MKV filename in its title.
+    /// Prefer actual bytes, then the resolved stream, then the source metadata.
+    public static func isExplicitMpvOnlyContainer(
+        stream: StreamFeatureProfile, magic: FirstPacketMagicKind? = nil
+    ) -> Bool {
+        switch magic ?? .unknown {
+        case .ebmlMkvWebm, .flv, .legacySoftwareContainer: return true
+        case .m3u8Playlist, .m3u8WithDisguisedSegments, .disguisedImageTs, .mp4Mov: return false
+        case .rawMpegTs, .unknown: break
+        }
+        let path = URL(string: stream.url)?.pathExtension.lowercased() ?? ""
+        let hint = stream.containerHint.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let native = ["mp4", "m4v", "mov", "m3u8", "m3u", "hls"]
+        if native.contains(path) { return false }
+        if ["mkv", "webm", "flv", "avi", "wmv", "rmvb", "iso"].contains(path) { return true }
+        if stream.isHls || native.contains(hint) || hint == "video/mp4" { return false }
+        return hint.contains("matroska") || hint.contains("x-iso")
+            || (stream.episodeName as NSString).pathExtension.lowercased() == "flv"
+            || matchesMpvOnlyContainer(stream: stream) != nil
+    }
+
     fileprivate static func matchesMpvOnlyContainer(stream: StreamFeatureProfile) -> String? {
         let cleanContainer = stream.containerHint.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         if mpvSoftwareContainerHints.contains(cleanContainer) {

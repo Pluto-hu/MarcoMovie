@@ -174,6 +174,27 @@ final class V18UcSubtitlesLibraryAndNetdiskParityTests: XCTestCase {
 
     // MARK: - Test 01: UC Dual QR (PC Cookie + TV Token), OpenAPI Playback & Sync
 
+    func testUcDownloadMatchesEpisodeAndRejectsDecoys() {
+        let url = "https://cdn.marco.test/episode.mkv"
+        let rows: [[String: Any]] = [
+            ["download_url": "https://cdn.marco.test/unidentified.mkv"],
+            ["fid": "other", "download_url": "https://cdn.marco.test/other.mkv"],
+            ["fid": "ep", "size": 12, "download_url": "https://cdn.marco.test/wrong.mkv"],
+            ["fid": "ep", "size": 5_200_000_000, "available": false, "download_url": url],
+        ]
+        let good: [String: Any] = ["fid": "ep", "size": 5_200_000_000, "url": url]
+        XCTAssertNil(CloudShareClient.ucDownloadURL(from: ["data": rows], fid: "ep", size: 5_200_000_000))
+        let payloads: [Any] = [good, rows + [good], ["list": rows + [good]]]
+        for data in payloads {
+            let found = CloudShareClient.ucDownloadURL(from: ["data": data], fid: "ep", size: 5_200_000_000)
+            XCTAssertEqual(found?.absoluteString, url)
+        }
+        let stream = CloudShareClient.extractUcTvBestStreamingVariant(from: [
+            "data": ["video_info": ["url": "https://cdn.marco.test/movie.m3u8", "height": 1080]]
+        ])
+        XCTAssertEqual(stream?.url.lastPathComponent, "movie.m3u8")
+    }
+
     func test01_UcDualQrTvOpenApiPlaybackAndCredentialSync() async throws {
         let samplePcCookie = "__pus=uc_v18_pus_abcdef123456; __puus=uc_v18_puus_987654fedcba"
         let sampleAccess = "uc_tv_access_v18_token_alpha_001"
@@ -251,6 +272,7 @@ final class V18UcSubtitlesLibraryAndNetdiskParityTests: XCTestCase {
         let tokenExchangeBodies = V18LockedBox<[String]>([])
         let downloadAttempts = V18LockedBox<Int>(0)
         let forceEmptyDownloadUrl = V18LockedBox<Bool>(false)
+        let quotaExceeded = V18LockedBox<Bool>(false)
         let ucOriginalUrl = "https://cdn.marco.test/uc/tv_original_4k_remux.mkv"
         let ucStreaming4kUrl = "https://cdn.marco.test/uc/tv_stream_4k.m3u8"
 
@@ -333,6 +355,23 @@ final class V18UcSubtitlesLibraryAndNetdiskParityTests: XCTestCase {
                 }
             }
 
+            if path == "/1/clouddrive/file/delete" {
+                XCTFail("UC downloads must not delete other episodes on quota failure")
+                return .text("Denied", statusCode: 403)
+            }
+            if path == "/1/clouddrive/file/download" {
+                if quotaExceeded.value { return .json(["status": 200, "code": 0, "data": []]) }
+                let body = Self.readBodyString(from: req)
+                XCTAssertTrue(body.contains("uc_owned_fid_v18_01"))
+                XCTAssertFalse(body.contains("stoken"))
+                XCTAssertFalse(query.contains("entry=ft"))
+                XCTAssertTrue(req.value(forHTTPHeaderField: "Cookie")?.contains("__puus=") == true)
+                return .json(["status": 200, "code": 0, "data": ["list": [
+                    ["fid": "other", "download_url": "https://cdn.marco.test/other.mkv"],
+                    ["fid": "uc_owned_fid_v18_01", "download_url": ucOriginalUrl],
+                ]]])
+            }
+
             // UC share listing + PC cookie 0000temp transfer endpoints
             if path == "/1/clouddrive/share/sharepage/token" {
                 return .json(["status": 200, "code": 0, "data": ["stoken": "uc_stoken_v18+ok/1="]])
@@ -370,6 +409,7 @@ final class V18UcSubtitlesLibraryAndNetdiskParityTests: XCTestCase {
                 ])
             }
             if path == "/1/clouddrive/share/sharepage/save" {
+                if quotaExceeded.value { return .json(["status": 400, "code": 31003, "message": "空间不足"]) }
                 return .json([
                     "status": 200,
                     "code": 0,
@@ -437,6 +477,29 @@ final class V18UcSubtitlesLibraryAndNetdiskParityTests: XCTestCase {
         XCTAssertEqual(resolvedStreaming.playableUrl.absoluteString, ucStreaming4kUrl)
         XCTAssertEqual(resolvedStreaming.kernelLabel, "UC TV 极速流")
         XCTAssertEqual(resolvedStreaming.resolutionBadge, "4K HDR")
+
+        let transferred = try await cloudClient.resolveUcTransferredDownload(
+            rawUrl: "mmcloud://uc?pwd_id=ucv18dual01&fid=uc_vid_fid_01", credential: samplePcCookie
+        )
+        XCTAssertEqual(transferred.url, ucOriginalUrl)
+        XCTAssertNil(transferred.headers["Cookie"], "Do not send account cookies to a third-party CDN")
+        do {
+            _ = try await cloudClient.resolveUcTransferredDownload(
+                rawUrl: "mmcloud://uc?pwd_id=ucv18dual01&fid=removed", credential: samplePcCookie
+            )
+            XCTFail("Must not save an unrelated episode")
+        } catch {
+            XCTAssertTrue(error.localizedDescription.contains("找不到该集"))
+        }
+
+        quotaExceeded.value = true
+        do {
+            _ = try await cloudClient.resolvePlayback(rawUrl: "https://drive.uc.cn/s/ucv18dual01", storage: storage)
+            XCTFail("A full account with no playable share URL must report the quota error")
+        } catch {
+            XCTAssertTrue(error.localizedDescription.contains("空间不足"))
+        }
+        quotaExceeded.value = false
 
         // 1E. NetdiskCredentialSyncBridge & CatpawSourceHost full dual-credential sync
         let combined = NetdiskCredentialSyncBridge.buildCombinedConfigObject(storage: storage)

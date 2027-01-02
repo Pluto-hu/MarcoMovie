@@ -62,17 +62,15 @@ private final class MarcoEphemeralMenuAnchorButton: UIButton {
 // MARK: - Native Material Circle Backdrop (iOS 14–25 Fallback Only)
 
 private final class MarcoCircleMaterialBackdropView: UIView {
-    private let blurView = UIVisualEffectView(effect: UIBlurEffect(style: .systemUltraThinMaterialDark))
+    private let blurView = UIVisualEffectView(effect: MarcoGlassSurfaceView.makeEffect(for: .chrome, isInteractive: false))
 
     override init(frame: CGRect) {
         super.init(frame: frame)
-        overrideUserInterfaceStyle = .dark
         isUserInteractionEnabled = false
         backgroundColor = .clear
         isOpaque = false
-        blurView.overrideUserInterfaceStyle = .dark
         blurView.isUserInteractionEnabled = false
-        blurView.backgroundColor = MarcoGlassSurfaceView.fallbackSmokedFillColor
+        blurView.backgroundColor = MarcoGlassSurfaceView.fallbackFill
         blurView.layer.cornerCurve = .continuous
         blurView.clipsToBounds = true
         addSubview(blurView)
@@ -99,9 +97,9 @@ private final class MarcoCircleMaterialBackdropView: UIView {
 
     private func updateBorder() {
         let scale = window?.screen.scale ?? UIScreen.main.scale
-        blurView.backgroundColor = MarcoGlassSurfaceView.fallbackSmokedFillColor
+        blurView.backgroundColor = MarcoGlassSurfaceView.fallbackFill
         blurView.layer.borderWidth = 1.0 / max(scale, 1.0)
-        blurView.layer.borderColor = MarcoGlassSurfaceView.fallbackHairlineBorderColor.cgColor
+        blurView.layer.borderColor = MarcoColors.elevatedHairline.resolvedColor(with: traitCollection).cgColor
     }
 }
 
@@ -827,21 +825,19 @@ private final class MarcoLiquidTabCapsuleView: UIView, UIContextMenuInteractionD
     override init(frame: CGRect) {
         #if compiler(>=6.2)
         if #available(iOS 26.0, *), !UIAccessibility.isReduceTransparencyEnabled {
-            let capsuleGlass = UIGlassEffect(style: .clear)
-            capsuleGlass.tintColor = MarcoGlassSurfaceView.smokedTintColor
+            let capsuleGlass = UIGlassEffect(style: .regular)
             capsuleGlass.isInteractive = true
             self.effectView = UIVisualEffectView(effect: capsuleGlass)
 
-            let loupeGlass = UIGlassEffect(style: .clear)
-            loupeGlass.tintColor = MarcoGlassSurfaceView.smokedTintColor
+            let loupeGlass = UIGlassEffect(style: .regular)
             loupeGlass.isInteractive = true
             self.scrubbingLoupeGlassView = UIVisualEffectView(effect: loupeGlass)
         } else {
-            self.effectView = UIVisualEffectView(effect: UIBlurEffect(style: .systemUltraThinMaterialDark))
+            self.effectView = UIVisualEffectView(effect: MarcoGlassSurfaceView.makeEffect(for: .chrome, isInteractive: false))
             self.scrubbingLoupeGlassView = UIVisualEffectView(effect: nil)
         }
         #else
-        self.effectView = UIVisualEffectView(effect: UIBlurEffect(style: .systemUltraThinMaterialDark))
+        self.effectView = UIVisualEffectView(effect: MarcoGlassSurfaceView.makeEffect(for: .chrome, isInteractive: false))
         self.scrubbingLoupeGlassView = UIVisualEffectView(effect: nil)
         #endif
 
@@ -859,7 +855,6 @@ private final class MarcoLiquidTabCapsuleView: UIView, UIContextMenuInteractionD
     }
 
     private func setupHierarchy() {
-        overrideUserInterfaceStyle = .dark
         backgroundColor = .clear
         isOpaque = false
         clipsToBounds = false
@@ -867,9 +862,8 @@ private final class MarcoLiquidTabCapsuleView: UIView, UIContextMenuInteractionD
         isMultipleTouchEnabled = false
         isExclusiveTouch = true
 
-        effectView.overrideUserInterfaceStyle = .dark
         effectView.translatesAutoresizingMaskIntoConstraints = false
-        effectView.backgroundColor = Self.usesNativeGlass26 ? .clear : MarcoGlassSurfaceView.fallbackSmokedFillColor
+        effectView.backgroundColor = Self.usesNativeGlass26 ? .clear : MarcoGlassSurfaceView.fallbackFill
         effectView.isUserInteractionEnabled = false
         #if compiler(>=6.2)
         if #available(iOS 26.0, *), !UIAccessibility.isReduceTransparencyEnabled {
@@ -923,7 +917,6 @@ private final class MarcoLiquidTabCapsuleView: UIView, UIContextMenuInteractionD
         scrubbingLoupeShadowView.layer.shadowColor = UIColor.black.cgColor
         addSubview(scrubbingLoupeShadowView)
 
-        scrubbingLoupeGlassView.overrideUserInterfaceStyle = .dark
         scrubbingLoupeGlassView.backgroundColor = .clear
         scrubbingLoupeGlassView.isUserInteractionEnabled = false
         #if compiler(>=6.2)
@@ -999,19 +992,17 @@ private final class MarcoLiquidTabCapsuleView: UIView, UIContextMenuInteractionD
     @objc private func handleReduceTransparencyChanged() {
         #if compiler(>=6.2)
         if #available(iOS 26.0, *), !UIAccessibility.isReduceTransparencyEnabled {
-            let capsuleGlass = UIGlassEffect(style: .clear)
-            capsuleGlass.tintColor = MarcoGlassSurfaceView.smokedTintColor
+            let capsuleGlass = UIGlassEffect(style: .regular)
             capsuleGlass.isInteractive = true
             effectView.effect = capsuleGlass
             effectView.cornerConfiguration = .capsule()
 
-            let loupeGlass = UIGlassEffect(style: .clear)
-            loupeGlass.tintColor = MarcoGlassSurfaceView.smokedTintColor
+            let loupeGlass = UIGlassEffect(style: .regular)
             loupeGlass.isInteractive = true
             scrubbingLoupeGlassView.effect = loupeGlass
             scrubbingLoupeGlassView.cornerConfiguration = .capsule()
         } else {
-            effectView.effect = UIBlurEffect(style: .systemUltraThinMaterialDark)
+            effectView.effect = MarcoGlassSurfaceView.makeEffect(for: .chrome, isInteractive: false)
             effectView.layer.cornerCurve = .continuous
             effectView.clipsToBounds = true
 
@@ -1062,7 +1053,7 @@ private final class MarcoLiquidTabCapsuleView: UIView, UIContextMenuInteractionD
         let scale = window?.screen.scale ?? UIScreen.main.scale
         let pixel = 1.0 / max(scale, 1.0)
 
-        restingSelectionPill.backgroundColor = UIColor.white.withAlphaComponent(0.11)
+        restingSelectionPill.backgroundColor = .tertiarySystemFill
         scrubbingLoupeShadowView.layer.shadowOpacity = 0.24
 
         if Self.usesNativeGlass26 {
@@ -1074,9 +1065,9 @@ private final class MarcoLiquidTabCapsuleView: UIView, UIContextMenuInteractionD
             scrubbingLoupeGlassView.contentView.backgroundColor = .clear
             scrubbingLoupeSpecularLayer.isHidden = true
         } else {
-            effectView.backgroundColor = MarcoGlassSurfaceView.fallbackSmokedFillColor
+            effectView.backgroundColor = MarcoGlassSurfaceView.fallbackFill
             effectView.layer.borderWidth = pixel
-            effectView.layer.borderColor = MarcoGlassSurfaceView.fallbackHairlineBorderColor.cgColor
+            effectView.layer.borderColor = MarcoColors.elevatedHairline.resolvedColor(with: traitCollection).cgColor
 
             scrubbingLoupeGlassView.layer.borderWidth = 1.25
             scrubbingLoupeGlassView.layer.borderColor = UIColor.white
@@ -1749,7 +1740,6 @@ public final class MarcoFloatingDockView: UIView {
     }
 
     private func setupHierarchy() {
-        overrideUserInterfaceStyle = .dark
         backgroundColor = .clear
         isOpaque = false
         clipsToBounds = false
@@ -1858,7 +1848,7 @@ public final class MarcoFloatingDockView: UIView {
     }
 
     private func configureGlassCircleButtons() {
-        let fg: UIColor = .white
+        let fg: UIColor = .label
         let searchPointSize: CGFloat = isCompactLandscape ? 17 : 20
         let logoSide: CGFloat = isCompactLandscape ? 24 : 30
         let searchImg = MarcoSymbols.image("magnifyingglass", pointSize: searchPointSize, weight: .semibold, hierarchicalColor: fg)
@@ -1875,7 +1865,6 @@ public final class MarcoFloatingDockView: UIView {
         fg: UIColor,
         backdrop: inout MarcoCircleMaterialBackdropView?
     ) {
-        button.overrideUserInterfaceStyle = .dark
         if #available(iOS 17.0, *) {
             button.isSymbolAnimationEnabled = true
         }
@@ -1885,7 +1874,6 @@ public final class MarcoFloatingDockView: UIView {
             backdrop = nil
             var cfg = UIButton.Configuration.glass()
             cfg.image = image
-            cfg.baseBackgroundColor = MarcoGlassSurfaceView.smokedTintColor
             cfg.baseForegroundColor = fg
             cfg.cornerStyle = .capsule
             cfg.contentInsets = .zero

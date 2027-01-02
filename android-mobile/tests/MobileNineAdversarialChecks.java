@@ -3,7 +3,9 @@ package com.pilipala.marcomovie;
 import android.content.Context;
 import android.content.ContextWrapper;
 import android.content.SharedPreferences;
-import android.net.Uri;
+
+import org.json.JSONObject;
+
 import java.io.BufferedInputStream;
 import java.io.BufferedOutputStream;
 import java.io.ByteArrayOutputStream;
@@ -25,7 +27,6 @@ import java.nio.file.Files;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
-import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
@@ -39,22 +40,21 @@ import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
-import java.util.concurrent.Future;
 import java.util.concurrent.FutureTask;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
-import org.json.JSONObject;
 
 /**
  * Adversarial torture & boundary test suite hammering all 9 Android Mobile bugfixes and upgrades:
- * 1. Concurrency & Race Torture ({@link SourceGate} + {@link SingleFlight})
- * 2. Netdisk Cookie Self-Healing & Security Boundary Torture ({@link NetdiskCookieSync})
- * 3. Pan-Search vs Wogg Catalog Adversarial Matrix ({@link PanSearchSupport} + {@link MobileHomePage})
- * 4. Hero Auto-Carousel & Scrape Disable Edge Cases ({@link MobileHomePage} + {@link MobileSeriesScrape})
- * 5. Transport, Buffer & {@link CloudMediaProxy} Live Loopback Torture ({@link MoviePlayer} + {@link CloudMediaProxy})
- * 6. Structural Concurrency Invariants ({@link PlaybackController} cloud-transfer supersede serial)
+ * 1. Concurrency & Race Torture ({@link SourceGate} + {@link SingleFlight}) 2. Netdisk Cookie
+ * Self-Healing & Security Boundary Torture ({@link NetdiskCookieSync}) 3. Pan-Search vs Wogg
+ * Catalog Adversarial Matrix ({@link PanSearchSupport} + {@link MobileHomePage}) 4. Hero
+ * Auto-Carousel & Scrape Disable Edge Cases ({@link MobileHomePage} + {@link MobileSeriesScrape})
+ * 5. Transport, Buffer & {@link CloudMediaProxy} Live Loopback Torture ({@link MoviePlayer} +
+ * {@link CloudMediaProxy}) 6. Structural Concurrency Invariants ({@link PlaybackController}
+ * cloud-transfer supersede serial)
  */
 public final class MobileNineAdversarialChecks {
     private static int passed = 0;
@@ -98,8 +98,11 @@ public final class MobileNineAdversarialChecks {
         runSection("Vector2-NetdiskCookieAndSecurity", () -> testVector2NetdiskCookieAndSecurity());
         runSection("Vector3-PanSearchVsWoggMatrix", () -> testVector3PanSearchVsWoggMatrix());
         runSection("Vector4-HeroAndScrapeBoundaries", () -> testVector4HeroAndScrapeBoundaries());
-        runSection("Vector5-TransportBufferAndCloudProxy", () -> testVector5TransportAndCloudProxy());
-        runSection("Vector6-PlaybackResolveSerialGuards", () -> testVector6PlaybackResolveGuards(srcDir));
+        runSection(
+                "Vector5-TransportBufferAndCloudProxy", () -> testVector5TransportAndCloudProxy());
+        runSection(
+                "Vector6-PlaybackResolveSerialGuards",
+                () -> testVector6PlaybackResolveGuards(srcDir));
 
         System.out.println(
                 "\nMobileNineAdversarialChecks summary: "
@@ -145,7 +148,8 @@ public final class MobileNineAdversarialChecks {
 
         for (int t = 0; t < threadCount; t++) {
             final int tid = t;
-            final boolean isUrgentWorker = (tid % 3 == 0); // 6 urgent workers + 10 cancellable bg workers
+            final boolean isUrgentWorker =
+                    (tid % 3 == 0); // 6 urgent workers + 10 cancellable bg workers
             Thread worker =
                     new Thread(
                             () -> {
@@ -188,8 +192,9 @@ public final class MobileNineAdversarialChecks {
                                                             () -> {
                                                                 try {
                                                                     Thread.sleep(delayCancelMs);
-                                                                } catch (InterruptedException
-                                                                        ignored) {
+                                                                } catch (
+                                                                        InterruptedException
+                                                                                ignored) {
                                                                 }
                                                                 scope.cancel();
                                                             });
@@ -382,8 +387,9 @@ public final class MobileNineAdversarialChecks {
                                                                                 50,
                                                                                 TimeUnit
                                                                                         .MILLISECONDS);
-                                                                    } catch (InterruptedException
-                                                                            ignored) {
+                                                                    } catch (
+                                                                            InterruptedException
+                                                                                    ignored) {
                                                                     }
                                                                 }
                                                                 return "stubborn";
@@ -420,7 +426,8 @@ public final class MobileNineAdversarialChecks {
                         && wedgeElapsedMs < 5000L
                         && wedgeMaxOverlap.get() == 1,
                 "V1-C1",
-                "Urgent call throws IOException after 3.5s grace when cancelled holder refuses to unwind (elapsed="
+                "Urgent call throws IOException after 3.5s grace when cancelled holder refuses to"
+                        + " unwind (elapsed="
                         + wedgeElapsedMs
                         + "ms, wedged="
                         + wedgeGate.isWedged()
@@ -706,7 +713,8 @@ public final class MobileNineAdversarialChecks {
                         && singleFlightPendingMap(sf).isEmpty()
                         && singleFlightPendingMap(sfPreCompleted).isEmpty(),
                 "V1-D3",
-                "SingleFlight InterruptedIOException herd: 10 healthy waiters share 1 retry (factoryCalls="
+                "SingleFlight InterruptedIOException herd: 10 healthy waiters share 1 retry"
+                        + " (factoryCalls="
                         + factoryCalls.get()
                         + "), interrupted waiters never retry, pending leaked=0");
     }
@@ -786,7 +794,8 @@ public final class MobileNineAdversarialChecks {
                         && singleFlightPendingMap(sf).isEmpty()
                         && singleFlightPendingMap(sfIntCancel).isEmpty(),
                 "V1-D4",
-                "SingleFlight CancellationException herd: 11 healthy waiters coalesce into 1 retry, interrupted waiter throws CancellationException, pendingEmpty=true");
+                "SingleFlight CancellationException herd: 11 healthy waiters coalesce into 1 retry,"
+                        + " interrupted waiter throws CancellationException, pendingEmpty=true");
     }
 
     private static void updateMax(AtomicInteger maxHolder, int candidate) {
@@ -988,15 +997,18 @@ public final class MobileNineAdversarialChecks {
 
     private static void testVector2NetdiskCookieAndSecurity() throws Exception {
         final String baseQuark =
-                "__pus=fixture_pus_primary_1234567890; __puus=fixture_puus_old_1234567890; __kp=fixture_kp_1";
+                "__pus=fixture_pus_primary_1234567890; __puus=fixture_puus_old_1234567890;"
+                        + " __kp=fixture_kp_1";
         final String baseUc =
-                "__pus=fixture_uc_pus_1234567890; __puus=fixture_uc_puus_old_1234; __pugs=fixture_pugs_1";
+                "__pus=fixture_uc_pus_1234567890; __puus=fixture_uc_puus_old_1234;"
+                        + " __pugs=fixture_pugs_1";
         final String baseBaidu =
                 "BDUSS=fixture_bduss_primary_1234567890123456; STOKEN=fixture_stoken_old_111";
 
         // 2A-1: Comma-joined multi-Set-Cookie header where Expires=... precedes ", __puus=new_val"
         String commaJoined =
-                "__kps=fixture_kps_new; Path=/; Expires=Wed, 21 Oct 2026 07:28:00 GMT, __puus=fixture_new_val_comma; Path=/; Secure; SameSite=None";
+                "__kps=fixture_kps_new; Path=/; Expires=Wed, 21 Oct 2026 07:28:00 GMT,"
+                        + " __puus=fixture_new_val_comma; Path=/; Secure; SameSite=None";
         String mergedComma =
                 NetdiskCookieSync.mergeCookiePreservingPrimaryAuth("quark", baseQuark, commaJoined);
         check(
@@ -1004,12 +1016,14 @@ public final class MobileNineAdversarialChecks {
                         && mergedComma.contains("__puus=fixture_new_val_comma")
                         && hasCleanCookieHeaderAttributes(mergedComma),
                 "V2-A1",
-                "Comma-joined multi-Set-Cookie ('Expires=..., __puus=new_val') preserves __pus, updates __puus, and strips attributes -> got: "
+                "Comma-joined multi-Set-Cookie ('Expires=..., __puus=new_val') preserves __pus,"
+                        + " updates __puus, and strips attributes -> got: "
                         + mergedComma);
 
         // 2A-2: Partial rotated __puus Set-Cookie using Max-Age (without Expires=) or bare __puus=
         String maxAgePartial =
-                "__puus=fixture_new_val_maxage; Max-Age=86400; Path=/; HttpOnly; Secure; SameSite=None";
+                "__puus=fixture_new_val_maxage; Max-Age=86400; Path=/; HttpOnly; Secure;"
+                        + " SameSite=None";
         String mergedMaxAge =
                 NetdiskCookieSync.mergeCookiePreservingPrimaryAuth(
                         "quark", baseQuark, maxAgePartial);
@@ -1023,7 +1037,8 @@ public final class MobileNineAdversarialChecks {
                         && mergedBarePuus.contains("__pus=fixture_pus_primary_1234567890")
                         && mergedBarePuus.contains("__puus=fixture_new_val_bare"),
                 "V2-A2",
-                "Partial __puus rotation without Expires= (Max-Age / bare pair) preserves primary __pus and strips attributes -> got maxAge=["
+                "Partial __puus rotation without Expires= (Max-Age / bare pair) preserves primary"
+                        + " __pus and strips attributes -> got maxAge=["
                         + mergedMaxAge
                         + "], bare=["
                         + mergedBarePuus
@@ -1033,7 +1048,8 @@ public final class MobileNineAdversarialChecks {
         String deletedMaxAge0 = "__puus=deleted; Max-Age=0; Path=/; Secure";
         String nullSetCookie = "__puus=null; Path=/; HttpOnly";
         String expiredZero =
-                "__puus=fixture_expired_tok; Max-Age=0; Expires=Thu, 01 Jan 1970 00:00:00 GMT; Path=/";
+                "__puus=fixture_expired_tok; Max-Age=0; Expires=Thu, 01 Jan 1970 00:00:00 GMT;"
+                        + " Path=/";
         String resDeleted =
                 NetdiskCookieSync.mergeCookiePreservingPrimaryAuth(
                         "quark", baseQuark, deletedMaxAge0);
@@ -1051,7 +1067,8 @@ public final class MobileNineAdversarialChecks {
                         && resExpiredZero.contains("__pus=fixture_pus_primary_1234567890")
                         && !resExpiredZero.contains("fixture_expired_tok"),
                 "V2-A3",
-                "Max-Age=0 / __puus=deleted / __puus=null never clobbers primary __pus or poisons cookie -> deleted=["
+                "Max-Age=0 / __puus=deleted / __puus=null never clobbers primary __pus or poisons"
+                        + " cookie -> deleted=["
                         + resDeleted
                         + "], null=["
                         + resNullPair
@@ -1091,7 +1108,8 @@ public final class MobileNineAdversarialChecks {
                 NetdiskCookieSync.mergeCookiePreservingPrimaryAuth(
                         "uc",
                         baseUc,
-                        "__puus=fixture_uc_puus_rotated_9999; Expires=Thu, 25 Dec 2026 08:00:00 GMT; Path=/; HttpOnly");
+                        "__puus=fixture_uc_puus_rotated_9999; Expires=Thu, 25 Dec 2026 08:00:00"
+                                + " GMT; Path=/; HttpOnly");
         String baiduRotated =
                 NetdiskCookieSync.mergeCookiePreservingPrimaryAuth(
                         "baidu",
@@ -1105,7 +1123,8 @@ public final class MobileNineAdversarialChecks {
                         && baiduRotated.contains("STOKEN=fixture_stoken_rotated_999")
                         && hasCleanCookieHeaderAttributes(baiduRotated),
                 "V2-A5",
-                "UC __puus and Baidu STOKEN rotations preserve primary auth and strip attributes -> uc=["
+                "UC __puus and Baidu STOKEN rotations preserve primary auth and strip attributes ->"
+                        + " uc=["
                         + ucRotated
                         + "], baidu=["
                         + baiduRotated
@@ -1115,7 +1134,8 @@ public final class MobileNineAdversarialChecks {
         String freshPlainIncoming =
                 "__pus=fixture_fresh_pus_7777777777; __puus=fixture_fresh_puus_8888888888";
         String freshSetCookieIncoming =
-                "__pus=fixture_fresh_pus_7777777777; Path=/; Expires=Wed, 21 Oct 2026 07:28:00 GMT; HttpOnly; Secure";
+                "__pus=fixture_fresh_pus_7777777777; Path=/; Expires=Wed, 21 Oct 2026 07:28:00 GMT;"
+                        + " HttpOnly; Secure";
         String fromInvalidBase1 =
                 NetdiskCookieSync.mergeCookiePreservingPrimaryAuth(
                         "quark", "invalid_stale_garbage", freshPlainIncoming);
@@ -1128,7 +1148,8 @@ public final class MobileNineAdversarialChecks {
                         && !fromInvalidBase2.contains("未登录")
                         && hasCleanCookieHeaderAttributes(fromInvalidBase2),
                 "V2-A6",
-                "Initially invalid base cookie is never resurrected over valid incoming cookie and Set-Cookie attributes are stripped -> got1=["
+                "Initially invalid base cookie is never resurrected over valid incoming cookie and"
+                        + " Set-Cookie attributes are stripped -> got1=["
                         + fromInvalidBase1
                         + "], got2=["
                         + fromInvalidBase2
@@ -1148,7 +1169,8 @@ public final class MobileNineAdversarialChecks {
                         && NetdiskCookieSync.isCloudDriveCapableSite(
                                 "玩偶JS", "https://repo.example/js/wogg.js"),
                 "V2-B1a",
-                "isCloudDriveCapableSite blocks csp_Other('玩偶'), empty api('Product'), and plain JS/PY VOD spiders");
+                "isCloudDriveCapableSite blocks csp_Other('玩偶'), empty api('Product'), and plain"
+                        + " JS/PY VOD spiders");
 
         boolean englishSubstringSafe =
                 !NetdiskCookieSync.isCloudDriveCapableSite("动漫站", "csp_Calibur")
@@ -1158,9 +1180,11 @@ public final class MobileNineAdversarialChecks {
         check(
                 englishSubstringSafe,
                 "V2-B1b",
-                "isCloudDriveCapableSite avoids false-positive substring matches on csp_Calibur ('ali'), csp_Lucky ('uc'), or '/20261115/' ('115')");
+                "isCloudDriveCapableSite avoids false-positive substring matches on csp_Calibur"
+                        + " ('ali'), csp_Lucky ('uc'), or '/20261115/' ('115')");
 
-        // 2B-2: csp_WoGGGuard must NOT leak raw quark_cookie or Cloud-drive grant when scope is empty
+        // 2B-2: csp_WoGGGuard must NOT leak raw quark_cookie or Cloud-drive grant when scope is
+        // empty
         Map<String, String> vault = new LinkedHashMap<>();
         vault.put("quark", baseQuark);
         vault.put("uc", baseUc);
@@ -1194,7 +1218,8 @@ public final class MobileNineAdversarialChecks {
                         && !guardJsonEmptyScope.contains("Cloud-drive")
                         && !guardSlotJsonEmptyScope.contains("fixture_pus_primary"),
                 "V2-B2",
-                "csp_WoGGGuard never leaks raw quark_cookie or Cloud-drive grant when scope is empty -> basic="
+                "csp_WoGGGuard never leaks raw quark_cookie or Cloud-drive grant when scope is"
+                        + " empty -> basic="
                         + guardJsonEmptyScope
                         + ", preSlot="
                         + guardSlotJsonEmptyScope);
@@ -1244,14 +1269,17 @@ public final class MobileNineAdversarialChecks {
         check(
                 allLookalikesBlocked,
                 "V2-B3b",
-                "rewriteRuntimeLoopbackAccountUrl blocks unauthorized/empty scopes and all lookalike non-loopback hosts"
+                "rewriteRuntimeLoopbackAccountUrl blocks unauthorized/empty scopes and all"
+                        + " lookalike non-loopback hosts"
                         + (allLookalikesBlocked ? "" : " (LEAKED: " + leakedUrl + ")"));
 
         // 2C-1: Account A -> Account B switch never creates split-brain hybrid cookie
         String accountA =
-                "__pus=fixture_pus_account_A_1111111111; __puus=fixture_puus_A_1111; __uid=uid_account_A";
+                "__pus=fixture_pus_account_A_1111111111; __puus=fixture_puus_A_1111;"
+                        + " __uid=uid_account_A";
         String accountBSetCookie =
-                "__pus=fixture_pus_account_B_2222222222; __puus=fixture_puus_B_2222; Path=/; Expires=Wed, 21 Oct 2026 07:28:00 GMT; HttpOnly; Secure";
+                "__pus=fixture_pus_account_B_2222222222; __puus=fixture_puus_B_2222; Path=/;"
+                        + " Expires=Wed, 21 Oct 2026 07:28:00 GMT; HttpOnly; Secure";
         String switchedQuark =
                 NetdiskCookieSync.mergeCookiePreservingPrimaryAuth(
                         "quark", accountA, accountBSetCookie);
@@ -1261,7 +1289,8 @@ public final class MobileNineAdversarialChecks {
                         && !switchedQuark.contains("account_A")
                         && hasCleanCookieHeaderAttributes(switchedQuark),
                 "V2-C1",
-                "Account A -> Account B login replaces Account A cleanly without split-brain __uid/__puus residue -> got: "
+                "Account A -> Account B login replaces Account A cleanly without split-brain"
+                        + " __uid/__puus residue -> got: "
                         + switchedQuark);
 
         // 2C-2: hasCompleteCleanCookieAuth & isCredentialLikeKey precision
@@ -1285,9 +1314,11 @@ public final class MobileNineAdversarialChecks {
         check(
                 completeAuthChecks,
                 "V2-C2",
-                "hasCompleteCleanCookieAuth rejects __puus-only/Set-Cookie strings and isCredentialLikeKey blocks metadata/timestamp/toggle keys");
+                "hasCompleteCleanCookieAuth rejects __puus-only/Set-Cookie strings and"
+                        + " isCredentialLikeKey blocks metadata/timestamp/toggle keys");
 
-        // 2C-3: PG cache file unauthorized drive guard, trailing '+' strip, JS composite keys & PrivacySpace isolation
+        // 2C-3: PG cache file unauthorized drive guard, trailing '+' strip, JS composite keys &
+        // PrivacySpace isolation
         Map<String, String> baiduOnlyVault = Collections.singletonMap("baidu", baseBaidu);
         String unauthQuarkPg =
                 String.valueOf(
@@ -1337,14 +1368,17 @@ public final class MobileNineAdversarialChecks {
                         && privacyIsolated
                         && "".equals(unauthScopeJsHeal),
                 "V2-C3",
-                ".quark_user.pg blocked without quark grant, trailing '+' stripped on grant URL, JS \\n/: keys parsed, PrivacySpace & UNAUTHORIZED_SCOPE fail-closed");
+                ".quark_user.pg blocked without quark grant, trailing '+' stripped on grant URL, JS"
+                        + " \\n"
+                        + "/: keys parsed, PrivacySpace & UNAUTHORIZED_SCOPE fail-closed");
     }
 
     // =========================================================================
     // Vector 3: Pan-Search vs Wogg Catalog Adversarial Matrix
     // =========================================================================
 
-    private static Cms.Site site(String key, String name, String api, int type, boolean searchable) {
+    private static Cms.Site site(
+            String key, String name, String api, int type, boolean searchable) {
         Cms.Site s = new Cms.Site();
         s.key = key;
         s.name = name;
@@ -1483,7 +1517,8 @@ public final class MobileNineAdversarialChecks {
                     wf.name
                             + " ("
                             + wf.api
-                            + ") preserved as catalog site, recovers 4 tabs via category('1',1), propagates network error");
+                            + ") preserved as catalog site, recovers 4 tabs via category('1',1),"
+                            + " propagates network error");
         }
 
         // 3B: Normal CMS VOD sites (AppYsV2, XML CMS, and standard Apple CMS /at/json/ VOD)
@@ -1669,20 +1704,126 @@ public final class MobileNineAdversarialChecks {
         check(
                 MobileHomePage.HERO_AUTO_ADVANCE_INTERVAL_MS == 6000L
                         && MobileHomePage.HERO_MANUAL_COOLDOWN_MS == 4500L
-                        && !heroOk(-1, true, false, true, true, true, MobileRootShell.TAB_HOME, true, false, false, false, 10_000L, 0L, 0, 80)
-                        && !heroOk(0, true, false, true, true, true, MobileRootShell.TAB_HOME, true, false, false, false, 10_000L, 0L, 0, 80)
-                        && !heroOk(1, true, false, true, true, true, MobileRootShell.TAB_HOME, true, false, false, false, 10_000L, 0L, 0, 80)
-                        && heroOk(2, true, false, true, true, true, MobileRootShell.TAB_HOME, true, false, false, false, 10_000L, 0L, 0, 80),
+                        && !heroOk(
+                                -1,
+                                true,
+                                false,
+                                true,
+                                true,
+                                true,
+                                MobileRootShell.TAB_HOME,
+                                true,
+                                false,
+                                false,
+                                false,
+                                10_000L,
+                                0L,
+                                0,
+                                80)
+                        && !heroOk(
+                                0,
+                                true,
+                                false,
+                                true,
+                                true,
+                                true,
+                                MobileRootShell.TAB_HOME,
+                                true,
+                                false,
+                                false,
+                                false,
+                                10_000L,
+                                0L,
+                                0,
+                                80)
+                        && !heroOk(
+                                1,
+                                true,
+                                false,
+                                true,
+                                true,
+                                true,
+                                MobileRootShell.TAB_HOME,
+                                true,
+                                false,
+                                false,
+                                false,
+                                10_000L,
+                                0L,
+                                0,
+                                80)
+                        && heroOk(
+                                2,
+                                true,
+                                false,
+                                true,
+                                true,
+                                true,
+                                MobileRootShell.TAB_HOME,
+                                true,
+                                false,
+                                false,
+                                false,
+                                10_000L,
+                                0L,
+                                0,
+                                80),
                 "V4-A1",
-                "shouldAutoAdvanceHero slideCount boundaries (-1, 0, 1 -> false; 2 -> true) & 6000ms/4500ms constants");
+                "shouldAutoAdvanceHero slideCount boundaries (-1, 0, 1 -> false; 2 -> true) &"
+                        + " 6000ms/4500ms constants");
 
         // 4A-2: Exact 4500ms manual touch cooldown boundary & negative/overflow timestamps
         boolean before4500 =
-                heroOk(3, true, false, true, true, true, MobileRootShell.TAB_HOME, true, false, false, false, 6_499L, 2_000L, 0, 80);
+                heroOk(
+                        3,
+                        true,
+                        false,
+                        true,
+                        true,
+                        true,
+                        MobileRootShell.TAB_HOME,
+                        true,
+                        false,
+                        false,
+                        false,
+                        6_499L,
+                        2_000L,
+                        0,
+                        80);
         boolean exact4500 =
-                heroOk(3, true, false, true, true, true, MobileRootShell.TAB_HOME, true, false, false, false, 6_500L, 2_000L, 0, 80);
+                heroOk(
+                        3,
+                        true,
+                        false,
+                        true,
+                        true,
+                        true,
+                        MobileRootShell.TAB_HOME,
+                        true,
+                        false,
+                        false,
+                        false,
+                        6_500L,
+                        2_000L,
+                        0,
+                        80);
         boolean clockBackwards =
-                heroOk(3, true, false, true, true, true, MobileRootShell.TAB_HOME, true, false, false, false, 1_000L, 5_000L, 0, 80);
+                heroOk(
+                        3,
+                        true,
+                        false,
+                        true,
+                        true,
+                        true,
+                        MobileRootShell.TAB_HOME,
+                        true,
+                        false,
+                        false,
+                        false,
+                        1_000L,
+                        5_000L,
+                        0,
+                        80);
         boolean overflowUnderflow =
                 heroOk(
                         3,
@@ -1753,29 +1894,255 @@ public final class MobileNineAdversarialChecks {
         // 4A-3: Exact maxTopScrollYPx boundary & single-flag vetoes (PiP/background, overlay,
         // reduced motion, springMoving, dragging, unattached, unfocused, wrong tab)
         boolean atMaxScroll =
-                heroOk(3, true, false, true, true, true, MobileRootShell.TAB_HOME, true, false, false, false, 10_000L, 0L, 80, 80);
+                heroOk(
+                        3,
+                        true,
+                        false,
+                        true,
+                        true,
+                        true,
+                        MobileRootShell.TAB_HOME,
+                        true,
+                        false,
+                        false,
+                        false,
+                        10_000L,
+                        0L,
+                        80,
+                        80);
         boolean overMaxScroll =
-                heroOk(3, true, false, true, true, true, MobileRootShell.TAB_HOME, true, false, false, false, 10_000L, 0L, 81, 80);
+                heroOk(
+                        3,
+                        true,
+                        false,
+                        true,
+                        true,
+                        true,
+                        MobileRootShell.TAB_HOME,
+                        true,
+                        false,
+                        false,
+                        false,
+                        10_000L,
+                        0L,
+                        81,
+                        80);
         boolean negOverscroll =
-                heroOk(3, true, false, true, true, true, MobileRootShell.TAB_HOME, true, false, false, false, 10_000L, 0L, -24, 80);
+                heroOk(
+                        3,
+                        true,
+                        false,
+                        true,
+                        true,
+                        true,
+                        MobileRootShell.TAB_HOME,
+                        true,
+                        false,
+                        false,
+                        false,
+                        10_000L,
+                        0L,
+                        -24,
+                        80);
         boolean floorAt16 =
-                heroOk(3, true, false, true, true, true, MobileRootShell.TAB_HOME, true, false, false, false, 10_000L, 0L, 16, 0)
-                        && !heroOk(3, true, false, true, true, true, MobileRootShell.TAB_HOME, true, false, false, false, 10_000L, 0L, 17, 0);
+                heroOk(
+                                3,
+                                true,
+                                false,
+                                true,
+                                true,
+                                true,
+                                MobileRootShell.TAB_HOME,
+                                true,
+                                false,
+                                false,
+                                false,
+                                10_000L,
+                                0L,
+                                16,
+                                0)
+                        && !heroOk(
+                                3,
+                                true,
+                                false,
+                                true,
+                                true,
+                                true,
+                                MobileRootShell.TAB_HOME,
+                                true,
+                                false,
+                                false,
+                                false,
+                                10_000L,
+                                0L,
+                                17,
+                                0);
         boolean singleFlagVetoes =
-                !heroOk(3, false, false, true, true, true, MobileRootShell.TAB_HOME, true, false, false, false, 10_000L, 0L, 0, 80)
-                        && !heroOk(3, true, true, true, true, true, MobileRootShell.TAB_HOME, true, false, false, false, 10_000L, 0L, 0, 80)
-                        && !heroOk(3, true, false, false, true, true, MobileRootShell.TAB_HOME, true, false, false, false, 10_000L, 0L, 0, 80)
-                        && !heroOk(3, true, false, true, false, true, MobileRootShell.TAB_HOME, true, false, false, false, 10_000L, 0L, 0, 80)
-                        && !heroOk(3, true, false, true, true, false, MobileRootShell.TAB_HOME, true, false, false, false, 10_000L, 0L, 0, 80)
-                        && !heroOk(3, true, false, true, true, true, MobileRootShell.TAB_SEARCH, true, false, false, false, 10_000L, 0L, 0, 80)
-                        && !heroOk(3, true, false, true, true, true, MobileRootShell.TAB_HOME, false, false, false, false, 10_000L, 0L, 0, 80)
-                        && !heroOk(3, true, false, true, true, true, MobileRootShell.TAB_HOME, true, true, false, false, 10_000L, 0L, 0, 80)
-                        && !heroOk(3, true, false, true, true, true, MobileRootShell.TAB_HOME, true, false, true, false, 10_000L, 0L, 0, 80)
-                        && !heroOk(3, true, false, true, true, true, MobileRootShell.TAB_HOME, true, false, false, true, 10_000L, 0L, 0, 80);
+                !heroOk(
+                                3,
+                                false,
+                                false,
+                                true,
+                                true,
+                                true,
+                                MobileRootShell.TAB_HOME,
+                                true,
+                                false,
+                                false,
+                                false,
+                                10_000L,
+                                0L,
+                                0,
+                                80)
+                        && !heroOk(
+                                3,
+                                true,
+                                true,
+                                true,
+                                true,
+                                true,
+                                MobileRootShell.TAB_HOME,
+                                true,
+                                false,
+                                false,
+                                false,
+                                10_000L,
+                                0L,
+                                0,
+                                80)
+                        && !heroOk(
+                                3,
+                                true,
+                                false,
+                                false,
+                                true,
+                                true,
+                                MobileRootShell.TAB_HOME,
+                                true,
+                                false,
+                                false,
+                                false,
+                                10_000L,
+                                0L,
+                                0,
+                                80)
+                        && !heroOk(
+                                3,
+                                true,
+                                false,
+                                true,
+                                false,
+                                true,
+                                MobileRootShell.TAB_HOME,
+                                true,
+                                false,
+                                false,
+                                false,
+                                10_000L,
+                                0L,
+                                0,
+                                80)
+                        && !heroOk(
+                                3,
+                                true,
+                                false,
+                                true,
+                                true,
+                                false,
+                                MobileRootShell.TAB_HOME,
+                                true,
+                                false,
+                                false,
+                                false,
+                                10_000L,
+                                0L,
+                                0,
+                                80)
+                        && !heroOk(
+                                3,
+                                true,
+                                false,
+                                true,
+                                true,
+                                true,
+                                MobileRootShell.TAB_SEARCH,
+                                true,
+                                false,
+                                false,
+                                false,
+                                10_000L,
+                                0L,
+                                0,
+                                80)
+                        && !heroOk(
+                                3,
+                                true,
+                                false,
+                                true,
+                                true,
+                                true,
+                                MobileRootShell.TAB_HOME,
+                                false,
+                                false,
+                                false,
+                                false,
+                                10_000L,
+                                0L,
+                                0,
+                                80)
+                        && !heroOk(
+                                3,
+                                true,
+                                false,
+                                true,
+                                true,
+                                true,
+                                MobileRootShell.TAB_HOME,
+                                true,
+                                true,
+                                false,
+                                false,
+                                10_000L,
+                                0L,
+                                0,
+                                80)
+                        && !heroOk(
+                                3,
+                                true,
+                                false,
+                                true,
+                                true,
+                                true,
+                                MobileRootShell.TAB_HOME,
+                                true,
+                                false,
+                                true,
+                                false,
+                                10_000L,
+                                0L,
+                                0,
+                                80)
+                        && !heroOk(
+                                3,
+                                true,
+                                false,
+                                true,
+                                true,
+                                true,
+                                MobileRootShell.TAB_HOME,
+                                true,
+                                false,
+                                false,
+                                true,
+                                10_000L,
+                                0L,
+                                0,
+                                80);
         check(
                 atMaxScroll && !overMaxScroll && negOverscroll && floorAt16 && singleFlagVetoes,
                 "V4-A3",
-                "Exact maxTopScrollYPx boundary (80->true, 81->false, 16px floor) and all 10 single-flag vetoes hold");
+                "Exact maxTopScrollYPx boundary (80->true, 81->false, 16px floor) and all 10"
+                        + " single-flag vetoes hold");
 
         // 4B: MobileSeriesScrape corrupt JSON, null fields, disabled:false vs disabled:true
         JSONObject disabledTrue = MobileSeriesScrape.createDisabledBinding();
@@ -1800,7 +2167,8 @@ public final class MobileNineAdversarialChecks {
                         && !MobileSeriesScrape.isDisabledBinding(new JSONObject())
                         && !MobileSeriesScrape.isDisabledBinding(null),
                 "V4-B1",
-                "MobileSeriesScrape.isDisabledBinding distinguishes true vs false / JSONObject.NULL / empty / null");
+                "MobileSeriesScrape.isDisabledBinding distinguishes true vs false / JSONObject.NULL"
+                        + " / empty / null");
 
         check(
                 "".equals(MobileSeriesScrape.key("sub", null, "1", "Title"))
@@ -1811,13 +2179,11 @@ public final class MobileNineAdversarialChecks {
                         && !MobileSeriesScrape.key(null, "site", "1", "Title")
                                 .equals(MobileSeriesScrape.key("", "site", "1", "Title")),
                 "V4-B2",
-                "MobileSeriesScrape.key handles null/blank fields and isolates null vs empty subscription");
+                "MobileSeriesScrape.key handles null/blank fields and isolates null vs empty"
+                        + " subscription");
 
         check(
-                "刮削第一期"
-                                .equals(
-                                        MobileSeriesScrape.episodeTitle(
-                                                validTvBinding, "测试综艺", "第01集"))
+                "刮削第一期".equals(MobileSeriesScrape.episodeTitle(validTvBinding, "测试综艺", "第01集"))
                         && "刮削第十二期"
                                 .equals(
                                         MobileSeriesScrape.episodeTitle(
@@ -1826,21 +2192,27 @@ public final class MobileNineAdversarialChecks {
                                 .equals(
                                         MobileSeriesScrape.episodeOverview(
                                                 validTvBinding, "测试综艺", "EP01"))
-                        && "".equals(
-                                MobileSeriesScrape.episodeTitle(
-                                        validTvBinding, "测试综艺", "第01集预告"))
-                        && "".equals(
-                                MobileSeriesScrape.episodeTitle(validTvBinding, "测试综艺", "S02E01"))
+                        && ""
+                                .equals(
+                                        MobileSeriesScrape.episodeTitle(
+                                                validTvBinding, "测试综艺", "第01集预告"))
+                        && ""
+                                .equals(
+                                        MobileSeriesScrape.episodeTitle(
+                                                validTvBinding, "测试综艺", "S02E01"))
                         && "".equals(MobileSeriesScrape.episodeTitle(disabledTrue, "测试综艺", "第01集"))
-                        && "".equals(
-                                MobileSeriesScrape.episodeTitle(
-                                        corruptEpisodesString, "测试综艺", "第01集"))
+                        && ""
+                                .equals(
+                                        MobileSeriesScrape.episodeTitle(
+                                                corruptEpisodesString, "测试综艺", "第01集"))
                         && "".equals(MobileSeriesScrape.episodeTitle(validTvBinding, null, null))
-                        && "".equals(
-                                MobileSeriesScrape.episodeTitle(
-                                        corruptHybridDisabled, "测试综艺", "第01集")),
+                        && ""
+                                .equals(
+                                        MobileSeriesScrape.episodeTitle(
+                                                corruptHybridDisabled, "测试综艺", "第01集")),
                 "V4-B3",
-                "MobileSeriesScrape.episodeTitle handles valid, special, season-mismatch, corrupt, null, and disabled bindings (hybridDisabled='"
+                "MobileSeriesScrape.episodeTitle handles valid, special, season-mismatch, corrupt,"
+                        + " null, and disabled bindings (hybridDisabled='"
                         + MobileSeriesScrape.episodeTitle(corruptHybridDisabled, "测试综艺", "第01集")
                         + "')");
     }
@@ -1873,7 +2245,8 @@ public final class MobileNineAdversarialChecks {
                                 "localhost.evil.example",
                                 "http://localhost.evil.example/bluray/lease1"),
                 "V5-A1",
-                "isCloudDriveOrLocalProxyHost accepts loopback /cloud/, /bluray/, /kcache/, /proxy and rejects /hls/, .m3u8, .mpd, and loopback lookalikes");
+                "isCloudDriveOrLocalProxyHost accepts loopback /cloud/, /bluray/, /kcache/, /proxy"
+                        + " and rejects /hls/, .m3u8, .mpd, and loopback lookalikes");
 
         boolean nullHostSafe = false;
         String nullDiag = "";
@@ -1901,7 +2274,8 @@ public final class MobileNineAdversarialChecks {
         check(
                 upperLocalhost && upperQuark,
                 "V5-A2b",
-                "isCloudDriveOrLocalProxyHost matches mixed/uppercase hosts case-insensitively (upperLocalhost="
+                "isCloudDriveOrLocalProxyHost matches mixed/uppercase hosts case-insensitively"
+                        + " (upperLocalhost="
                         + upperLocalhost
                         + ", upperQuark="
                         + upperQuark
@@ -1919,7 +2293,8 @@ public final class MobileNineAdversarialChecks {
         check(
                 !lookalikeQuark && !lookalikeUc && !lookalikeAlipan,
                 "V5-A2c",
-                "isCloudDriveOrLocalProxyHost rejects external domain suffix lookalikes (quark.cn.evil.example="
+                "isCloudDriveOrLocalProxyHost rejects external domain suffix lookalikes"
+                        + " (quark.cn.evil.example="
                         + lookalikeQuark
                         + ", uc.cn.evil.example="
                         + lookalikeUc
@@ -1979,7 +2354,8 @@ public final class MobileNineAdversarialChecks {
         check(
                 allProfilesValid,
                 "V5-B1",
-                "resolveLoadControlProfile satisfies all Media3 buffer & RAM tier invariants across 112 extreme combinations"
+                "resolveLoadControlProfile satisfies all Media3 buffer & RAM tier invariants across"
+                        + " 112 extreme combinations"
                         + (allProfilesValid ? "" : " (failed: " + badProfile + ")"));
 
         long min48 = 48L * 1024 * 1024;
@@ -1996,7 +2372,8 @@ public final class MobileNineAdversarialChecks {
         check(
                 safeBufOk,
                 "V5-B2",
-                "safeBufferBytes clamps monotonically within [48MiB, 256MiB] without 64-bit overflow ((Long.MAX_VALUE/45)+1000 -> "
+                "safeBufferBytes clamps monotonically within [48MiB, 256MiB] without 64-bit"
+                        + " overflow ((Long.MAX_VALUE/45)+1000 -> "
                         + MoviePlayer.safeBufferBytes(overflowProbeHeap)
                         + ")");
 
@@ -2150,11 +2527,14 @@ public final class MobileNineAdversarialChecks {
 
     private static byte[] readFullRangeOverHttp(String url, long start, long endInclusive)
             throws IOException {
-        HttpURLConnection conn = (HttpURLConnection) new URL(url).openConnection(java.net.Proxy.NO_PROXY);
+        HttpURLConnection conn =
+                (HttpURLConnection) new URL(url).openConnection(java.net.Proxy.NO_PROXY);
         conn.setConnectTimeout(10_000);
         conn.setReadTimeout(20_000);
         String rangeVal =
-                endInclusive >= start ? ("bytes=" + start + "-" + endInclusive) : ("bytes=" + start + "-");
+                endInclusive >= start
+                        ? ("bytes=" + start + "-" + endInclusive)
+                        : ("bytes=" + start + "-");
         conn.setRequestProperty("Range", rangeVal);
         try {
             int code = conn.getResponseCode();
@@ -2210,9 +2590,11 @@ public final class MobileNineAdversarialChecks {
                             && saw2MiBChunk2
                             && lease1.metrics.currentBufferedBytes.get() == 0L,
                     "V5-C1",
-                    "CloudMediaProxy 7.5MiB stream is 100% byte-exact across 256KiB probe -> 384KiB fast-start slice -> 2MiB chunks, bufferedAfter=0");
+                    "CloudMediaProxy 7.5MiB stream is 100% byte-exact across 256KiB probe -> 384KiB"
+                            + " fast-start slice -> 2MiB chunks, bufferedAfter=0");
 
-            // 5C-2: Adversarial short 206 responses mid-stream (512,113-byte prime cap on every 206)
+            // 5C-2: Adversarial short 206 responses mid-stream (512,113-byte prime cap on every
+            // 206)
             upstream.recordedRanges.clear();
             upstream.maxBytesPer206 = 512_113;
             CloudMediaProxy.Lease lease2 =
@@ -2225,7 +2607,8 @@ public final class MobileNineAdversarialChecks {
                     verifyMediaBytes(short206Payload, 0L, totalSize)
                             && lease2.metrics.currentBufferedBytes.get() == 0L,
                     "V5-C2",
-                    "CloudMediaProxy recovers seamlessly from mid-stream short 206 responses (7,864,320/7,864,320 exact bytes, bufferedAfter="
+                    "CloudMediaProxy recovers seamlessly from mid-stream short 206 responses"
+                            + " (7,864,320/7,864,320 exact bytes, bufferedAfter="
                             + lease2.metrics.currentBufferedBytes.get()
                             + ")");
 
@@ -2266,8 +2649,7 @@ public final class MobileNineAdversarialChecks {
             // 10th final seek reads from offset 4,718,592 (4.5 MiB) to EOF (3.0 MiB span)
             final long finalSeekOffset = 4_718_592L;
             final int expectedTailLen = (int) (totalSize - finalSeekOffset);
-            byte[] finalSeekData =
-                    readFullRangeOverHttp(seekUrl, finalSeekOffset, totalSize - 1L);
+            byte[] finalSeekData = readFullRangeOverHttp(seekUrl, finalSeekOffset, totalSize - 1L);
             for (Thread t : abortedSeekers) t.join(3000L);
             upstream.chunkDelayMs = 0L;
             waitForZeroBuffer(seekLease, 2000L);
@@ -2325,7 +2707,8 @@ public final class MobileNineAdversarialChecks {
                             && corruptStatus == 502
                             && corruptLease.metrics.rejectedRangeResponses.get() >= 1,
                     "V5-C4",
-                    "CloudMediaProxy enforces 403 on bad token/revoked AccessGuard and 502 on misaligned upstream Content-Range");
+                    "CloudMediaProxy enforces 403 on bad token/revoked AccessGuard and 502 on"
+                            + " misaligned upstream Content-Range");
         }
     }
 
@@ -2357,8 +2740,11 @@ public final class MobileNineAdversarialChecks {
         int cancelInFlightIdx = offerBody.indexOf("cancelInFlightPlaybackResolve(a)");
         int submitIdx =
                 cancelInFlightIdx >= 0
-                        ? offerBody.indexOf("RequestScope.submit(PLAYER_RESOLVE", cancelInFlightIdx)
+                        ? offerBody.indexOf("RequestScope.submit(", cancelInFlightIdx)
                         : -1;
+        if (submitIdx >= 0 && offerBody.indexOf("PLAYER_RESOLVE", submitIdx) < 0) {
+            submitIdx = -1;
+        }
         if (submitIdx < 0 && cancelInFlightIdx >= 0) {
             submitIdx = offerBody.indexOf("PLAYER_RESOLVE.execute", cancelInFlightIdx);
         }
@@ -2367,11 +2753,15 @@ public final class MobileNineAdversarialChecks {
                         ? offerBody.indexOf("a.playbackResolveSerial", cancelInFlightIdx)
                         : -1;
         boolean serialReboundAfterCancel =
-                cancelInFlightIdx >= 0 && submitIdx > cancelInFlightIdx && rebindIdx > cancelInFlightIdx && rebindIdx < submitIdx;
+                cancelInFlightIdx >= 0
+                        && submitIdx > cancelInFlightIdx
+                        && rebindIdx > cancelInFlightIdx
+                        && rebindIdx < submitIdx;
         check(
                 serialReboundAfterCancel,
                 "V6-A",
-                "PlaybackController.offerCloudTransfer rebinds/preserves playbackResolveSerial across cancelInFlightPlaybackResolve(a)");
+                "PlaybackController.offerCloudTransfer rebinds/preserves playbackResolveSerial"
+                        + " across cancelInFlightPlaybackResolve(a)");
 
         String settingsSrc =
                 new String(
@@ -2392,6 +2782,7 @@ public final class MobileNineAdversarialChecks {
                         && imgSrc.contains("if (Cms.isHttp(found))")
                         && imgSrc.contains("RequestScope.onCancel(cancelCall)"),
                 "V6-B",
-                "WebResolver stopWeb lifecycle, persistent cloud-transfer toggle opt-out, detail timeout cancel(true), and non-poisoning HD poster cache verified");
+                "WebResolver stopWeb lifecycle, persistent cloud-transfer toggle opt-out, detail"
+                        + " timeout cancel(true), and non-poisoning HD poster cache verified");
     }
 }

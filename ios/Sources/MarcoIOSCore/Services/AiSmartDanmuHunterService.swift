@@ -34,12 +34,20 @@ public enum AiDanmuHuntSourceKind: String, Codable, Equatable, Hashable, Sendabl
     case configuredDandan = "configured_dandan"
     case publicDandan = "public_dandan"
     case bilibiliPgc = "bilibili_pgc"
+    case tencentScript = "tencent_script"
+    case iqiyiScript = "iqiyi_script"
+    case mgtvScript = "mgtv_script"
+    case customScript = "custom_script"
 
     public var labelZh: String {
         switch self {
         case .configuredDandan: return "自定弹幕源"
         case .publicDandan: return "弹弹Play 公开库"
         case .bilibiliPgc: return "哔哩哔哩番剧/影视"
+        case .tencentScript: return "内置脚本 · 腾讯视频"
+        case .iqiyiScript: return "内置脚本 · 爱奇艺"
+        case .mgtvScript: return "内置脚本 · 芒果TV"
+        case .customScript: return "自定义弹幕脚本"
         }
     }
 }
@@ -104,10 +112,11 @@ public struct AiDanmuHuntResult: Codable, Equatable, Sendable {
 
 /// Multi-source AI-assisted danmaku hunter supporting:
 /// - Deterministic + AI-assisted title / season / episode / multilingual alias normalization
-/// - Concurrent discovery across user-configured DandanPlay origins, public DandanPlay Open API v2
-///   (strictly credential-free), and Bilibili PGC (`search/type` + `pgc/view/web/season` CID lookup)
-/// - Raw DEFLATE / GZIP / XML / JSON comment decoding with `DanmuBlockFilter` enforcement
-/// - Hard Privacy Space fuse & offline Ed25519 AI Lab passcode gates on every entry point.
+/// - Concurrent discovery across user-configured DandanPlay origins, built-in QuickJS multi-platform
+///   danmaku scripts (Tencent Video / iQiyi / MangoTV / Bilibili), public DandanPlay Open API v2,
+///   and AI Pass-2 semantic candidate disambiguation
+/// - Raw DEFLATE / ZLIB / GZIP / XML / JSON comment decoding with `DanmuBlockFilter` enforcement
+/// - Hard Privacy Space fuse & offline Ed25519 AI Lab passcode gates on AI entry points.
 public final class AiSmartDanmuHunterService: @unchecked Sendable {
     public typealias HttpFetcher = @Sendable (URLRequest) async throws -> (Data, HTTPURLResponse)
 
@@ -148,16 +157,25 @@ public final class AiSmartDanmuHunterService: @unchecked Sendable {
     private let danmuService: DanmuService
     private let session: URLSession
     private let httpFetcher: HttpFetcher?
+    private let scriptRunner: BuiltInDanmuScriptRunner?
 
     public init(
         aiService: AiService,
         danmuService: DanmuService = DanmuService(),
         session: URLSession? = nil,
-        httpFetcher: HttpFetcher? = nil
+        httpFetcher: HttpFetcher? = nil,
+        scriptRunner: BuiltInDanmuScriptRunner? = nil
     ) {
         self.aiService = aiService
         self.danmuService = danmuService
         self.httpFetcher = httpFetcher
+        if let scriptRunner = scriptRunner {
+            self.scriptRunner = scriptRunner
+        } else if httpFetcher == nil {
+            self.scriptRunner = BuiltInDanmuScriptRunner()
+        } else {
+            self.scriptRunner = nil
+        }
         if let session = session {
             self.session = session
         } else {
@@ -300,31 +318,65 @@ public final class AiSmartDanmuHunterService: @unchecked Sendable {
 
     public func huntCandidates(
         plan: AiDanmuHuntQueryPlan,
+        episodeName: String = "",
+        year: String = "",
+        videoDurationSeconds: Int = 0,
         settings: DanmuSettings = DanmuSettings(),
         includePublicFallback: Bool = true,
         isPrivateSpace: Bool = false
     ) async throws -> [AiDanmuHuntCandidate] {
         try enforceAccessGates(isPrivateSpace: isPrivateSpace)
+        return await collectMultiSourceCandidates(
+            plan: plan,
+            episodeName: episodeName,
+            year: year,
+            videoDurationSeconds: videoDurationSeconds,
+            settings: settings,
+            includePublicFallback: includePublicFallback
+        )
+    }
 
+    private func collectMultiSourceCandidates(
+        plan: AiDanmuHuntQueryPlan,
+        episodeName: String,
+        year: String,
+        videoDurationSeconds: Int,
+        settings: DanmuSettings,
+        includePublicFallback: Bool
+    ) async -> [AiDanmuHuntCandidate] {
         let keywords = plan.searchKeywords.isEmpty
             ? [plan.canonicalTitle].filter { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
             : plan.searchKeywords
         guard !keywords.isEmpty else { return [] }
 
         let gathered: [AiDanmuHuntCandidate] = await withTaskGroup(of: [AiDanmuHuntCandidate].self) { group in
-            // (a) User-configured DandanPlay origins
+            // (a) User-configured DandanPlay / danmu_api origins
             group.addTask { [self] in
                 await self.searchConfiguredDandanOrigins(plan: plan, keywords: keywords, settings: settings)
             }
 
-            // (b) Public DandanPlay Open API v2 fallback (STRICTLY credential-free)
+            // (b) Built-in QuickJS multi-platform danmaku scripts (Tencent / iQiyi / MangoTV / Bilibili)
+            if let runner = self.scriptRunner {
+                group.addTask { [self] in
+                    await self.searchBuiltInScripts(
+                        runner: runner,
+                        plan: plan,
+                        keywords: keywords,
+                        episodeName: episodeName,
+                        year: year,
+                        videoDurationSeconds: videoDurationSeconds
+                    )
+                }
+            }
+
+            // (c) Public DandanPlay Open API v2 fallback (STRICTLY credential-free)
             if includePublicFallback {
                 group.addTask { [self] in
                     await self.searchPublicDandanPlay(plan: plan, keywords: keywords)
                 }
             }
 
-            // (c) Public Bilibili PGC (`search/type` + `pgc/view/web/season`)
+            // (d) Direct Bilibili PGC/UGC fallback
             group.addTask { [self] in
                 await self.searchBilibiliPgc(plan: plan, keywords: keywords)
             }
@@ -336,13 +388,14 @@ public final class AiSmartDanmuHunterService: @unchecked Sendable {
             return all
         }
 
-        // Deduplicate & keep highest-ranked entry per unique media target
         var bestByDedupKey: [String: AiDanmuHuntCandidate] = [:]
         for candidate in gathered {
             let dedupKey: String
             switch candidate.sourceKind {
             case .bilibiliPgc:
                 dedupKey = "bilibili|\(candidate.cid)"
+            case .tencentScript, .iqiyiScript, .mgtvScript, .customScript:
+                dedupKey = "\(candidate.sourceKind.rawValue)|\(candidate.cid)"
             case .configuredDandan, .publicDandan:
                 let normOrigin = (DanmuService.normalizeOrigin(candidate.origin) ?? candidate.origin).lowercased()
                 dedupKey = "dandan|\(normOrigin)|\(candidate.episodeId)"
@@ -375,16 +428,120 @@ public final class AiSmartDanmuHunterService: @unchecked Sendable {
         }
     }
 
+    private func searchBuiltInScripts(
+        runner: BuiltInDanmuScriptRunner,
+        plan: AiDanmuHuntQueryPlan,
+        keywords: [String],
+        episodeName: String,
+        year: String,
+        videoDurationSeconds: Int
+    ) async -> [AiDanmuHuntCandidate] {
+        let query = BuiltInDanmuScriptQuery(
+            keywords: keywords,
+            canonicalTitle: plan.canonicalTitle,
+            seasonNumber: plan.seasonNumber,
+            episodeIndex: plan.episodeIndex,
+            episodeName: episodeName,
+            year: year,
+            expectedDurationSeconds: videoDurationSeconds
+        )
+        guard let hits = try? await runner.searchCandidates(query: query, isPrivateSpace: false),
+              !hits.isEmpty
+        else {
+            return []
+        }
+
+        var out: [AiDanmuHuntCandidate] = []
+        out.reserveCapacity(hits.count)
+        for hit in hits {
+            let kind: AiDanmuHuntSourceKind
+            switch hit.platform {
+            case "tencent": kind = .tencentScript
+            case "iqiyi": kind = .iqiyiScript
+            case "mgtv": kind = .mgtvScript
+            case "bilibili": kind = .bilibiliPgc
+            default: kind = .customScript
+            }
+            var score = scoreCandidate(
+                animeTitle: hit.mediaTitle,
+                episodeTitle: hit.episodeTitle,
+                episodePosition: hit.episodeNumber,
+                plan: plan,
+                sourceKind: kind
+            )
+            if hit.episodeNumber == plan.episodeIndex {
+                score = min(1.0, score + 0.04)
+            }
+            if videoDurationSeconds >= 600, hit.durationSeconds > 0 {
+                let ratio = Double(abs(hit.durationSeconds - videoDurationSeconds)) / Double(videoDurationSeconds)
+                if ratio <= 0.20 {
+                    score = min(1.0, score + 0.03)
+                } else if ratio >= 0.50 {
+                    score = max(0.0, score - 0.18)
+                }
+            }
+            out.append(
+                AiDanmuHuntCandidate(
+                    id: "\(kind.rawValue)|\(hit.targetToken)",
+                    sourceKind: kind,
+                    origin: "builtin://\(hit.platform)",
+                    episodeId: "\(hit.episodeNumber)",
+                    cid: hit.targetToken,
+                    animeTitle: hit.mediaTitle,
+                    episodeTitle: hit.episodeTitle,
+                    score: score,
+                    estimatedCount: hit.estimatedCount
+                )
+            )
+        }
+        return out
+    }
+
     // MARK: - Stage 3: Comment Fetching & Filtering
 
     public func fetchComments(
         for candidate: AiDanmuHuntCandidate,
+        videoDurationSeconds: Int = 0,
         settings: DanmuSettings = DanmuSettings(),
         isPrivateSpace: Bool = false
     ) async throws -> [DanmuComment] {
         try enforceAccessGates(isPrivateSpace: isPrivateSpace)
+        return try await fetchCommentsUncheckedGate(
+            for: candidate,
+            videoDurationSeconds: videoDurationSeconds,
+            settings: settings,
+            isPrivateSpace: isPrivateSpace
+        )
+    }
+
+    private func fetchCommentsUncheckedGate(
+        for candidate: AiDanmuHuntCandidate,
+        videoDurationSeconds: Int,
+        settings: DanmuSettings,
+        isPrivateSpace: Bool
+    ) async throws -> [DanmuComment] {
+        guard !isPrivateSpace else {
+            throw MarcoError.unsupported("隐私空间安全熔断：已禁止外部弹幕拉取")
+        }
 
         switch candidate.sourceKind {
+        case .tencentScript, .iqiyiScript, .mgtvScript, .customScript:
+            let platform: String
+            switch candidate.sourceKind {
+            case .tencentScript: platform = "tencent"
+            case .iqiyiScript: platform = "iqiyi"
+            case .mgtvScript: platform = "mgtv"
+            default: platform = "custom"
+            }
+            let activeRunner = scriptRunner ?? BuiltInDanmuScriptRunner()
+            return try await activeRunner.fetchComments(
+                platform: platform,
+                targetToken: candidate.cid,
+                expectedDurationSeconds: videoDurationSeconds,
+                settings: settings,
+                isPrivateSpace: isPrivateSpace
+            )
+
         case .bilibiliPgc:
             let cleanCid = candidate.cid.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !cleanCid.isEmpty else { return [] }
@@ -396,9 +553,6 @@ public final class AiSmartDanmuHunterService: @unchecked Sendable {
             var req = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 12)
             req.httpMethod = "GET"
             prepareBilibiliRequest(&req, acceptJson: false)
-            // Bilibili `/x/v1/dm/list.so` serves raw RFC 1951 deflate without zlib headers;
-            // setting `Accept-Encoding: identity` prevents URLSession `-1015` decode crashes while
-            // `AiDanmuMatcher.decodeBilibiliDanmuXml` handles both plain XML and raw deflate bytes!
             req.setValue("identity", forHTTPHeaderField: "Accept-Encoding")
             let (data, http) = try await performRequest(req)
             guard (200...299).contains(http.statusCode) else {
@@ -479,13 +633,14 @@ public final class AiSmartDanmuHunterService: @unchecked Sendable {
         }
     }
 
-    // MARK: - Stage 4: End-to-End One-Shot Hunt & Mount
+    // MARK: - Stage 4: End-to-End One-Shot Hunt & Mount (+ AI Pass-2 Disambiguation)
 
     public func huntAndMountComments(
         rawTitle: String,
         episodeIndex: Int = 1,
         episodeName: String = "",
         year: String = "",
+        videoDurationSeconds: Int = 0,
         settings: DanmuSettings = DanmuSettings(),
         includePublicFallback: Bool = true,
         isPrivateSpace: Bool = false
@@ -499,20 +654,170 @@ public final class AiSmartDanmuHunterService: @unchecked Sendable {
             year: year,
             isPrivateSpace: isPrivateSpace
         )
-        let candidates = try await huntCandidates(
+        var candidates = try await huntCandidates(
             plan: plan,
+            episodeName: episodeName,
+            year: year,
+            videoDurationSeconds: videoDurationSeconds,
             settings: settings,
             includePublicFallback: includePublicFallback,
             isPrivateSpace: isPrivateSpace
         )
 
+        candidates = await disambiguateCandidatesWithAiIfNeeded(
+            candidates: candidates,
+            rawTitle: rawTitle,
+            episodeName: episodeName,
+            year: year,
+            videoDurationSeconds: videoDurationSeconds,
+            plan: plan,
+            isPrivateSpace: isPrivateSpace
+        )
+
+        return try await mountBestCandidate(
+            from: candidates,
+            plan: plan,
+            videoDurationSeconds: videoDurationSeconds,
+            settings: settings,
+            isPrivateSpace: isPrivateSpace
+        )
+    }
+
+    /// Executes built-in multi-platform QuickJS danmaku script search & comment mounting without
+    /// invoking LLM credentials (safe before AI Lab passcode unlock while strictly honoring Privacy Space).
+    public func huntAndMountWithBuiltInScriptsOnly(
+        rawTitle: String,
+        episodeIndex: Int = 1,
+        episodeName: String = "",
+        year: String = "",
+        videoDurationSeconds: Int = 0,
+        settings: DanmuSettings = DanmuSettings(),
+        isPrivateSpace: Bool = false
+    ) async throws -> AiDanmuHuntResult {
+        guard !isPrivateSpace else {
+            throw MarcoError.unsupported("隐私空间安全熔断：已禁止外部弹幕脚本检索")
+        }
+        let trimmedRaw = rawTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+        let parsedTitle = CanonicalTitleCleaner.parse(trimmedRaw, year: year.isEmpty ? nil : year)
+        let cleaned = CanonicalTitleCleaner.clean(trimmedRaw)
+        let baselineTitle = cleaned.isEmpty ? trimmedRaw : cleaned
+        let localMeta = parseSeasonAndEpisode(
+            rawTitle: trimmedRaw,
+            episodeName: episodeName,
+            fallbackEpisodeIndex: episodeIndex
+        )
+        let localKeywords = buildSearchKeywords(
+            canonicalTitle: baselineTitle,
+            coreTitle: parsedTitle.coreTitle,
+            aliases: [],
+            seasonNumber: localMeta.season
+        )
+        let plan = AiDanmuHuntQueryPlan(
+            canonicalTitle: baselineTitle,
+            seasonNumber: localMeta.season,
+            episodeIndex: localMeta.episode,
+            aliases: [],
+            searchKeywords: localKeywords,
+            usedAiNormalization: false
+        )
+        let candidates = await collectMultiSourceCandidates(
+            plan: plan,
+            episodeName: episodeName,
+            year: year,
+            videoDurationSeconds: videoDurationSeconds,
+            settings: settings,
+            includePublicFallback: false
+        )
+        return try await mountBestCandidate(
+            from: candidates,
+            plan: plan,
+            videoDurationSeconds: videoDurationSeconds,
+            settings: settings,
+            isPrivateSpace: isPrivateSpace
+        )
+    }
+
+    /// Fetches comments for a user-picked candidate via built-in script / gateway without requiring AI LLM calls.
+    public func fetchCommentsForManualSelection(
+        candidate: AiDanmuHuntCandidate,
+        videoDurationSeconds: Int = 0,
+        settings: DanmuSettings = DanmuSettings(),
+        isPrivateSpace: Bool = false
+    ) async throws -> [DanmuComment] {
+        try await fetchCommentsUncheckedGate(
+            for: candidate,
+            videoDurationSeconds: videoDurationSeconds,
+            settings: settings,
+            isPrivateSpace: isPrivateSpace
+        )
+    }
+
+    private func disambiguateCandidatesWithAiIfNeeded(
+        candidates: [AiDanmuHuntCandidate],
+        rawTitle: String,
+        episodeName: String,
+        year: String,
+        videoDurationSeconds: Int,
+        plan: AiDanmuHuntQueryPlan,
+        isPrivateSpace: Bool
+    ) async -> [AiDanmuHuntCandidate] {
+        guard candidates.count >= 2 else { return candidates }
+        let aiCfg = aiService.storage.aiConfig()
+        guard aiCfg.enabled && aiService.hasUsableCredentials() else { return candidates }
+
+        let topSlice = Array(candidates.prefix(8))
+        let distinctTitles = Set(topSlice.map { "\($0.sourceKind.rawValue)|\($0.animeTitle)|\($0.episodeTitle)" })
+        guard distinctTitles.count >= 2 else { return candidates }
+
+        var lines: [String] = []
+        for (idx, c) in topSlice.enumerated() {
+            lines.append("[\(idx)] 平台=\(c.sourceKind.labelZh) | 剧名=\(c.animeTitle) | 分集=\(c.episodeTitle)")
+        }
+        let sysPrompt = """
+        你是弹幕分集精准匹配助手。请从候选列表中选出与当前正在播放影片剧名、季数、集号最一致的一项。
+        严格只输出 JSON 对象，禁止输出任何额外说明或网址：{"selectedIndex":0}
+        """
+        let userPrompt = """
+        播放片名：\(rawTitle)（规范名：\(plan.canonicalTitle)，季：\(plan.seasonNumber.map(String.init) ?? "默认")，集：\(plan.episodeIndex)，分集名：\(episodeName.isEmpty ? "无" : episodeName)，年份：\(year.isEmpty ? "未知" : year)，时长秒：\(videoDurationSeconds)）
+        候选列表：
+        \(lines.joined(separator: "\n"))
+        """
+        do {
+            let resp = try await aiService.complete(
+                systemPrompt: sysPrompt,
+                userPrompt: userPrompt,
+                preferFastModel: true,
+                isPrivateSpace: isPrivateSpace
+            )
+            if let slice = AiService.extractJsonObjectSlice(resp.text),
+               let obj = (try? JSONSerialization.jsonObject(with: Data(slice.utf8))) as? [String: Any],
+               let idx = Self.parseIntValue(obj["selectedIndex"]),
+               idx > 0, idx < topSlice.count
+            {
+                var reordered = candidates
+                let chosen = reordered.remove(at: idx)
+                reordered.insert(chosen, at: 0)
+                return reordered
+            }
+        } catch {}
+        return candidates
+    }
+
+    private func mountBestCandidate(
+        from candidates: [AiDanmuHuntCandidate],
+        plan: AiDanmuHuntQueryPlan,
+        videoDurationSeconds: Int,
+        settings: DanmuSettings,
+        isPrivateSpace: Bool
+    ) async throws -> AiDanmuHuntResult {
         var selected: AiDanmuHuntCandidate?
         var mountedComments: [DanmuComment] = []
 
-        for candidate in candidates.prefix(4) {
+        for candidate in candidates.prefix(5) {
             try Task.checkCancellation()
-            if let fetched = try? await fetchComments(
+            if let fetched = try? await fetchCommentsUncheckedGate(
                 for: candidate,
+                videoDurationSeconds: videoDurationSeconds,
                 settings: settings,
                 isPrivateSpace: isPrivateSpace
             ), !fetched.isEmpty {

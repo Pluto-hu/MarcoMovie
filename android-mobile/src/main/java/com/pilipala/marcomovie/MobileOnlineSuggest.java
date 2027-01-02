@@ -37,8 +37,7 @@ final class MobileOnlineSuggest {
             "https://suggest.video.iqiyi.com/?if=mobile&key=";
     private static final String YOUKU_SUGGEST_URL =
             "https://tip.soku.com/search_tip_1?site=2&query=";
-    private static final String SO360_SUGGEST_URL =
-            "https://api.so.360kan.com/index?kw=";
+    private static final String SO360_SUGGEST_URL = "https://api.so.360kan.com/index?kw=";
     private static final int MIN_SUPPLEMENT_TITLES = 4;
     private static final int CONNECT_TIMEOUT_MS = 1800;
     private static final int READ_TIMEOUT_MS = 2000;
@@ -84,8 +83,7 @@ final class MobileOnlineSuggest {
     private static final Pattern TRAILER_NOISE_PATTERN =
             Pattern.compile("(预告片?|先导片|花絮|片花|幕后|发布会|首映礼|定档|杀青特辑|特辑)$");
     private static final Pattern RECOVERABLE_SUFFIX_PATTERN =
-            Pattern.compile(
-                    "(?:电视剧|完整版|未删减版?|高清版?|超清版?|蓝光版?|普通话版?|国语版?|粤语版?)$");
+            Pattern.compile("(?:电视剧|完整版|未删减版?|高清版?|超清版?|蓝光版?|普通话版?|国语版?|粤语版?)$");
     private static final Pattern GENERIC_CATEGORY_STEM_PATTERN =
             Pattern.compile(
                     "(?:犯罪|动作|喜剧|恐怖|惊悚|悬疑|爱情|科幻|战争|动画|动漫|电影|视频|韩国|美国|日本|国产|香港|台湾|欧美|经典|最新|热门)$");
@@ -320,12 +318,6 @@ final class MobileOnlineSuggest {
         }
     }
 
-    static List<String> parseIqiyiSuggestJson(
-            String json, String query, PhoneticSearchIndex phonetic, int limit) {
-        Result res = parseIqiyiSuggestDetailed(json, query, phonetic, limit);
-        return res.isEmpty() ? Collections.<String>emptyList() : new ArrayList<>(res.titles);
-    }
-
     static Result parseYoukuSuggestDetailed(
             String json, String query, PhoneticSearchIndex phonetic, int limit) {
         if (json == null || limit <= 0) return Result.EMPTY;
@@ -379,12 +371,6 @@ final class MobileOnlineSuggest {
         } catch (Exception ignored) {
             return Result.EMPTY;
         }
-    }
-
-    static List<String> parseYoukuSuggestJson(
-            String json, String query, PhoneticSearchIndex phonetic, int limit) {
-        Result res = parseYoukuSuggestDetailed(json, query, phonetic, limit);
-        return res.isEmpty() ? Collections.<String>emptyList() : new ArrayList<>(res.titles);
     }
 
     static Result parse360KanSuggestDetailed(
@@ -469,12 +455,6 @@ final class MobileOnlineSuggest {
         } catch (Exception ignored) {
             return Result.EMPTY;
         }
-    }
-
-    static List<String> parse360KanSuggestJson(
-            String json, String query, PhoneticSearchIndex phonetic, int limit) {
-        Result res = parse360KanSuggestDetailed(json, query, phonetic, limit);
-        return res.isEmpty() ? Collections.<String>emptyList() : new ArrayList<>(res.titles);
     }
 
     private static int addParsedCandidate(
@@ -686,60 +666,6 @@ final class MobileOnlineSuggest {
         appendUnique(merged, seen, localOtherExact, limit);
         appendUnique(merged, seen, localStrong, limit);
         appendUnique(merged, seen, onlineOtherRest, limit);
-        return merged;
-    }
-
-    static List<String> mergeSuggestions(
-            List<String> online,
-            List<String> local,
-            String query,
-            PhoneticSearchIndex phonetic,
-            int limit) {
-        if (limit <= 0) return Collections.emptyList();
-        boolean hasOnline = online != null && !online.isEmpty();
-        boolean hasLocal = local != null && !local.isEmpty();
-        if (!hasOnline && !hasLocal) return Collections.emptyList();
-        if (!hasOnline) {
-            return local.size() <= limit
-                    ? new ArrayList<>(local)
-                    : new ArrayList<>(local.subList(0, limit));
-        }
-
-        String q = query == null ? "" : query.trim();
-        String qNorm = normalizeCacheKey(q);
-        boolean asciiQuery = isAsciiAlphaNumeric(qNorm);
-
-        List<String> onlineExact = new ArrayList<>();
-        List<String> onlineRest = new ArrayList<>();
-        for (String item : online) {
-            if (item == null || item.trim().isEmpty()) continue;
-            if (isExactTier(item, q, qNorm, asciiQuery, phonetic)) {
-                onlineExact.add(item);
-            } else {
-                onlineRest.add(item);
-            }
-        }
-
-        List<String> localExact = new ArrayList<>();
-        List<String> localStrong = new ArrayList<>();
-        if (hasLocal) {
-            for (String item : local) {
-                if (item == null || item.trim().isEmpty()) continue;
-                int conf = phonetic == null ? 0 : phonetic.scoreTitleConfidence(item, q);
-                if (conf >= 18000 || (!asciiQuery && !q.isEmpty() && item.startsWith(q))) {
-                    localExact.add(item);
-                } else if (conf >= 3600) {
-                    localStrong.add(item);
-                }
-            }
-        }
-
-        List<String> merged = new ArrayList<>(limit);
-        Set<String> seen = new LinkedHashSet<>();
-        appendUnique(merged, seen, onlineExact, limit);
-        appendUnique(merged, seen, localExact, limit);
-        appendUnique(merged, seen, onlineRest, limit);
-        appendUnique(merged, seen, localStrong, limit);
         return merged;
     }
 

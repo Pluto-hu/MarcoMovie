@@ -117,7 +117,7 @@ public final class DohResolver: @unchecked Sendable {
 
     private static let maxCacheEntries = 128
     private static let maxDohResponseBytes = 65_536
-    private static let maxHttpResponseBytes = 16 * 1024 * 1024
+    private static let maxHttpResponseBytes = ChecksumSource.maxBundleBytes + 65_536
     private static let maxTtlSeconds: TimeInterval = 300
 
     private struct CacheEntry {
@@ -928,6 +928,12 @@ public final class DohResolver: @unchecked Sendable {
                 return parsed
             } catch is CancellationError {
                 throw CancellationError()
+            } catch let marcoErr as MarcoError {
+                if case .invalidFormat = marcoErr {
+                    throw marcoErr
+                }
+                recordBadIp(ip, forHost: host)
+                throw marcoErr
             } catch {
                 recordBadIp(ip, forHost: host)
                 throw error
@@ -962,6 +968,12 @@ public final class DohResolver: @unchecked Sendable {
                         return DirectIpFetchOutcome(ip: ip, data: data, response: http)
                     } catch is CancellationError {
                         throw CancellationError()
+                    } catch let marcoErr as MarcoError {
+                        if case .invalidFormat = marcoErr {
+                            throw marcoErr
+                        }
+                        self.recordBadIp(ip, forHost: host)
+                        throw marcoErr
                     } catch {
                         self.recordBadIp(ip, forHost: host)
                         throw error
@@ -984,6 +996,12 @@ public final class DohResolver: @unchecked Sendable {
                         throw CancellationError()
                     }
                     lastError = CancellationError()
+                } catch let marcoErr as MarcoError {
+                    if case .invalidFormat = marcoErr {
+                        group.cancelAll()
+                        throw marcoErr
+                    }
+                    lastError = marcoErr
                 } catch {
                     lastError = error
                 }
@@ -1809,7 +1827,7 @@ public final class DohResolver: @unchecked Sendable {
                 self.bufferLock.unlock()
 
                 if tooLarge {
-                    self.finish(.failure(MarcoError.networkFailure("直连响应超过大小上限")))
+                    self.finish(.failure(MarcoError.invalidFormat("直连响应体积超过 \(ChecksumSource.maxBundleLimitMB) MB 上限")))
                     return
                 }
                 if responseReady, let data = snapshot {
@@ -2026,12 +2044,15 @@ public final class DohResolver: @unchecked Sendable {
 
             let contentEncoding = (lowerHeaders["content-encoding"] ?? "").lowercased()
             if contentEncoding.contains("gzip") || contentEncoding.contains("deflate") {
-                let inflated = ConfigDecoder.gunzipIfNeeded(bodyData)
+                let inflated = ConfigDecoder.gunzipIfNeeded(bodyData, maxOutputBytes: ChecksumSource.maxBundleBytes)
                 if inflated.count != bodyData.count || !contentEncoding.contains("deflate") {
                     bodyData = inflated
-                } else if let rawDeflate = ConfigDecoder.decompressDeflate(bodyData) {
+                } else if let rawDeflate = ConfigDecoder.decompressDeflate(bodyData, maxBytes: ChecksumSource.maxBundleBytes) {
                     bodyData = rawDeflate
                 }
+            }
+            if bodyData.count > ChecksumSource.maxBundleBytes {
+                throw MarcoError.invalidFormat("直连响应体积超过 \(ChecksumSource.maxBundleLimitMB) MB 上限")
             }
         }
 

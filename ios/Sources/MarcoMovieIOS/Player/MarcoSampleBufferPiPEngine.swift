@@ -165,9 +165,16 @@ public final class MarcoSampleBufferDisplayView: UIView {
 /// on iOS 15.0+ for `libmpv` Hardware and Software kernels.
 public final class MarcoMpvPiPCoordinator {
     public weak var delegate: MarcoMpvPiPCoordinatorDelegate?
+    public weak var fallbackDelegate: MarcoMpvPiPCoordinatorDelegate?
     public var onSessionStateTransition: ((_ isActive: Bool, _ phase: String) -> Void)?
     public let displayView: MarcoSampleBufferDisplayView
     private let sampleBufferLayerRef: AVSampleBufferDisplayLayer
+
+    private struct PendingPiPFrame {
+        let pixelBuffer: CVPixelBuffer
+        let subtitleText: String
+        let onReleaseSource: (@Sendable () -> Void)?
+    }
 
     private let stateLock = NSLock()
     private var snapshot = MarcoMpvPiPPlaybackSnapshot()
@@ -184,6 +191,7 @@ public final class MarcoMpvPiPCoordinator {
         qos: .userInitiated
     )
     private var isCompositingFrame = false
+    private var pendingCompositorFrame: PendingPiPFrame?
     private var outputPool: CVPixelBufferPool?
     private var poolWidth: Int = 0
     private var poolHeight: Int = 0
@@ -408,6 +416,7 @@ public final class MarcoMpvPiPCoordinator {
     }
 
     public func resetForStop() {
+        var droppedPending: PendingPiPFrame?
         stateLock.lock()
         snapshot = MarcoMpvPiPPlaybackSnapshot()
         activeSubtitleOverlayText = ""
@@ -415,7 +424,10 @@ public final class MarcoMpvPiPCoordinator {
         isPipStartingCached = false
         lastInlineSeedMediaTime = 0
         lastSeededVideoSize = .zero
+        droppedPending = pendingCompositorFrame
+        pendingCompositorFrame = nil
         stateLock.unlock()
+        droppedPending?.onReleaseSource?()
         compositorQueue.async { [weak self] in
             guard let self = self else { return }
             self.outputPool = nil
@@ -480,8 +492,14 @@ public final class MarcoMpvPiPCoordinator {
             lastSeededVideoSize = CGSize(width: srcW, height: srcH)
         }
         if isCompositingFrame {
+            let displaced = pendingCompositorFrame
+            pendingCompositorFrame = PendingPiPFrame(
+                pixelBuffer: pixelBuffer,
+                subtitleText: subText,
+                onReleaseSource: onReleaseSource
+            )
             stateLock.unlock()
-            onReleaseSource?()
+            displaced?.onReleaseSource?()
             return
         }
         isCompositingFrame = true
@@ -492,25 +510,51 @@ public final class MarcoMpvPiPCoordinator {
                 onReleaseSource?()
                 return
             }
-            var releasedSource = false
-            defer {
-                if !releasedSource {
-                    onReleaseSource?()
-                }
-                self.stateLock.lock()
-                self.isCompositingFrame = false
-                self.stateLock.unlock()
-            }
-            let prepared = self.composeCompact32BgraPiPBuffer(
-                from: pixelBuffer,
-                subtitleText: subText
+            self.drainCompositorLoop(
+                initialBuffer: pixelBuffer,
+                initialSubtitleText: subText,
+                initialOnReleaseSource: onReleaseSource
+            )
+        }
+    }
+
+    private func drainCompositorLoop(
+        initialBuffer: CVPixelBuffer,
+        initialSubtitleText: String,
+        initialOnReleaseSource: (@Sendable () -> Void)?
+    ) {
+        var nextBuffer: CVPixelBuffer? = initialBuffer
+        var nextSubText = initialSubtitleText
+        var nextRelease = initialOnReleaseSource
+
+        while let curBuffer = nextBuffer {
+            let curSubText = nextSubText
+            let curRelease = nextRelease
+            nextBuffer = nil
+            nextRelease = nil
+
+            let prepared = composeCompact32BgraPiPBuffer(
+                from: curBuffer,
+                subtitleText: curSubText
             )
             // Release source ring-slot lease immediately once CPU copy/downscale completes.
-            releasedSource = true
-            onReleaseSource?()
+            curRelease?()
 
             if let readyBuffer = prepared {
-                self.enqueueReadyPixelBuffer(readyBuffer)
+                enqueueReadyPixelBuffer(readyBuffer)
+            }
+
+            stateLock.lock()
+            if let queued = pendingCompositorFrame {
+                pendingCompositorFrame = nil
+                nextBuffer = queued.pixelBuffer
+                nextSubText = queued.subtitleText
+                nextRelease = queued.onReleaseSource
+                stateLock.unlock()
+            } else {
+                isCompositingFrame = false
+                stateLock.unlock()
+                break
             }
         }
     }
@@ -886,12 +930,13 @@ public final class MarcoMpvPiPCoordinator {
         }
         stateLock.unlock()
 
-        let targetAlpha: CGFloat = (isActive || phase == "will_start") ? 1.0 : 0.015
+        let targetAlpha: CGFloat = ((isActive && phase != "will_stop") || phase == "will_start") ? 1.0 : 0.015
         let deliver = { [weak self] in
             guard let self = self else { return }
             self.displayView.alpha = targetAlpha
             self.onSessionStateTransition?(isActive, phase)
-            self.delegate?.mpvPiPCoordinator(self, onStateChanged: isActive, isPossible: isPossible, phase: phase, error: error)
+            let activeDelegate = self.delegate ?? self.fallbackDelegate
+            activeDelegate?.mpvPiPCoordinator(self, onStateChanged: isActive, isPossible: isPossible, phase: phase, error: error)
         }
         if Thread.isMainThread {
             deliver()
@@ -902,47 +947,47 @@ public final class MarcoMpvPiPCoordinator {
 
     fileprivate func handleDriverSetPlaying(_ playing: Bool) {
         if Thread.isMainThread {
-            delegate?.mpvPiPCoordinator(self, didRequestSetPlaying: playing)
+            (delegate ?? fallbackDelegate)?.mpvPiPCoordinator(self, didRequestSetPlaying: playing)
         } else {
             DispatchQueue.main.async { [weak self] in
                 guard let self = self else { return }
-                self.delegate?.mpvPiPCoordinator(self, didRequestSetPlaying: playing)
+                (self.delegate ?? self.fallbackDelegate)?.mpvPiPCoordinator(self, didRequestSetPlaying: playing)
             }
         }
     }
 
     fileprivate func handleDriverSkip(seconds: Double, completion: @escaping () -> Void) {
         if Thread.isMainThread {
-            if let delegate = delegate {
-                delegate.mpvPiPCoordinator(self, didRequestSkipBySeconds: seconds, completion: completion)
+            if let activeDelegate = delegate ?? fallbackDelegate {
+                activeDelegate.mpvPiPCoordinator(self, didRequestSkipBySeconds: seconds, completion: completion)
             } else {
                 completion()
             }
         } else {
             DispatchQueue.main.async { [weak self] in
-                guard let self = self, let delegate = self.delegate else {
+                guard let self = self, let activeDelegate = self.delegate ?? self.fallbackDelegate else {
                     completion()
                     return
                 }
-                delegate.mpvPiPCoordinator(self, didRequestSkipBySeconds: seconds, completion: completion)
+                activeDelegate.mpvPiPCoordinator(self, didRequestSkipBySeconds: seconds, completion: completion)
             }
         }
     }
 
     fileprivate func handleDriverRestoreUI(completion: @escaping (Bool) -> Void) {
         if Thread.isMainThread {
-            if let delegate = delegate {
-                delegate.mpvPiPCoordinatorDidRequestRestoreUserInterface(self, completion: completion)
+            if let activeDelegate = delegate ?? fallbackDelegate {
+                activeDelegate.mpvPiPCoordinatorDidRequestRestoreUserInterface(self, completion: completion)
             } else {
                 completion(true)
             }
         } else {
             DispatchQueue.main.async { [weak self] in
-                guard let self = self, let delegate = self.delegate else {
+                guard let self = self, let activeDelegate = self.delegate ?? self.fallbackDelegate else {
                     completion(true)
                     return
                 }
-                delegate.mpvPiPCoordinatorDidRequestRestoreUserInterface(self, completion: completion)
+                activeDelegate.mpvPiPCoordinatorDidRequestRestoreUserInterface(self, completion: completion)
             }
         }
     }

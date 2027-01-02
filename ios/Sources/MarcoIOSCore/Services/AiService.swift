@@ -1031,44 +1031,65 @@ public final class AiService: @unchecked Sendable {
     }
 
     public static func extractJsonObjectSlice(_ raw: String) -> String? {
-        let trimmed = stripReasoningAndCodeFences(raw).trimmingCharacters(in: .whitespacesAndNewlines)
-        guard let start = trimmed.firstIndex(of: "{") else { return nil }
-
-        // First try balanced brace scan respecting JSON string literals so trailing prose with `}` cannot corrupt slicing.
-        var depth = 0
-        var inString = false
-        var escaped = false
-        var idx = start
-        while idx < trimmed.endIndex {
-            let ch = trimmed[idx]
-            if inString {
-                if escaped {
-                    escaped = false
-                } else if ch == "\\" {
-                    escaped = true
-                } else if ch == "\"" {
-                    inString = false
-                }
-            } else {
-                if ch == "\"" {
-                    inString = true
-                } else if ch == "{" {
-                    depth += 1
-                } else if ch == "}" {
-                    depth -= 1
-                    if depth == 0 {
-                        let candidate = String(trimmed[start...idx])
-                        if (try? JSONSerialization.jsonObject(with: Data(candidate.utf8))) != nil {
-                            return candidate
-                        }
-                    }
+        let stripped = stripReasoningAndCodeFences(raw).trimmingCharacters(in: .whitespacesAndNewlines)
+        var candidatesToScan: [String] = []
+        if let openFence = stripped.range(of: "```") {
+            let afterOpen = stripped[openFence.upperBound...]
+            let bodyStart = afterOpen.firstIndex(of: "\n").map { afterOpen.index(after: $0) } ?? afterOpen.startIndex
+            let remainder = afterOpen[bodyStart...]
+            if let closeFence = remainder.range(of: "```") {
+                let inner = String(remainder[..<closeFence.lowerBound]).trimmingCharacters(in: .whitespacesAndNewlines)
+                if !inner.isEmpty {
+                    candidatesToScan.append(inner)
                 }
             }
-            idx = trimmed.index(after: idx)
+        }
+        candidatesToScan.append(stripped)
+
+        for text in candidatesToScan {
+            var searchFrom = text.startIndex
+            while searchFrom < text.endIndex, let start = text[searchFrom...].firstIndex(of: "{") {
+                var depth = 0
+                var inString = false
+                var escaped = false
+                var idx = start
+                while idx < text.endIndex {
+                    let ch = text[idx]
+                    if inString {
+                        if escaped {
+                            escaped = false
+                        } else if ch == "\\" {
+                            escaped = true
+                        } else if ch == "\"" {
+                            inString = false
+                        }
+                    } else {
+                        if ch == "\"" {
+                            inString = true
+                        } else if ch == "{" {
+                            depth += 1
+                        } else if ch == "}" {
+                            depth -= 1
+                            if depth == 0 {
+                                let candidate = String(text[start...idx])
+                                if (try? JSONSerialization.jsonObject(with: Data(candidate.utf8))) != nil {
+                                    return candidate
+                                }
+                                break
+                            }
+                        }
+                    }
+                    idx = text.index(after: idx)
+                }
+                searchFrom = text.index(after: start)
+            }
         }
 
-        guard let end = trimmed.lastIndex(of: "}"), start < end else { return nil }
-        return String(trimmed[start...end])
+        guard let first = stripped.firstIndex(of: "{"),
+              let end = stripped.lastIndex(of: "}"),
+              first < end
+        else { return nil }
+        return String(stripped[first...end])
     }
 
     public static func desensitizeDiagnosticText(_ raw: String) -> String {
@@ -1090,6 +1111,8 @@ public final class AiService: @unchecked Sendable {
         guard !input.isEmpty else { return input }
         var out = input
         let patterns: [(String, String)] = [
+            (#"MMSPON1\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+"#, "MMSPON1.[REDACTED]"),
+            (#"MMBUDDY1\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+"#, "MMBUDDY1.[REDACTED]"),
             (#"\bsk-(?:or-v1-|ant-|proj-)?[A-Za-z0-9_\-]{8,}"#, "[REDACTED]"),
             (#"\bgh[pousr]_[A-Za-z0-9]{10,}"#, "[REDACTED]"),
             (#"\bgithub_pat_[A-Za-z0-9_]{10,}"#, "[REDACTED]"),
@@ -1907,6 +1930,115 @@ public final class AiService: @unchecked Sendable {
         }
         return AiMoodSommelierResult(
             tastePortrait: portrait.isEmpty ? "偏爱叙事细腻、氛围沉浸的口碑佳作。" : portrait,
+            picks: picks
+        )
+    }
+
+    public struct ViewingReportInsight: Equatable, Sendable {
+        public let reportSummary: String
+        public let favoriteGenres: [String]
+        public let genreAnalysis: String
+        public let picks: [AiCuratedPick]
+
+        public init(
+            reportSummary: String,
+            favoriteGenres: [String],
+            genreAnalysis: String,
+            picks: [AiCuratedPick]
+        ) {
+            self.reportSummary = reportSummary
+            self.favoriteGenres = favoriteGenres
+            self.genreAnalysis = genreAnalysis
+            self.picks = picks
+        }
+    }
+
+    /// Summarizes a user's week/month/quarter/year viewing report, analyzes their favorite genres,
+    /// and recommends matching works with strict zero-URL output validation and Privacy Space hard blocking.
+    public func analyzeViewingReportAndRecommend(
+        periodLabel: String,
+        totalMinutes: Int,
+        workCount: Int,
+        activeDays: Int,
+        topGenres: [String],
+        topCreators: [String] = [],
+        recentHistoryTitles: [String] = [],
+        favoriteTitles: [String] = [],
+        availableCatalogTitles: [String] = [],
+        isPrivateSpace: Bool = false
+    ) async throws -> ViewingReportInsight {
+        let sys = """
+        你是私人影院数据分析师与电影策展人。请根据用户的观影报告统计、偏好类型排行以及近期观看/收藏片单，总结本周期观影特点，深度剖析用户最爱的影视类型口味，并据此推荐 5 部高契合度佳作。仅输出合法 JSON：
+        {"reportSummary":"70字内周期观影总结","favoriteGenres":["最爱类型1","最爱类型2","最爱类型3"],"genreAnalysis":"80字内最爱类型与审美偏好深度分析","picks":[{"title":"片名","year":"年份","moodTag":"类型标签","reason":"结合用户最爱类型的推荐理由"}]}
+        严禁输出任何网址或链接。
+        """
+        let genresLine = topGenres.isEmpty ? "待从观看与收藏片名自动归纳" : topGenres.prefix(6).joined(separator: "、")
+        let creatorsLine = topCreators.isEmpty ? "暂无" : topCreators.prefix(6).joined(separator: "、")
+        let histLine = recentHistoryTitles.isEmpty ? "暂无" : recentHistoryTitles.prefix(15).joined(separator: "、")
+        let favLine = favoriteTitles.isEmpty ? "暂无" : favoriteTitles.prefix(15).joined(separator: "、")
+        let catalogLine = availableCatalogTitles.isEmpty ? "" : "\n优先参考片库候选：\(availableCatalogTitles.prefix(50).joined(separator: "、"))"
+        let user = """
+        报告周期：\(periodLabel)
+        累计观影：\(max(0, totalMinutes)) 分钟（共 \(max(0, workCount)) 部作品，活跃 \(max(0, activeDays)) 天）
+        报告统计偏好类型：\(genresLine)
+        常看影人/导演：\(creatorsLine)
+        近期观看片单：\(histLine)
+        收藏片单：\(favLine)\(catalogLine)
+        """
+        let res = try await complete(systemPrompt: sys, userPrompt: user, isPrivateSpace: isPrivateSpace)
+        guard let slice = Self.extractJsonObjectSlice(res.text),
+              let map = (try? JSONSerialization.jsonObject(with: Data(slice.utf8))) as? [String: Any]
+        else {
+            throw MarcoError.invalidFormat("未能解析 AI 观影报告总结与荐片结果")
+        }
+
+        let summary = (map["reportSummary"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let analysis = (map["genreAnalysis"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if Self.containsForbiddenUrl(summary) || Self.containsForbiddenUrl(analysis) {
+            throw MarcoError.invalidFormat("AI 报告输出包含不安全链接，已拦截")
+        }
+
+        var seenGenres = Set<String>()
+        let parsedGenres = ((map["favoriteGenres"] as? [String]) ?? [])
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter {
+                guard !$0.isEmpty, $0.count <= 16, !Self.containsForbiddenUrl($0) else { return false }
+                return seenGenres.insert($0.lowercased()).inserted
+            }
+
+        var picks: [AiCuratedPick] = []
+        var seenPickTitles = Set<String>()
+        let titleTrimSet = CharacterSet(charactersIn: "《》 \t\r\n")
+        if let arr = map["picks"] as? [[String: Any]] {
+            for item in arr.prefix(8) {
+                let t = (item["title"] as? String)?.trimmingCharacters(in: titleTrimSet) ?? ""
+                let rawYear = (item["year"] as? String) ?? (item["year"] as? NSNumber)?.stringValue ?? ""
+                let y = rawYear.trimmingCharacters(in: .whitespacesAndNewlines)
+                let tag = (item["moodTag"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                let reason = (item["reason"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                guard !t.isEmpty,
+                      !Self.containsForbiddenUrl(t),
+                      !Self.containsForbiddenUrl(y),
+                      !Self.containsForbiddenUrl(tag),
+                      !Self.containsForbiddenUrl(reason),
+                      seenPickTitles.insert(t.lowercased()).inserted
+                else {
+                    continue
+                }
+                picks.append(AiCuratedPick(title: t, year: y, moodTag: tag, reason: reason))
+                if picks.count >= 6 { break }
+            }
+        }
+
+        if summary.isEmpty && analysis.isEmpty && parsedGenres.isEmpty && picks.isEmpty {
+            throw MarcoError.invalidFormat("AI 返回的观影报告分析为空或格式异常")
+        }
+
+        let effectiveGenres = parsedGenres.isEmpty ? Array(topGenres.prefix(3)) : Array(parsedGenres.prefix(4))
+        return ViewingReportInsight(
+            reportSummary: summary.isEmpty ? "本周期保持了稳定的观影节奏，选片兼具叙事质感与类型沉浸感。" : summary,
+            favoriteGenres: effectiveGenres,
+            genreAnalysis: analysis.isEmpty ? "从观影时长与片单分布来看，你偏爱节奏扎实、人物弧光鲜明的类型佳作。" : analysis,
             picks: picks
         )
     }

@@ -1048,12 +1048,71 @@ public final class BilibiliFingerprintStore: @unchecked Sendable {
     }
 }
 
-private final class ResilientNoRedirectDelegate: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
+private final class ResilientNoRedirectDelegate: NSObject, URLSessionDataDelegate, @unchecked Sendable {
+    private struct BoundedTaskState {
+        let maxBytes: Int
+        let task: URLSessionDataTask
+        var continuation: CheckedContinuation<(Data, URLResponse), Error>?
+        var response: URLResponse?
+        var buffer: Data
+        var wasCancelled: Bool
+    }
+
     private let allowUntrustedTls: Bool
+    private let lock = NSLock()
+    private var boundedTasks: [Int: BoundedTaskState] = [:]
 
     init(allowUntrustedTls: Bool = false) {
         self.allowUntrustedTls = allowUntrustedTls
         super.init()
+    }
+
+    func performBoundedData(
+        request: URLRequest,
+        session: URLSession,
+        maxBytes: Int
+    ) async throws -> (Data, URLResponse) {
+        try Task.checkCancellation()
+        let task = session.dataTask(with: request)
+        let taskId = task.taskIdentifier
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { cont in
+                lock.lock()
+                if Task.isCancelled {
+                    lock.unlock()
+                    task.cancel()
+                    cont.resume(throwing: CancellationError())
+                    return
+                }
+                boundedTasks[taskId] = BoundedTaskState(
+                    maxBytes: maxBytes,
+                    task: task,
+                    continuation: cont,
+                    response: nil,
+                    buffer: Data(),
+                    wasCancelled: false
+                )
+                lock.unlock()
+                task.resume()
+            }
+        } onCancel: {
+            self.cancelBoundedTask(taskId: taskId)
+        }
+    }
+
+    private func cancelBoundedTask(taskId: Int) {
+        lock.lock()
+        guard var state = boundedTasks.removeValue(forKey: taskId) else {
+            lock.unlock()
+            return
+        }
+        state.wasCancelled = true
+        let cont = state.continuation
+        state.continuation = nil
+        let task = state.task
+        lock.unlock()
+        task.cancel()
+        cont?.resume(throwing: CancellationError())
     }
 
     func urlSession(
@@ -1064,6 +1123,83 @@ private final class ResilientNoRedirectDelegate: NSObject, URLSessionTaskDelegat
         completionHandler: @escaping (URLRequest?) -> Void
     ) {
         completionHandler(nil)
+    }
+
+    func urlSession(
+        _ session: URLSession,
+        dataTask: URLSessionDataTask,
+        didReceive response: URLResponse,
+        completionHandler: @escaping (URLSession.ResponseDisposition) -> Void
+    ) {
+        let taskId = dataTask.taskIdentifier
+        lock.lock()
+        guard var state = boundedTasks[taskId] else {
+            lock.unlock()
+            completionHandler(.allow)
+            return
+        }
+        let limitBytes = state.maxBytes
+        if response.expectedContentLength > 0 && response.expectedContentLength > Int64(limitBytes) {
+            let cont = state.continuation
+            state.continuation = nil
+            boundedTasks.removeValue(forKey: taskId)
+            lock.unlock()
+            completionHandler(.cancel)
+            let limitMB = max(1, limitBytes / (1024 * 1024))
+            cont?.resume(throwing: MarcoError.invalidFormat("响应体积超过 \(limitMB) MB 上限"))
+            return
+        }
+        state.response = response
+        boundedTasks[taskId] = state
+        lock.unlock()
+        completionHandler(.allow)
+    }
+
+    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
+        let taskId = dataTask.taskIdentifier
+        lock.lock()
+        guard var state = boundedTasks[taskId] else {
+            lock.unlock()
+            return
+        }
+        if state.buffer.count + data.count > state.maxBytes {
+            let limitMB = max(1, state.maxBytes / (1024 * 1024))
+            let cont = state.continuation
+            state.continuation = nil
+            boundedTasks.removeValue(forKey: taskId)
+            lock.unlock()
+            dataTask.cancel()
+            cont?.resume(throwing: MarcoError.invalidFormat("响应体积超过 \(limitMB) MB 上限"))
+            return
+        }
+        state.buffer.append(data)
+        boundedTasks[taskId] = state
+        lock.unlock()
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+        let taskId = task.taskIdentifier
+        lock.lock()
+        guard let state = boundedTasks.removeValue(forKey: taskId) else {
+            lock.unlock()
+            return
+        }
+        lock.unlock()
+        guard let cont = state.continuation else { return }
+        if state.wasCancelled {
+            cont.resume(throwing: CancellationError())
+        } else if let error = error {
+            let nsErr = error as NSError
+            if nsErr.domain == NSURLErrorDomain && nsErr.code == NSURLErrorCancelled {
+                cont.resume(throwing: CancellationError())
+            } else {
+                cont.resume(throwing: error)
+            }
+        } else if let resp = state.response ?? task.response {
+            cont.resume(returning: (state.buffer, resp))
+        } else {
+            cont.resume(throwing: URLError(.badServerResponse))
+        }
     }
 
     func urlSession(
@@ -1806,6 +1942,14 @@ public final class ResilientHttpClient: @unchecked Sendable {
 
     // MARK: - Main Send Loop
 
+    public struct ExtendedTransferRedirectError: Error, Sendable {
+        public let targetUrl: URL
+
+        public init(targetUrl: URL) {
+            self.targetUrl = targetUrl
+        }
+    }
+
     public func send(
         _ request: URLRequest,
         maxRedirects: Int = 5,
@@ -1813,7 +1957,10 @@ public final class ResilientHttpClient: @unchecked Sendable {
         retryWithDoh: Bool = true,
         retryUaFallback: Bool = false,
         isPrivate: Bool = false,
-        storage: IOSStorageManager = .shared
+        storage: IOSStorageManager = .shared,
+        allowExtendedTransfer: Bool = false,
+        maxResponseBytes: Int? = nil,
+        stopOnExtendedRedirect: Bool = false
     ) async throws -> (Data, HTTPURLResponse, URL) {
         try Task.checkCancellation()
         guard let initialUrl = request.url else {
@@ -1834,6 +1981,7 @@ public final class ResilientHttpClient: @unchecked Sendable {
         currentRequest.httpShouldHandleCookies = false
         var currentUrl = initialUrl
         var redirects = 0
+        var effectiveAllowExtendedTransfer = allowExtendedTransfer
 
         while true {
             try Task.checkCancellation()
@@ -1841,7 +1989,9 @@ public final class ResilientHttpClient: @unchecked Sendable {
                 currentRequest,
                 retryWithDoh: retryWithDoh,
                 isPrivate: isPrivate,
-                storage: storage
+                storage: storage,
+                allowExtendedTransfer: effectiveAllowExtendedTransfer,
+                maxResponseBytes: maxResponseBytes
             )
 
             let isBiliTarget = Self.isBilibiliHost(currentUrl.host ?? "")
@@ -1861,7 +2011,9 @@ public final class ResilientHttpClient: @unchecked Sendable {
                     healedReq,
                     retryWithDoh: retryWithDoh,
                     isPrivate: isPrivate,
-                    storage: storage
+                    storage: storage,
+                    allowExtendedTransfer: effectiveAllowExtendedTransfer,
+                    maxResponseBytes: maxResponseBytes
                 ) {
                     data = retryData
                     http = retryHttp
@@ -1887,7 +2039,9 @@ public final class ResilientHttpClient: @unchecked Sendable {
                         retryReq,
                         retryWithDoh: retryWithDoh,
                         isPrivate: isPrivate,
-                        storage: storage
+                        storage: storage,
+                        allowExtendedTransfer: effectiveAllowExtendedTransfer,
+                        maxResponseBytes: maxResponseBytes
                     ) {
                         data = retryData
                         http = retryHttp
@@ -1917,6 +2071,15 @@ public final class ResilientHttpClient: @unchecked Sendable {
                         timeoutInterval: currentRequest.timeoutInterval
                     )
                     nextRequest.httpShouldHandleCookies = false
+                    if !effectiveAllowExtendedTransfer,
+                       ChecksumSource.classifyEntryUrl(nextUrl.absoluteString) != .standard
+                    {
+                        if stopOnExtendedRedirect {
+                            throw ExtendedTransferRedirectError(targetUrl: nextUrl)
+                        }
+                        effectiveAllowExtendedTransfer = true
+                        nextRequest.timeoutInterval = max(nextRequest.timeoutInterval, CmsClient.checksumDownloadTimeoutSeconds)
+                    }
 
                     let oldMethod = (currentRequest.httpMethod ?? "GET").uppercased()
                     if http.statusCode == 303 || ((http.statusCode == 301 || http.statusCode == 302) && oldMethod == "POST") {
@@ -1969,6 +2132,25 @@ public final class ResilientHttpClient: @unchecked Sendable {
     }
 
     // MARK: - Internal Execution
+
+    private func fetchData(
+        for request: URLRequest,
+        on session: URLSession,
+        maxResponseBytes: Int?
+    ) async throws -> (Data, URLResponse) {
+        if !customSessionInjected,
+           let maxBytes = maxResponseBytes,
+           maxBytes > 0,
+           let boundedDelegate = session.delegate as? ResilientNoRedirectDelegate
+        {
+            return try await boundedDelegate.performBoundedData(
+                request: request,
+                session: session,
+                maxBytes: maxBytes
+            )
+        }
+        return try await session.marcoData(for: request)
+    }
 
     private static func makeVirtualLocalConfigResponse(
         url: URL,
@@ -2033,7 +2215,9 @@ public final class ResilientHttpClient: @unchecked Sendable {
         _ request: URLRequest,
         retryWithDoh: Bool,
         isPrivate: Bool = false,
-        storage: IOSStorageManager = .shared
+        storage: IOSStorageManager = .shared,
+        allowExtendedTransfer: Bool = false,
+        maxResponseBytes: Int? = nil
     ) async throws -> (Data, HTTPURLResponse) {
         guard let url = request.url else {
             throw MarcoError.invalidFormat("请求缺少 URL")
@@ -2061,6 +2245,7 @@ public final class ResilientHttpClient: @unchecked Sendable {
         let vpnInactive = !networkCoordinator.isVpnOrProxyActive
         let isPublicHostname = !isLoopback && !host.isEmpty && !DohResolver.isIpLiteral(host)
         let shouldCapFastProbe = !customSessionInjected
+            && !allowExtendedTransfer
             && retryWithDoh
             && vpnInactive
             && isPublicHostname
@@ -2086,10 +2271,10 @@ public final class ResilientHttpClient: @unchecked Sendable {
                     seconds: initialProbeTimeout,
                     timeoutError: { URLError(.timedOut) }
                 ) {
-                    try await activeSession.marcoData(for: reqCopy)
+                    try await self.fetchData(for: reqCopy, on: activeSession, maxResponseBytes: maxResponseBytes)
                 }
             } else {
-                (data, resp) = try await activeSession.marcoData(for: initialRequest)
+                (data, resp) = try await fetchData(for: initialRequest, on: activeSession, maxResponseBytes: maxResponseBytes)
             }
             guard let http = resp as? HTTPURLResponse else {
                 throw MarcoError.networkFailure("服务器未返回有效的 HTTP 响应")
@@ -2105,6 +2290,9 @@ public final class ResilientHttpClient: @unchecked Sendable {
         } catch is CancellationError {
             throw CancellationError()
         } catch {
+            if case MarcoError.invalidFormat = error {
+                throw error
+            }
             var lastError: Error = error
             var usedDirect = useDirectFirst
 
@@ -2132,10 +2320,10 @@ public final class ResilientHttpClient: @unchecked Sendable {
                             seconds: directTimeout,
                             timeoutError: { URLError(.timedOut) }
                         ) {
-                            try await direct.marcoData(for: reqCopy)
+                            try await self.fetchData(for: reqCopy, on: direct, maxResponseBytes: maxResponseBytes)
                         }
                     } else {
-                        (data, resp) = try await direct.marcoData(for: directReq)
+                        (data, resp) = try await fetchData(for: directReq, on: direct, maxResponseBytes: maxResponseBytes)
                     }
                     guard let http = resp as? HTTPURLResponse else {
                         throw MarcoError.networkFailure("服务器未返回有效的 HTTP 响应")
@@ -2150,6 +2338,9 @@ public final class ResilientHttpClient: @unchecked Sendable {
                     return (overlaid, http)
                 } catch is CancellationError {
                     throw CancellationError()
+                } catch let err as MarcoError {
+                    if case .invalidFormat = err { throw err }
+                    lastError = err
                 } catch {
                     lastError = error
                 }
@@ -2166,7 +2357,7 @@ public final class ResilientHttpClient: @unchecked Sendable {
                     ? getOrCreateRelaxedTlsDirectSession()
                     : getOrCreateRelaxedTlsSession()
                 do {
-                    let (data, resp) = try await relaxedSession.marcoData(for: preparedRequest)
+                    let (data, resp) = try await fetchData(for: preparedRequest, on: relaxedSession, maxResponseBytes: maxResponseBytes)
                     guard let http = resp as? HTTPURLResponse else {
                         throw MarcoError.networkFailure("服务器未返回有效的 HTTP 响应")
                     }
@@ -2180,6 +2371,9 @@ public final class ResilientHttpClient: @unchecked Sendable {
                     return (overlaid, http)
                 } catch is CancellationError {
                     throw CancellationError()
+                } catch let err as MarcoError {
+                    if case .invalidFormat = err { throw err }
+                    lastError = err
                 } catch {
                     lastError = error
                 }
@@ -2201,7 +2395,8 @@ public final class ResilientHttpClient: @unchecked Sendable {
                     let (data, http) = try await dohResolver.fetchOverResolvedIp(
                         request: preparedRequest,
                         ips: dohIps,
-                        timeoutSeconds: timeout
+                        timeoutSeconds: timeout,
+                        perIpTimeoutCapSeconds: allowExtendedTransfer ? timeout : nil
                     )
                     let overlaid = applyRemoteConfigOverlayIfNeeded(
                         data: data,
